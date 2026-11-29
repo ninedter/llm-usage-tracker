@@ -544,7 +544,7 @@ llm-usage-tracker/
 | `npm --prefix integrations/vscode test` | Editor extension tests |
 | `python3 -m unittest discover -s integrations/antigravity` | Antigravity collector tests |
 | `python3 -m unittest discover -s hooks/tests` | Antigravity invocation-hook tests |
-| `npx tsc --noEmit` | Typecheck the hub |
+| `npm run typecheck` | Generate Next.js route types and typecheck the hub |
 | `npm run build` | Production build (standalone output + static assets) |
 | `npm run db:export` | Consistent DB snapshot out of the Docker volume |
 | `docker compose up -d --build` | Rebuild + restart the canonical tracker |
