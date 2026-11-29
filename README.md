@@ -48,7 +48,7 @@ An always-on Docker application, opened in any browser, that monitors your AI su
 - **Cloud session credits.** A separate section shows the promotional grant, amount remaining, percentage used and expiry in your local timezone. Expired and depleted grants are marked. These credits apply to cloud sessions and are separate from prepaid balance and monthly extra usage.
 - **Credit fetching.** A saved claude.ai session key fills cloud credits when OAuth usage omits them. Optional credit fetch failures leave the main quota card working. The Monitor prioritizes available cloud credit over a zero prepaid balance.
 - **Refresh and errors.** Manual Refresh bypasses the server cache. Failed cards retain their last good data with an error, and keep polling with bounded retries. Settings distinguishes missing credentials from expired sign-in.
-- **Validation and dependencies.** CI runs lint, typecheck, both test suites and a production build. The production dependency tree includes the `source-map-js` 1.2.2 security patch; `npm audit --omit=dev` reported zero advisories at the October 31, 2026 review. At the November 17, 2026 check it reports one moderate Next.js advisory (GHSA-mfr8-8qww-v76h, fixed in 16.4.6), which concerns `'use cache'` with `unstable_cache()` — neither is used here.
+- **Validation and dependencies.** CI runs lint, typecheck, both test suites and a production build. The production dependency tree includes the `source-map-js` 1.2.2 security patch; Next.js is on 16.4.6, which fixes the moderate advisory GHSA-mfr8-8qww-v76h; `npm audit --omit=dev` reports zero advisories at the November 17, 2026 check.
 
 To use weekly-only display, add this setting to the existing `.env.local` (keep your encryption key and other settings):
 
