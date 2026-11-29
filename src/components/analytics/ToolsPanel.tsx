@@ -68,7 +68,6 @@ export function ToolsPanel({ data, loading }: ToolsPanelProps) {
   }
 
   const { tools } = data;
-  const maxCount = Math.max(...tools.map((t) => t.call_count), 1);
   const displayNames = buildDisplayNames(tools.map((t) => t.tool_name));
   const nameOf = (full: string) => displayNames.get(full) ?? full;
 
@@ -79,54 +78,6 @@ export function ToolsPanel({ data, loading }: ToolsPanelProps) {
 
   return (
     <div className="p-3 space-y-4">
-      <div className="grid grid-cols-2 gap-3">
-        <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3">
-          <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500 mb-2">Most Used Tools</p>
-          <div className="space-y-1.5">
-            {tools.map((tool) => (
-              <div key={tool.tool_name} className="flex items-center gap-2">
-                <span
-                  className="text-sm text-zinc-400 font-mono w-28 shrink-0 text-right truncate"
-                  title={tool.tool_name}
-                >
-                  {nameOf(tool.tool_name)}
-                </span>
-                <div className="flex-1 h-1.5 bg-zinc-800 rounded-full overflow-hidden">
-                  <div
-                    className={`h-full rounded-full ${getToolColor(tool.tool_name)}`}
-                    style={{ width: `${(tool.call_count / maxCount) * 100}%` }}
-                  />
-                </div>
-                <span className="text-sm text-zinc-600 font-mono w-8 shrink-0 text-right">{tool.call_count}</span>
-              </div>
-            ))}
-          </div>
-        </div>
-
-        <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3">
-          <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500 mb-2">Success / Failure Rate</p>
-          <div className="space-y-1.5">
-            {tools.map((tool) => (
-              <div key={tool.tool_name} className="flex items-center gap-2">
-                <span
-                  className="text-sm text-zinc-400 font-mono w-28 shrink-0 text-right truncate"
-                  title={tool.tool_name}
-                >
-                  {nameOf(tool.tool_name)}
-                </span>
-                <div className="flex-1 h-1.5 bg-zinc-800 rounded-full overflow-hidden flex">
-                  <div className="h-full bg-emerald-500" style={{ width: `${tool.success_rate}%` }} />
-                  <div className="h-full bg-red-500" style={{ width: `${100 - tool.success_rate}%` }} />
-                </div>
-                <span className={`text-sm font-mono w-10 shrink-0 text-right ${tool.success_rate >= 95 ? "text-emerald-400" : tool.success_rate >= 80 ? "text-amber-400" : "text-red-400"}`}>
-                  {tool.success_rate}%
-                </span>
-              </div>
-            ))}
-          </div>
-        </div>
-      </div>
-
       {timeline.length > 0 && (
         <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3">
           <div className="flex items-center justify-between mb-2">
@@ -179,29 +130,7 @@ export function ToolsPanel({ data, loading }: ToolsPanelProps) {
         </div>
       )}
 
-      {tools.length > 0 && (
-        <div className="rounded-lg border border-zinc-800 bg-zinc-950 p-3">
-          <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500 mb-2">Average Duration per Tool</p>
-          <div className="grid grid-cols-4 gap-2">
-            {tools
-              .filter((t) => t.avg_duration_ms > 0)
-              .sort((a, b) => b.avg_duration_ms - a.avg_duration_ms)
-              .slice(0, 8)
-              .map((tool) => (
-                <div key={tool.tool_name} className="text-center rounded-lg bg-zinc-900 p-2 min-w-0">
-                  <p className="text-xs text-zinc-500 truncate" title={tool.tool_name}>
-                    {nameOf(tool.tool_name)}
-                  </p>
-                  <p className={`text-sm font-bold mt-0.5 ${tool.avg_duration_ms > 5000 ? "text-amber-400" : "text-zinc-300"}`}>
-                    {tool.avg_duration_ms >= 1000
-                      ? `${(tool.avg_duration_ms / 1000).toFixed(1)}s`
-                      : `${tool.avg_duration_ms}ms`}
-                  </p>
-                </div>
-              ))}
-          </div>
-        </div>
-      )}
+      {timeline.length === 0 && <p className="text-sm text-zinc-400">No tool events recorded in this period.</p>}
     </div>
   );
 }

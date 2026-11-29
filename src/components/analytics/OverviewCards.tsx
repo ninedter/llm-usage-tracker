@@ -31,7 +31,7 @@ function shortModelName(model: string): string {
 export function OverviewCards({ data, loading }: OverviewCardsProps) {
   if (loading || !data) {
     return (
-      <div className="grid grid-cols-5 gap-3">
+      <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
         {Array.from({ length: 5 }).map((_, i) => (
           <div key={i} className="animate-pulse rounded-xl border border-zinc-800 bg-zinc-900 p-3">
             <div className="h-3 w-16 rounded bg-zinc-800" />
@@ -82,11 +82,11 @@ export function OverviewCards({ data, loading }: OverviewCardsProps) {
   ];
 
   return (
-    <div className="grid grid-cols-5 gap-3">
+    <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
       {cards.map((card) => (
         <div key={card.label} className="rounded-xl border border-zinc-800 bg-zinc-900 p-3">
           <p className="text-xs font-semibold uppercase tracking-wider text-zinc-500">{card.label}</p>
-          <p className={`mt-1 text-xl font-bold ${card.valueColor || "text-zinc-100"}`}>{card.value}</p>
+          <p className={`mt-1 break-words text-xl font-bold ${card.valueColor || "text-zinc-100"}`}>{card.value}</p>
           {card.sub && <p className={`mt-0.5 text-sm ${card.subColor}`}>{card.sub}</p>}
         </div>
       ))}

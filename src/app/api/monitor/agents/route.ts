@@ -1,3 +1,5 @@
+import { requestedLocalFeed } from "@/lib/monitor/current";
+import type { MonitorAgent } from "@/lib/monitor/frontier-types";
 import { NextRequest, NextResponse } from "next/server";
 import { createAgent, listAgents } from "@/lib/db";
 import { readProvider } from "@/lib/provider-param";
@@ -44,7 +46,7 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<A
 }
 
 // GET /api/monitor/agents — List agents with optional filters
-export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<AgentRecord[]>>> {
+export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<MonitorAgent[]>>> {
   try {
     const url = new URL(req.url);
     const session_id = url.searchParams.get("session_id") || undefined;
@@ -55,8 +57,15 @@ export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<Ag
     if (machine === null) return invalidMachineResponse();
     const limit = Math.min(parseInt(url.searchParams.get("limit") || "100"), 500);
     const offset = parseInt(url.searchParams.get("offset") || "0");
+    // ?scope=current: live monitor view (working/idle agents of active sessions). Default stays the full list.
+    const current = url.searchParams.get("scope") === "current";
 
-    const agents = listAgents({ session_id, status, type, provider, machine_id: machine, limit, offset });
+    const fileFeed = requestedLocalFeed(url, machine);
+    if (fileFeed) {
+      const filtered = fileFeed.agents.filter(a => (!session_id || a.session_id === session_id) && (!status || a.status === status) && (!type || a.type === type));
+      return NextResponse.json({ success: true, data: filtered.slice(offset, offset + limit) });
+    }
+    const agents = listAgents({ session_id, status, type, provider, machine_id: machine, limit, offset, current });
     return NextResponse.json({ success: true, data: agents });
   } catch (error) {
     return NextResponse.json(

@@ -1,7 +1,6 @@
 "use client";
 
 import { useClaudeUsage } from "@/hooks/use-usage-data";
-import { PROVIDER_INFO } from "@/lib/constants";
 import { ProviderCard } from "@/components/dashboard/ProviderCard";
 import { UsageBar } from "@/components/dashboard/UsageBar";
 import { UsageStat } from "@/components/dashboard/UsageStat";
@@ -13,7 +12,6 @@ import type { ClaudeCloudCredits, ClaudeExtraUsage, MoneyAmount } from "@/types"
 
 export function ClaudeCard() {
   const { data, error, isLoading } = useClaudeUsage();
-  const info = PROVIDER_INFO.claude;
 
   // A retry in flight after an error is not a first load: keep the error UI up
   if (isLoading && !data && !error) return <CardSkeleton />;
@@ -24,9 +22,7 @@ export function ClaudeCard() {
   if (error?.code === "MISSING_CREDENTIALS") {
     return (
       <ProviderCard
-        name={info.displayName}
-        color={info.color}
-        icon={<ClaudeIcon />}
+        provider="claude"
         connected={false}
       >
         <p className="text-sm text-zinc-500">
@@ -38,9 +34,7 @@ export function ClaudeCard() {
 
   return (
     <ProviderCard
-      name={info.displayName}
-      color={info.color}
-      icon={<ClaudeIcon />}
+      provider="claude"
       connected={!!data && !error}
       lastUpdated={data?.lastUpdated}
       error={error?.message}
@@ -165,13 +159,5 @@ function ClaudeCredits({
           </p>
         ))}
     </CreditSection>
-  );
-}
-
-function ClaudeIcon() {
-  return (
-    <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4">
-      <path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm-1 15h-2v-6h2v6zm4 0h-2v-6h2v6zm-2-8c-.55 0-1-.45-1-1s.45-1 1-1 1 .45 1 1-.45 1-1 1z" />
-    </svg>
   );
 }

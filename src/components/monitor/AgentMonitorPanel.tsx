@@ -1,32 +1,24 @@
 "use client";
 
-import { useAgentMonitor } from "@/hooks/use-agent-monitor";
+import { agentKey, useAgentMonitor } from "@/hooks/use-agent-monitor";
 import { AgentCard } from "@/components/monitor/AgentCard";
 import { useState, useEffect, useMemo, useCallback, memo } from "react";
 import { useMonitorSettings, type MonitorFontSize } from "@/hooks/use-monitor-settings";
 import { useNow } from "@/hooks/use-now";
-import type { ProviderFilterValue } from "@/components/ui/ProviderFilter";
+import { MONITOR_EVENT_LABELS, MONITOR_LABELS, MONITOR_PROVIDERS, type MonitorFilter, type MonitorFeed,
+  type MonitorEvent as AgentEvent, type MonitorAgent as AgentRecord, type MonitorSession as AgentSession } from "@/lib/monitor/frontier-types";
 import { MachineFilter } from "@/components/ui/MachineFilter";
 import { useMachines } from "@/hooks/use-machines";
-import type { AgentEvent, AgentRecord, AgentSession } from "@/types";
 
 type ViewMode = "activity" | "agents" | "sessions";
-type AgentFilter = "all" | "working" | "idle" | "completed" | "failed";
-
-const EVENT_LABELS: Record<string, string> = {
-  tool_call: "Tool Call",
-  tool_result: "Result",
-  subagent_start: "Subagent Started",
-  subagent_stop: "Subagent Done",
-  stop: "Paused",
-  session_start: "Session Start",
-  session_end: "Session End",
-  notification: "Notification",
-  compaction: "Compaction",
-  error: "Error",
-};
+// Only live agents are listed, so finished statuses have no filter of their own.
+type AgentFilter = "all" | "working" | "idle";
 
 const EVENT_DOT_COLORS: Record<string, string> = {
+  turn_started: "bg-emerald-500",
+  model_started: "bg-emerald-500",
+  turn_completed: "bg-sky-400",
+  model_completed: "bg-sky-400",
   tool_call: "bg-blue-500",
   tool_result: "bg-cyan-500",
   subagent_start: "bg-violet-500",
@@ -67,13 +59,14 @@ function formatDuration(start: number, end: number | null, now: number): string 
 const ActivityItem = memo(function ActivityItem({ event, fc }: { event: AgentEvent; fc: ReturnType<typeof useMonitorSettings>["fontClasses"] }) {
   const now = useNow();
   const dotColor = EVENT_DOT_COLORS[event.event_type] || "bg-zinc-500";
-  const label = EVENT_LABELS[event.event_type] || event.event_type;
+  const label = MONITOR_EVENT_LABELS[event.event_type] || event.event_type;
 
   return (
     <div className="flex items-start gap-2.5 py-1.5 px-1 group hover:bg-zinc-800/30 rounded transition-colors">
       <span className={`mt-1.5 h-1.5 w-1.5 rounded-full flex-shrink-0 ${dotColor}`} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-1.5">
+          <span className={`${fc.micro} text-zinc-400`}>{MONITOR_LABELS[event.provider]}</span>
           <span className={`${fc.micro} text-zinc-500`}>{formatRelativeTime(event.timestamp, now)}</span>
           <span className={`${fc.micro} font-medium text-zinc-400`}>{label}</span>
           {event.tool_name && (
@@ -98,7 +91,7 @@ const SessionCard = memo(function SessionCard({ session, fc }: { session: AgentS
         <div className="flex items-center gap-2 min-w-0">
           <span className={`h-1.5 w-1.5 rounded-full flex-shrink-0 ${isActive ? "bg-emerald-500 animate-pulse" : "bg-zinc-600"}`} />
           <span className={`${fc.base} font-medium text-zinc-200 truncate`}>
-            {session.project || session.session_id.substring(0, 8)}
+            {session.provider && MONITOR_LABELS[session.provider]} · {session.project || session.session_id.substring(0, 8)}
           </span>
           <span className={`${fc.tiny} text-zinc-600 font-mono flex-shrink-0`}>
             {session.entrypoint === "claude-desktop" ? "Desktop" : session.entrypoint === "cli" ? "Terminal" : session.entrypoint || "Agent"}
@@ -144,9 +137,9 @@ export function AgentMonitorPanel() {
     workingAgents,
     idleAgents,
     sessions,
+    currentEventCount,
     events,
-    recentActivity,
-    stats,
+    recentActivity, feeds, observedAt, loading, error,
     connected,
     fetchAgentEvents,
     refetchAll,
@@ -160,7 +153,7 @@ export function AgentMonitorPanel() {
   // by identity — a fresh .slice() per render would defeat AgentCard's memo
   const EMPTY_EVENTS: AgentEvent[] = useMemo(() => [], []);
   const eventsFor = useCallback(
-    (id: string) => events.get(id) ?? EMPTY_EVENTS,
+    (agent: AgentRecord) => events.get(agentKey(agent)) ?? EMPTY_EVENTS,
     [events, EMPTY_EVENTS]
   );
 
@@ -191,9 +184,6 @@ export function AgentMonitorPanel() {
     setClearing(false);
   };
 
-  const failedCount = agents.filter((a) => a.status === "failed").length;
-  const completedCount = agents.filter((a) => a.status === "completed").length;
-
   // Filter agents — memoized with debounced search; skipped entirely unless
   // the Agents tab is active, since it's the only consumer of the result.
   const filteredAgents = useMemo(() => {
@@ -202,8 +192,6 @@ export function AgentMonitorPanel() {
     let list = agents;
     if (agentFilter === "working") list = workingAgents;
     else if (agentFilter === "idle") list = idleAgents;
-    else if (agentFilter === "completed") list = list.filter((a) => a.status === "completed");
-    else if (agentFilter === "failed") list = list.filter((a) => a.status === "failed");
 
     if (debouncedSearch) {
       const q = debouncedSearch.toLowerCase();
@@ -224,10 +212,10 @@ export function AgentMonitorPanel() {
       <div className="flex-shrink-0 border-b border-zinc-800/80 px-4 py-3">
         <div className="flex items-center justify-between">
           <div className="flex items-center gap-2.5">
-            <h2 className={`${fc.heading} font-semibold text-zinc-100`}>Agent Monitor</h2>
+            <h1 className={`${fc.heading} font-semibold text-zinc-100`}>Agent Monitor</h1>
             <div className="flex items-center gap-1 rounded-full bg-zinc-900 px-2 py-0.5">
-              <span className={`h-1.5 w-1.5 rounded-full ${connected ? "bg-emerald-500 animate-pulse" : "bg-red-500"}`} />
-              <span className={`${fc.micro} text-zinc-500`}>{connected ? "Live" : "Offline"}</span>
+              <span className={`h-1.5 w-1.5 rounded-full ${error ? "bg-red-500" : connected && !loading ? "bg-emerald-500 animate-pulse" : "bg-amber-500"}`} />
+              <span className={`${fc.micro} text-zinc-500`}>{error ? "Update failed" : loading ? "Connecting" : connected ? "Live" : "Polling"}</span>
             </div>
           </div>
           <div className="flex items-center gap-1">
@@ -319,10 +307,10 @@ export function AgentMonitorPanel() {
           </div>
         </div>
 
-        {/* Stats bar */}
+        {/* Stats bar — current work only: active sessions, their events and their live (working/idle) agents */}
         <div className="mt-2 grid grid-cols-4 gap-2">
           <div className="rounded-md bg-zinc-900 px-2 py-1.5 text-center">
-            <p className={`${fc.label} font-semibold text-zinc-200`}>{stats?.active_sessions ?? 0}</p>
+            <p className={`${fc.label} font-semibold text-zinc-200`}>{sessions.length}</p>
             <p className={`${fc.tiny} text-zinc-600`}>Active</p>
           </div>
           <div className="rounded-md bg-zinc-900 px-2 py-1.5 text-center">
@@ -330,7 +318,7 @@ export function AgentMonitorPanel() {
             <p className={`${fc.tiny} text-zinc-600`}>Working</p>
           </div>
           <div className="rounded-md bg-zinc-900 px-2 py-1.5 text-center">
-            <p className={`${fc.label} font-semibold text-zinc-400`}>{stats?.total_events ?? 0}</p>
+            <p className={`${fc.label} font-semibold text-zinc-400`}>{currentEventCount}</p>
             <p className={`${fc.tiny} text-zinc-600`}>Events</p>
           </div>
           <div className="rounded-md bg-zinc-900 px-2 py-1.5 text-center">
@@ -345,6 +333,7 @@ export function AgentMonitorPanel() {
             <button
               key={mode}
               onClick={() => setViewMode(mode)}
+              aria-pressed={viewMode === mode}
               className={`rounded-md px-2.5 py-1 ${fc.micro} font-medium transition-colors ${
                 viewMode === mode
                   ? "bg-zinc-800 text-zinc-200"
@@ -357,12 +346,8 @@ export function AgentMonitorPanel() {
 
           {/* Provider + machine scope — apply to every view (activity, agents,
               sessions). The machine group hides itself on a single-machine hub. */}
-          <div className="ml-2 flex items-center gap-0.5 border-l border-zinc-800 pl-2">
-            {([
-              { key: "all", label: "All" },
-              { key: "anthropic", label: "Claude" },
-              { key: "openai", label: "OpenAI" },
-            ] as { key: ProviderFilterValue; label: string }[]).map(({ key, label }) => (
+          <div role="group" aria-label="Monitor provider" className="flex max-w-full flex-wrap items-center gap-1 border-l border-zinc-800 pl-2">
+            {(["all", ...MONITOR_PROVIDERS] as const).map(key => (
               <button
                 key={key}
                 onClick={() => setProvider(key)}
@@ -370,10 +355,10 @@ export function AgentMonitorPanel() {
                 className={`rounded px-1.5 py-0.5 ${fc.tiny} font-medium transition-colors ${
                   provider === key
                     ? "bg-zinc-700 text-zinc-200"
-                    : "text-zinc-600 hover:text-zinc-400"
+                    : "text-zinc-400 hover:text-zinc-100"
                 }`}
               >
-                {label}
+                {key === "all" ? "All" : MONITOR_LABELS[key]}
               </button>
             ))}
           </div>
@@ -410,8 +395,6 @@ export function AgentMonitorPanel() {
               { key: "all", label: "All", count: agents.length },
               { key: "working", label: "Working", count: workingAgents.length },
               { key: "idle", label: "Idle", count: idleAgents.length },
-              { key: "completed", label: "Done", count: completedCount },
-              { key: "failed", label: "Failed", count: failedCount },
             ] as { key: AgentFilter; label: string; count: number }[]).map(({ key, label, count }) => (
               count > 0 || key === "all" ? (
                 <button
@@ -431,13 +414,19 @@ export function AgentMonitorPanel() {
         )}
       </div>
 
-      {/* Content area — scrollable */}
-      <div className="flex-1 overflow-y-auto">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <section aria-label="Live provider status" className="border-b border-zinc-800 px-3 py-2">
+          {error && <p role="status" className={`${fc.small} text-amber-400`}>Activity update failed. Retrying…</p>}
+          {loading && <p role="status" className={`${fc.small} text-zinc-400`}>Loading live activity…</p>}
+          <div className="grid grid-cols-1 gap-x-4 gap-y-1 sm:grid-cols-2 xl:grid-cols-4">
+            {feeds.map(feed => <SourceStatus key={feed.provider} feed={feed} fc={fc} />)}
+          </div>
+        </section>
         {/* Activity Feed View */}
         {viewMode === "activity" && (
           <div className="px-3 py-2">
             {recentActivity.length === 0 ? (
-              <EmptyState fc={fc} provider={provider} />
+              <EmptyState fc={fc} mode={viewMode} sessions={sessions.length} provider={provider} loading={loading} error={error} />
             ) : (
               <div className="space-y-0.5">
                 {recentActivity.slice(0, 50).map((event) => (
@@ -452,13 +441,13 @@ export function AgentMonitorPanel() {
         {viewMode === "agents" && (
           <div className="p-3 space-y-2">
             {filteredAgents.length === 0 ? (
-              <EmptyState fc={fc} provider={provider} />
+              <EmptyState fc={fc} mode={viewMode} sessions={sessions.length} provider={provider} loading={loading} error={error} />
             ) : (
               filteredAgents.map((agent) => (
                 <AgentCard
-                  key={agent.id}
+                  key={`${agent.machine_id}/${agent.session_id}/${agent.id}`}
                   agent={agent}
-                  events={eventsFor(agent.id)}
+                  events={eventsFor(agent)}
                   onExpandEvents={fetchAgentEvents}
                   fontSize={fontSize}
                 />
@@ -471,10 +460,10 @@ export function AgentMonitorPanel() {
         {viewMode === "sessions" && (
           <div className="p-3 space-y-2">
             {sessions.length === 0 ? (
-              <EmptyState fc={fc} provider={provider} />
+              <EmptyState fc={fc} mode={viewMode} sessions={sessions.length} provider={provider} loading={loading} error={error} />
             ) : (
               sessions.map((session) => (
-                <SessionCard key={session.session_id} session={session} fc={fc} />
+                <SessionCard key={`${session.machine_id}/${session.session_id}`} session={session} fc={fc} />
               ))
             )}
           </div>
@@ -485,35 +474,50 @@ export function AgentMonitorPanel() {
       <div className="flex-shrink-0 border-t border-zinc-800/80 px-3 py-1.5">
         <div className="flex items-center justify-between">
           <p className={`${fc.tiny} text-zinc-600`}>
-            {connected ? "SSE connected" : "Reconnecting..."} · {stats?.events_today ?? 0} events today
+            {connected ? "SSE connected" : "Polling every 4s"}
           </p>
-          {stats && stats.total_sessions > 0 && (
-            <p className={`${fc.tiny} text-zinc-600`}>
-              {stats.total_sessions} session{stats.total_sessions !== 1 ? "s" : ""} total
-            </p>
-          )}
+          <p className={`${fc.tiny} text-zinc-600`}>{observedAt ? `Last checked ${new Date(observedAt).toLocaleTimeString()}` : "Waiting for the hub"}</p>
         </div>
       </div>
     </div>
   );
 }
 
-const EMPTY_STATE_HINTS: Record<ProviderFilterValue, string> = {
-  all: "Activity appears when Claude Code or Codex sessions are active",
-  anthropic: "Activity appears when Claude Code hooks are active",
-  openai: "Activity appears when Codex CLI sessions are ingested",
+const SOURCE_HINTS = {
+  anthropic: "Waiting for a Claude Code hook event",
+  openai: "Waiting for a Codex session",
+  grok: "Waiting for Grok Build activity",
+  antigravity: "Waiting for the first recorded model call",
 };
 
-function EmptyState({ fc, provider }: { fc: ReturnType<typeof useMonitorSettings>["fontClasses"]; provider: ProviderFilterValue }) {
+function SourceStatus({ feed, fc }: { feed: MonitorFeed; fc: ReturnType<typeof useMonitorSettings>["fontClasses"] }) {
+  const now = useNow();
+  const working = feed.agents.filter(a => a.status === "working").length;
+  const sessions = feed.sessions.length;
+  const latest = feed.events[0];
+  const status = feed.state === "error" ? "Could not read activity"
+    : feed.state === "local-only" ? "Available on the hub machine"
+    : feed.state === "missing" ? SOURCE_HINTS[feed.provider]
+    : working ? `${working} working`
+    : sessions ? `${sessions} active · waiting` : "Idle";
+  const detail = latest ? [MONITOR_EVENT_LABELS[latest.event_type] ?? latest.event_type, latest.tool_name, formatRelativeTime(latest.timestamp, now)].filter(Boolean).join(" · ")
+    : feed.lastSeenAt ? `Last seen ${formatRelativeTime(feed.lastSeenAt, now)}` : null;
   return (
-    <div className="flex flex-col items-center justify-center py-12">
-      <svg className="h-8 w-8 text-zinc-800" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-        <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M9.75 17L9 20l-1 1h8l-1-1-.75-3M3 13h18M5 17h14a2 2 0 002-2V5a2 2 0 00-2-2H5a2 2 0 00-2 2v10a2 2 0 002 2z" />
-      </svg>
-      <p className={`mt-2 ${fc.small} text-zinc-600`}>No activity yet</p>
-      <p className={`mt-0.5 ${fc.tiny} text-zinc-700`}>
-        {EMPTY_STATE_HINTS[provider]}
-      </p>
+    <div className={`min-w-0 py-1 ${fc.micro}`}>
+      <span className="font-medium text-zinc-300">{MONITOR_LABELS[feed.provider]}</span>
+      <span className={`ml-2 ${working ? "text-emerald-400" : feed.state === "error" ? "text-amber-400" : "text-zinc-400"}`}>{status}</span>
+      {detail && <p className="truncate text-zinc-500" title={detail}>{detail}</p>}
     </div>
   );
+}
+
+function EmptyState({ fc, mode, sessions, provider, loading, error }: {
+  fc: ReturnType<typeof useMonitorSettings>["fontClasses"]; mode: ViewMode; sessions: number;
+  provider: MonitorFilter; loading: boolean; error: boolean;
+}) {
+  if (loading || error) return null;
+  const label = provider === "all" ? "" : ` ${MONITOR_LABELS[provider]}`;
+  const text = mode === "activity" && sessions ? "Session active. Waiting for its first event."
+    : mode === "activity" ? `No current${label} activity` : `No current${label} ${mode}`;
+  return <p className={`px-3 py-5 text-center text-zinc-400 ${fc.small}`}>{text}</p>;
 }

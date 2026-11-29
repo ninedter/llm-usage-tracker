@@ -1,0 +1,60 @@
+{
+  "schemaVersion": 1,
+  "generatedAt": "2026-11-29T11:00:00.000Z",
+  "dayBoundary": "host-local",
+  "history": {
+    "trackingSince": "2026-11-25T04:00:00.000Z",
+    "lastActivity": "2026-11-29T10:58:00.000Z",
+    "conversations": 34,
+    "steps": 19996,
+    "surfaces": [
+      { "surface": "app", "state": "ok", "conversations": 34, "steps": 19996 },
+      { "surface": "ide", "state": "empty", "conversations": 0, "steps": 0 }
+    ],
+    "daily": [
+      { "date": "2026-03-03", "observedSteps": 0, "baselineSteps": 812, "activeConversations": 1 },
+      { "date": "2026-11-29", "observedSteps": 42, "baselineSteps": 0, "activeConversations": 2 }
+    ]
+  },
+  "cli": {
+    "trackingSince": "2026-11-28T01:00:00.000Z",
+    "lastObservedAt": "2026-11-29T10:59:00.000Z",
+    "sessions": 3,
+    "totals": { "inputTokens": 152000, "outputTokens": 9100 },
+    "byModel": [
+      { "model": "gemini-3-pro", "inputTokens": 120000, "outputTokens": 8000, "sessions": 2 },
+      { "model": "gemini-3-flash", "inputTokens": 20000, "outputTokens": 600, "sessions": 1 }
+    ],
+    "unattributed": { "inputTokens": 12000, "outputTokens": 500 },
+    "daily": [
+      {
+        "date": "2026-11-29",
+        "inputTokens": 152000,
+        "outputTokens": 9100,
+        "unattributed": { "inputTokens": 12000, "outputTokens": 500 },
+        "models": [
+          { "model": "gemini-3-pro", "inputTokens": 120000, "outputTokens": 8000 },
+          { "model": "gemini-3-flash", "inputTokens": 20000, "outputTokens": 600 }
+        ]
+      }
+    ],
+    "lastCall": {
+      "model": "Gemini 3 Pro",
+      "inputTokens": 1200,
+      "outputTokens": 80,
+      "cacheReadTokens": 9000,
+      "cacheWriteTokens": 300,
+      "observedAt": "2026-11-29T10:59:00.000Z"
+    },
+    "context": { "usedPercent": 12.5, "windowSize": 1000000, "observedAt": "2026-11-29T10:59:00.000Z" },
+    "estimatedCostUsd": 0.42,
+    "quality": {
+      "statuslinesProcessed": 120,
+      "duplicatesIgnored": 80,
+      "replaysIgnored": 1,
+      "resetsDetected": 1,
+      "untrackedPayloads": 0
+    }
+  },
+  "warnings": ["source_unreadable:cli"]
+}

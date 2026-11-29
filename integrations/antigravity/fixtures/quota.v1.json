@@ -1,0 +1,34 @@
+{
+  "observedAt": "2026-11-29T04:00:00.000Z",
+  "quotas": [
+    {
+      "disabled": false,
+      "name": "gemini-weekly",
+      "remainingAmount": null,
+      "remainingPercent": 97.4274,
+      "resetTime": "2026-12-06T12:01:33.000Z"
+    },
+    {
+      "disabled": false,
+      "name": "gemini-5h",
+      "remainingAmount": null,
+      "remainingPercent": 0,
+      "resetTime": "2026-11-29T17:01:33.000Z"
+    },
+    {
+      "disabled": false,
+      "name": "3p-weekly",
+      "remainingAmount": null,
+      "remainingPercent": 100,
+      "resetTime": null
+    },
+    {
+      "disabled": false,
+      "name": "3p-5h",
+      "remainingAmount": null,
+      "remainingPercent": 100,
+      "resetTime": null
+    }
+  ],
+  "source": "cli-quota-command"
+}

@@ -27,6 +27,12 @@ export const PROVIDER_INFO: Record<
     bgColor: "bg-indigo-50 dark:bg-indigo-950/20",
     consoleUrl: "https://grok.com/",
   },
+  antigravity: {
+    displayName: "Google Antigravity",
+    color: "#4285F4",
+    bgColor: "bg-blue-50 dark:bg-blue-950/20",
+    consoleUrl: "https://antigravity.google/",
+  },
 };
 
 export const USAGE_THRESHOLDS = {

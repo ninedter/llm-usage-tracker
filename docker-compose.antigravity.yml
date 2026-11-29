@@ -1,0 +1,12 @@
+# Run the host collector once to create its directory before enabling this mount.
+services:
+  tracker:
+    environment:
+      ANTIGRAVITY_USAGE_DIR: /antigravity-usage
+    volumes:
+      - type: bind
+        source: ${ANTIGRAVITY_USAGE_DIR:-${HOME}/.llm-usage-tracker/antigravity}
+        target: /antigravity-usage
+        read_only: true
+        bind:
+          create_host_path: false

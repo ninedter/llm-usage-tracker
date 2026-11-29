@@ -66,3 +66,12 @@ function getServerSnapshot(): number {
 export function useNow(): number {
   return useSyncExternalStore(subscribe, getSnapshot, getServerSnapshot);
 }
+
+function getMinuteSnapshot(): number {
+  return Math.floor(Date.now() / 60_000) * 60_000;
+}
+
+/** Update source ages and quota expirations once per minute on the shared clock. */
+export function useCurrentMinute(): number {
+  return useSyncExternalStore(subscribe, getMinuteSnapshot, getServerSnapshot);
+}

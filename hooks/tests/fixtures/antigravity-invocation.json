@@ -1,0 +1,10 @@
+{
+  "conversationId": "6f1c9c1e-3b8a-4d55-9a57-0d0f2d6c1b2a",
+  "workspacePaths": ["/Users/fixture-user/Private Workspace/app"],
+  "transcriptPath": "/Users/fixture-user/.gemini/antigravity-ide/brain/6f1c9c1e-3b8a-4d55-9a57-0d0f2d6c1b2a/.system_generated/logs/transcript.jsonl",
+  "artifactDirectoryPath": "/Users/fixture-user/.gemini/antigravity-ide/brain/6f1c9c1e-3b8a-4d55-9a57-0d0f2d6c1b2a",
+  "modelName": "gemini-3.6-flash-medium",
+  "lastUserInput": "Fix the failing unit test",
+  "invocationNum": 3,
+  "initialNumSteps": 10
+}

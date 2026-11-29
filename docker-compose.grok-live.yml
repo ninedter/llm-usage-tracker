@@ -1,0 +1,12 @@
+# Mount Grok Build's session directory on the machine running the hub.
+services:
+  tracker:
+    environment:
+      GROK_SESSIONS_DIR: /grok-sessions
+    volumes:
+      - type: bind
+        source: ${GROK_SESSIONS_DIR:-${HOME}/.grok/sessions}
+        target: /grok-sessions
+        read_only: true
+        bind:
+          create_host_path: false

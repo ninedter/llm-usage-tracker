@@ -1,0 +1,108 @@
+{
+  "name": "llm-usage-tracker-ide",
+  "displayName": "LLM Usage Tracker",
+  "description": "Usage, quota, and agent activity from an LLM Usage Tracker hub.",
+  "version": "0.1.0",
+  "publisher": "llm-usage-tracker",
+  "license": "MIT",
+  "engines": {
+    "vscode": "^1.107.0"
+  },
+  "categories": ["Other"],
+  "keywords": ["llm", "usage", "claude", "codex", "antigravity"],
+  "main": "./extension.js",
+  "extensionKind": ["ui"],
+  "activationEvents": ["onStartupFinished", "onView:llmUsageTracker.overview"],
+  "contributes": {
+    "configuration": {
+      "title": "LLM Usage Tracker",
+      "properties": {
+        "llmUsageTracker.hubUrl": {
+          "type": "string",
+          "default": "http://127.0.0.1:3789",
+          "scope": "application",
+          "description": "Hub address. User setting only. http is accepted on loopback; any other host must use https. Workspace settings are ignored."
+        },
+        "llmUsageTracker.refreshIntervalSeconds": {
+          "type": "number",
+          "default": 60,
+          "minimum": 15,
+          "maximum": 900,
+          "scope": "application",
+          "description": "Seconds between hub refreshes. User setting only. Workspace settings are ignored."
+        }
+      }
+    },
+    "viewsContainers": {
+      "activitybar": [
+        {
+          "id": "llmUsageTracker",
+          "title": "LLM Usage",
+          "icon": "media/activity.svg"
+        }
+      ]
+    },
+    "views": {
+      "llmUsageTracker": [
+        {
+          "id": "llmUsageTracker.overview",
+          "name": "Usage overview"
+        }
+      ]
+    },
+    "commands": [
+      {
+        "command": "llmUsageTracker.refresh",
+        "title": "LLM Usage Tracker: Refresh"
+      },
+      {
+        "command": "llmUsageTracker.openDashboard",
+        "title": "LLM Usage Tracker: Open Dashboard"
+      },
+      {
+        "command": "llmUsageTracker.openMonitor",
+        "title": "LLM Usage Tracker: Open Monitor"
+      },
+      {
+        "command": "llmUsageTracker.openAntigravityAnalytics",
+        "title": "LLM Usage Tracker: Open Antigravity Analytics"
+      },
+      {
+        "command": "llmUsageTracker.configureHub",
+        "title": "LLM Usage Tracker: Configure Hub"
+      },
+      {
+        "command": "llmUsageTracker.showMenu",
+        "title": "LLM Usage Tracker: Show Menu"
+      }
+    ],
+    "menus": {
+      "view/title": [
+        {
+          "command": "llmUsageTracker.refresh",
+          "when": "view == llmUsageTracker.overview",
+          "group": "navigation@1"
+        },
+        {
+          "command": "llmUsageTracker.openDashboard",
+          "when": "view == llmUsageTracker.overview",
+          "group": "navigation@2"
+        },
+        {
+          "command": "llmUsageTracker.openMonitor",
+          "when": "view == llmUsageTracker.overview",
+          "group": "navigation@3"
+        },
+        {
+          "command": "llmUsageTracker.openAntigravityAnalytics",
+          "when": "view == llmUsageTracker.overview",
+          "group": "navigation@4"
+        }
+      ]
+    }
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "package": "node -e \"require('fs').mkdirSync(require('path').resolve('../../build/ide'),{recursive:true})\" && npx --yes @vscode/vsce@3.7.1 package --no-dependencies --allow-missing-repository --out ../../build/ide/llm-usage-tracker.vsix"
+  }
+}

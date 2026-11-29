@@ -20,10 +20,16 @@ jobs:
 
       - run: npm run lint
 
-      - run: npx tsc --noEmit
+      - run: npm run typecheck
 
       - run: npm test
 
       - run: npm run test:edge
+
+      - run: npm --prefix integrations/vscode test
+
+      - run: python3 -m unittest discover -s integrations/antigravity -p 'test_*.py'
+
+      - run: python3 -m unittest discover -s hooks/tests -p 'test_*.py'
 
       - run: npm run build

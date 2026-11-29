@@ -1,15 +1,13 @@
 # LLM Usage Tracker
 
-An always-on Docker application, opened in any browser, that monitors your AI subscription quotas (Claude, OpenAI/Codex, Grok) and tracks every Claude Code and Codex agent session in real time — which tools they call, which files they touch, what it all costs, and how you work across the week. Run one container as a hub and several machines report into it.
+Track Claude, OpenAI/Codex, Grok and Google Antigravity in one self-hosted Docker hub. Check account limits on the dashboard, follow current calls in Monitor, or compare recorded token and tool usage in Analytics. A VS Code-compatible extension brings the same hub into your editor.
 
 ![Next.js](https://img.shields.io/badge/Next.js-16-black?logo=next.js&logoColor=white)
 ![React](https://img.shields.io/badge/React-19-61DAFB?logo=react&logoColor=black)
 ![SQLite](https://img.shields.io/badge/SQLite-WAL-003B57?logo=sqlite&logoColor=white)
 ![TypeScript](https://img.shields.io/badge/TypeScript-5-3178C6?logo=typescript&logoColor=white)
 ![Docker](https://img.shields.io/badge/Docker-node22--slim-2496ED?logo=docker&logoColor=white)
-![Tests](https://img.shields.io/badge/tests-338%20passing-brightgreen)
-
-![Dashboard](docs/screenshots/dashboard.png)
+[![CI](https://github.com/ninedter/llm-usage-tracker/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/ninedter/llm-usage-tracker/actions/workflows/ci.yml)
 
 ---
 
@@ -20,6 +18,7 @@ An always-on Docker application, opened in any browser, that monitors your AI su
 - [The four pages](#the-four-pages)
 - [Architecture](#architecture)
 - [Quick start](#quick-start)
+- [IDE integration and Antigravity](#ide-integration-and-antigravity)
 - [Claude Code hook setup](#claude-code-hook-setup)
 - [Claude token usage (transcripts)](#claude-token-usage-transcripts)
 - [OpenAI / Codex tracking](#openai--codex-tracking)
@@ -35,6 +34,17 @@ An always-on Docker application, opened in any browser, that monitors your AI su
 ---
 
 ## Recent updates
+
+### 0.3.0 — November 30, 2026
+
+| Where | What's new |
+| --- | --- |
+| Dashboard | Four product cards show each provider’s reported usage, remaining quota and reset times where available. Antigravity distinguishes the Gemini and third-party model pools. Grok shows its weekly window and any on-demand spend. |
+| Monitor | A four-provider usage strip sits above current activity. Filter by provider to see Claude Code and Codex events, Grok Build turns and tools, or Antigravity model-call starts and completions. |
+| Analytics | **Usage comparison** puts the four accounts side by side. **Session analysis** combines their records into one trend and shared session, tool and model tables. Each measurement identifies its coverage when a provider reports only part of the data. |
+| Editor | Install the VSIX in VS Code or Antigravity IDE for a status bar, a usage sidebar and dashboard shortcuts. The extension reads the same hub as the web interface. |
+
+Existing installations can rebuild the tracker with their usual Compose files. To collect the two additional local data sources, enable the relevant read-only mounts and host collectors. [Grok setup](#grok) · [Antigravity and editor setup](#ide-integration-and-antigravity)
 
 **0.2.0 — November 17, 2026**
 
@@ -72,11 +82,9 @@ Omit the local-watchers overlay when separate edge agents already collect that m
 
 **Agent activity tracking.** A tiny hook script forwards every Claude Code lifecycle event (all 7 hook types) to the tracker, and a built-in watcher tails Codex CLI rollout logs. Every session, agent, subagent, tool call, and touched file lands in a local SQLite database and streams live into the UI over SSE.
 
-**Token accounting for both providers.** Hook events don't carry token counts, so a second watcher derives Claude's per-model usage (input/output/cache read/cache write) from the transcripts Claude Code writes under `~/.claude/projects` — subagents included — while the Codex ingester reads cumulative totals from rollout logs. Every analytics view has real token data for Claude, OpenAI, and both combined.
+**Token accounting.** Claude transcript files supply per-model input, output and cache tokens. Codex rollout logs supply cumulative counters, Grok Build supplies session usage, and Antigravity CLI status lines supply observed token deltas. Session analysis combines compatible measurements over the selected period and identifies gaps in source coverage.
 
-**Analytics.** Activity trends, tool success rates and latencies, per-file modification hotspots, per-model token series, working-hours heatmaps, streaks, and explore-vs-modify ratios — over any date range, filterable by provider (All / Claude / OpenAI) and by machine (All / each machine reporting into the hub), with the **same metric set in every scope** so switching a filter compares numbers, not layouts.
-
-**Browser-only, no install.** The hub is the product: a Docker container serving the whole UI at a URL you open in any browser on your tailnet. There is no desktop app to download or keep up to date.
+**Browser and editor access.** Open the hub URL in a browser, or install the VSIX for a status bar and usage panel in your editor. Both read the same hub.
 
 **Private by construction.** Everything stays on your machine: a local SQLite file in a Docker named volume, AES-256-GCM-encrypted credentials, no telemetry.
 
@@ -84,7 +92,7 @@ Omit the local-watchers overlay when separate edge agents already collect that m
 
 ### Dashboard — quota at a glance
 
-Provider cards show Claude's applicable session window (hidden in weekly-only mode), 7-day window, and per-model scoped limits; OpenAI's 7-day window, per-feature limits, and available rate-limit resets; and Grok Bot's saved weekly usage. Cards auto-refresh every 60 s; the Refresh button bypasses the 30 s server cache for upstream providers.
+Provider cards show Claude's applicable session window (hidden in weekly-only mode), 7-day window, and per-model scoped limits; OpenAI's 7-day window, per-feature limits, and available rate-limit resets; Grok Bot's saved weekly usage; and Antigravity's reported quota pools. Cards auto-refresh every 60 s; the Refresh button bypasses the 30 s server cache for upstream providers.
 
 **Add-on credits.** Each card can show what happens beyond the included quota:
 
@@ -98,33 +106,29 @@ If an upstream call fails, the card shows the real error alongside the last good
 
 > These figures come from undocumented endpoints — the same ones the official Claude and Codex apps use — so they can change without notice.
 
-![Dashboard](docs/screenshots/dashboard.png)
-
 ### Monitor — live agent activity
 
-A real-time feed of everything your agents are doing, streamed over SSE the moment a hook event arrives. Three tabs:
+A compact strip shows account usage for Claude, OpenAI, Grok and Antigravity. Below it, Agent Monitor shows each provider’s live status. Select a provider to filter Activity, Agents and Sessions together.
 
 - **Activity** — the rolling event feed (tool calls, results, pauses, subagent spawns), color-coded by type
-- **Agents** — one card per agent with live status (working / idle / completed / failed), the tool it's using *right now*, elapsed time, an expandable 200-event timeline, and the set of files it touched
-- **Sessions** — per-session rollups: agent counts, event counts, cost
+- **Agents** — working and idle agents, their current tool, elapsed time, recent events and files touched
+- **Sessions** — active sessions with their agent and event counts
 
-The strip along the top mirrors your quota windows so you can watch usage burn while agents work. Stats row: active sessions, working agents, total events, agent count. Two filters scope every tab: provider (All / Claude / OpenAI) and machine (All, or one of the machines reporting into the hub — the machine filter only appears once a second machine has reported).
+Claude Code and Codex report through the hub’s event stream. Grok Build supplies local turn and tool events from its session files. Antigravity supplies model-call starts and completions through its invocation hooks. The monitor checks file-backed sources every four seconds and keeps recent completions visible after a call ends. A provider waiting for its first event shows that status even when its account quota is available.
 
-![Monitor](docs/screenshots/monitor.png)
+For Docker on a machine running Grok Build, add `-f docker-compose.grok-live.yml` to the existing Compose command. This mounts `~/.grok/sessions` read-only. Set `GROK_SESSIONS_DIR` to override the host directory. For Antigravity, enable the invocation hooks and include `-f docker-compose.antigravity.yml` to mount their output. Grok and Antigravity activity comes from the hub machine. Use Analytics for historical comparisons. [Antigravity hook setup](hooks/ANTIGRAVITY.md)
 
 ### Analytics — how you actually use AI
 
-Time-range presets (Today / 7d / 30d / All / custom) plus provider (All / Claude / OpenAI) and machine (All / per-machine) filters that scope every panel to the **same five overview cards**: total cost, sessions + average duration, tokens in/out, top model + its share of usage, tool calls + success rate. Below that, a token trend chart (falls back to event counts only when a scope has no token data, and adds a cost series only when there's a real dollar amount). Five drill-down tabs, each loaded on demand:
+**Usage comparison** compares the four providers’ account limits and recorded activity. **Session analysis** combines Claude, OpenAI, Grok Build and Antigravity in one set of totals, one trend, and shared activity and model tables. The provider selector filters the whole view. Each session record carries its provider and record type. Antigravity supplies timed calls and conversation-day observations. Only measured session starts count toward the session total. Where coverage varies, totals identify the reporting providers and table cells show a dash for missing measurements.
 
-- **Insights** — active days, current streak, peak hour, busiest day, longest session, events/session, explore-vs-modify ratio (Codex `exec` commands are verb-classified: `cat`/`grep` count as explore, `sed -i`/`mv` as modify), top tool, a day×hour activity heatmap, and a per-project usage table
-- **Sessions** — sortable table (duration, tokens, cost, tool count) with pagination
-- **Tools** — most-used tools, success/failure rates, average tool latency (paired call→result timing)
-- **Files** — most-modified files and directories, with the tools that touched them
-- **Models** — usage share per model (by cost when a real cost is tracked, by token volume on flat subscriptions), token breakdown incl. cache read/write, and a per-model daily series
+The machine filter limits all tabs to the selected host. Grok Build and Antigravity report from the hub. Session analysis includes five tabs:
 
-Since both providers here run flat subscriptions (cost $0), "top model" and the model charts rank by token volume — the number that actually moves.
-
-![Analytics](docs/screenshots/analytics.png)
+- **Insights** — combined token usage, reported session starts and tool calls, top model, and a trend coloured by provider. Active days and busiest day use observed tokens. Event-log insights expose the heatmap and projects for sources that record those details.
+- **Sessions** — one sortable, paginated history of sessions, timed calls and conversation-day observations, each labelled by provider and record type.
+- **Tools** — named calls, successful and failed results, and measured tool duration.
+- **Files** — recorded file modifications and directories from Claude and OpenAI event logs.
+- **Models** — one ranked table with model tokens, cache reads and writes, and reported call timing. The model selector filters the shared historical chart.
 
 ### Settings — credentials, display, data
 
@@ -175,7 +179,7 @@ flowchart TB
 ### 1. The always-on tracker (Docker) — recommended first step
 
 ```bash
-git clone <repo-url>
+git clone https://github.com/ninedter/llm-usage-tracker.git
 cd llm-usage-tracker
 
 # Provide an encryption key for stored credentials (once)
@@ -198,7 +202,7 @@ docker compose -f docker-compose.yml -f docker-compose.local-watchers.yml up -d
 ```bash
 npm install
 npm run dev            # Next.js dev server (UI + API) on :3000
-npm test               # vitest — 338 tests
+npm test               # hub tests with Vitest
 ```
 
 > `better-sqlite3` is deliberately built for system Node everywhere (tests, dev, Docker). If it ever complains about `NODE_MODULE_VERSION`, run `npm rebuild better-sqlite3`.
@@ -255,6 +259,32 @@ The Grok card reads the most recently modified blob whose decoded key ends in `.
 
 For Docker on the same Mac as Grok Bot, use the opt-in `docker-compose.local-watchers.yml` overlay. It mounts Grok Bot's cache read-only at `/grok-cache`; Grok Bot must be installed on the host. The directory also contains chat transcripts, but the tracker opens only blobs whose decoded key ends in `.weekly-usage.cache`.
 
+Grok Build records session activity separately from the Grok Bot quota cache. Once Grok Build has created `~/.grok/sessions`, add `-f docker-compose.grok-live.yml` to your usual Compose command to include its turns, tool calls and token counts in Monitor and Analytics.
+
+## IDE integration and Antigravity
+
+Install the tracker VSIX in **VS Code** or **Antigravity IDE** using **Extensions → Install from VSIX…**. Set `llmUsageTracker.hubUrl` in user settings if your hub runs somewhere other than `http://127.0.0.1:3789`. Open **LLM Usage** in the Activity Bar for provider windows, credits and tracked activity. Choose **LLM Usage Tracker: Open Antigravity Analytics** to open the charts in an editor tab. [Extension build and setup](integrations/vscode/README.md)
+
+For Antigravity history, run the collector on the machine that owns the conversations. From the repository root:
+
+```sh
+python3 integrations/antigravity/collector.py watch --interval 30
+```
+
+For a Docker hub on that machine, add `-f docker-compose.antigravity.yml` to your usual Compose invocation after the collector has written its first snapshot. Keep any existing Compose overlays. The additional mount exposes the exported metrics directory read-only. For a native hub, the collector and server use the same default directory.
+
+The dashboard shows one usage card each for Claude, OpenAI, Grok, and Antigravity. **Analytics → All** compares the four providers side by side. Each provider uses the same rows for quota used and remaining, reset time, sessions, input and output tokens, recorded USD cost, session duration, top model and tool activity. The activity period applies to recorded metrics. Account quotas use their own reset windows. **Not reported** means that the source does not supply a comparable value. In **Session analysis**, Antigravity’s recorded history, model token usage and timed calls appear in Insights, Models and Sessions. The **Frontier provider** selector applies to either section. The Antigravity dashboard card shows used and remaining quota for each model pool, its reset time and the reading time. On a macOS or Linux host with the Google Antigravity CLI (`agy`) signed in, start the quota reader alongside the history collector:
+
+```sh
+python3 integrations/antigravity-live/quota_watch.py --interval 120
+```
+
+Omit `--interval` for a single reading. The reader calls the official headless quota command (`agy -p "/quota"`). This account lookup uses zero model turns. The same Docker mount serves these readings. Session analysis includes conversation activity, token trends and model attribution as their respective collectors supply data. [Collector setup and field definitions](integrations/antigravity/README.md)
+
+Optional IDE invocation hooks record elapsed time for recent model calls and show median and 95th-percentile duration. Enable them in the Antigravity profile whose calls you want to observe. [Invocation hook setup](hooks/ANTIGRAVITY.md)
+
+The Antigravity views draw on the quota and model-activity breakdowns in [Antigravity Usage Monitor](https://github.com/yuhuan-dev/antigravity-usage-monitor).
+
 ## Multi-machine hub
 
 Several machines can report into one always-on tracker. Every usage row carries a `machine_id`:
@@ -276,7 +306,7 @@ docker compose up -d --build
 |---------|---------|---------|
 | `INGEST_TOKEN` | *(unset)* | Shared bearer token for `/api/ingest/v1`. **Unset means every ingest is refused with 503** — a hub on a tailnet must never accept anonymous writes. |
 | `NEXT_PUBLIC_HUB_URL` | `http://henrys-mac-mini:3789` | Where edge machines post. Env-only: no hostname is hardcoded in the app. |
-| `TZ` | `Asia/Phnom_Penh` | Day bucketing for `localtime` rollups. |
+| `TZ` | `Asia/Phnom_Penh` | Set this in `.env.local` to the collector host’s IANA timezone (for example, `Asia/Taipei`) so Docker groups session activity and Antigravity’s daily snapshots on the same calendar. |
 | `CLAUDE_USAGE_WINDOW` | `auto` | Set `weekly` for a weekly/model-only Claude display. Session metrics remain available in the API. Read from `.env.local` in Docker. |
 | `CLAUDE_CODE_USER_AGENT` | `claude-code/2.0.32` | `User-Agent` sent with the Claude Code OAuth usage request. Override if Anthropic starts rejecting the default. |
 | `CLAUDE_WEB_USER_AGENT` | recent desktop Chrome UA | `User-Agent` sent with claude.ai session-key requests (usage, prepaid balance). Override if claude.ai starts rejecting it. |
@@ -361,12 +391,17 @@ All routes return `{ "success": true, "data": ... }` or `{ "success": false, "er
 | Endpoint | Method | Description |
 |----------|--------|-------------|
 | `/api/live` | GET | Zero-I/O liveness probe (used by the container HEALTHCHECK) |
-| `/api/health` | GET | Provider connectivity — verifies Claude + OpenAI upstream access and local Grok cache. Each provider entry is `{ configured, connected, error?, code? }` |
+| `/api/health` | GET | Provider connectivity — verifies Claude + OpenAI upstream access and local Grok and Antigravity readings. Each provider entry is `{ configured, connected, error?, code? }` |
 | `/api/usage/claude` | GET | Claude quota windows + per-model breakdown + cloud/prepaid/extra credits (30 s server-side cache; `?fresh=1` bypasses it) |
 | `/api/usage/openai` | GET | ChatGPT/Codex quota windows + credit balance (30 s server-side cache; `?fresh=1` bypasses it) |
+| `/api/ide/v1/summary` | GET | Versioned editor summary of provider readings and tracked activity, with availability per section |
+| `/api/usage/antigravity` | GET | Saved conversation counts, timestamped account quota pools, and latest CLI token and context readings |
+| `/api/usage/antigravity/analytics` | GET | Per-source activity, daily observed step and token deltas, model breakdown, and latest reported model response |
+| `/api/usage/antigravity/invocations` | GET | Up to 100 completed model invocations with measured hook-to-hook duration |
 | `/api/usage/grok` | GET | Grok Bot's last locally saved weekly usage and on-demand spend |
 | `/api/organizations/claude` | POST | List organizations for a session key |
 | `/api/credentials` | GET/POST/DELETE | Encrypted credential storage (mutations invalidate the usage caches) |
+| `/api/monitor/current` | GET | Current activity for the four providers, filterable by provider and machine |
 | `/api/monitor/stats` | GET | Header stats (`?provider`, `?machine`) |
 | `/api/monitor/agents` | GET/POST | List (`?limit`, `?status`, `?provider`, `?machine`) / register agents |
 | `/api/monitor/agents/:id` | GET/PUT | Get / update one agent |
@@ -382,6 +417,8 @@ All routes return `{ "success": true, "data": ... }` or `{ "success": false, "er
 | `/api/ingest/v1` | POST | **Multi-machine ingestion** — Bearer-authenticated batch of events from a remote machine (401 without the token, 503 when `INGEST_TOKEN` is unset) |
 | `/api/machines` | GET | Machines the hub has heard from — `id`, `label`, `last_seen_at`; populates the machine filter |
 | `/api/hub-info` | GET | The hub's configured public URL (`NEXT_PUBLIC_HUB_URL`), read at request time for Settings |
+| `/api/analytics/provider-activity` | GET | Hub-wide comparison of reported activity by date and provider |
+| `/api/analytics/session-analysis` | GET | Shared session metrics, daily usage, provider-labelled records, models and tools scoped by provider, machine and date |
 | `/api/analytics/overview` | GET | Cost, sessions, tokens, top model, success rate (`?from&to&provider&machine`) |
 | `/api/analytics/trends` | GET | Bucketed activity/cost series (`?granularity=hourly\|daily`) |
 | `/api/analytics/sessions` | GET | Session table (`?sort&order&limit&offset`) |
@@ -394,7 +431,7 @@ Claude usage includes nullable `session`, `weekly`, `modelBreakdown`, `cloudCred
 
 The usage routes report failures with a typed `error.code`: `MISSING_CREDENTIALS` (401, nothing configured), `AUTH_EXPIRED` (401, credentials rejected) or `FETCH_ERROR` (502, upstream failed or timed out after 10 s).
 
-Every `/api/analytics/*` route and the four monitor read routes above take the same optional `?provider=` and `?machine=` filters; omitting either leaves that axis unscoped.
+Use `provider` and `machine` to narrow session analysis and current monitoring. The provider-activity comparison is hub-wide and accepts `provider`, `from` and `to`.
 
 ## Data management & retention
 
@@ -502,9 +539,12 @@ llm-usage-tracker/
 | Command | Description |
 |---------|-------------|
 | `npm run dev` | Next.js dev server (UI + API + Codex watcher) |
-| `npm test` | vitest suite (338 tests: schema, queries, purge, providers, codex ingest, claude transcripts, provider/machine filters, throttles, SSE, edge↔hub ingest contract) |
+| `npm test` | Hub tests for providers, analytics, dashboard, monitor, APIs and ingestion |
 | `npm run test:edge` | edge shipper suite (`node --test`, no dependencies to install) |
-| `npx tsc --noEmit` | Typecheck (CI runs lint, typecheck, both test suites and a build) |
+| `npm --prefix integrations/vscode test` | Editor extension tests |
+| `python3 -m unittest discover -s integrations/antigravity` | Antigravity collector tests |
+| `python3 -m unittest discover -s hooks/tests` | Antigravity invocation-hook tests |
+| `npm run typecheck` | Generate Next.js route types and typecheck the hub |
 | `npm run build` | Production build (standalone output + static assets) |
 | `npm run db:export` | Consistent DB snapshot out of the Docker volume |
 | `docker compose up -d --build` | Rebuild + restart the canonical tracker |

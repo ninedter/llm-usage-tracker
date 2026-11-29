@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getMonitorStats, abandonStaleSessions, archiveStaleAgents, runRetentionIfDue } from "@/lib/db";
+import { getMonitorStats } from "@/lib/db";
+import { maintainMonitor } from "@/lib/monitor/maintenance";
 import { readProvider } from "@/lib/provider-param";
 import { invalidMachineResponse, readMachine } from "@/lib/machine-param";
 import type { ApiResponse, MonitorStats } from "@/types";
@@ -12,14 +13,15 @@ export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<Mo
     const provider = readProvider(url);
     const machine = readMachine(url);
     if (machine === null) return invalidMachineResponse();
+    const scope = url.searchParams.get("provider");
+    if (scope === "grok" || scope === "antigravity") {
+      return NextResponse.json({
+        success: false,
+        error: { code: "HISTORY_UNAVAILABLE", message: "This source reports live activity at /api/monitor/current." },
+      }, { status: 422 });
+    }
 
-    // Clean up stale sessions periodically (runs every ~30s via SWR refresh).
-    // These sweeps stay global — retiring a finished agent isn't something the
-    // user's current provider tab should gate.
-    abandonStaleSessions();
-    archiveStaleAgents();
-    try { runRetentionIfDue(Date.now()); } catch (e) { console.error("[retention] auto-purge failed:", e); }
-
+    maintainMonitor();
     const stats = getMonitorStats(provider, machine);
     return NextResponse.json({ success: true, data: stats });
   } catch (error) {
