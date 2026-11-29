@@ -1,4 +1,4 @@
-export type ProviderId = "claude" | "openai" | "grok";
+export type ProviderId = "claude" | "openai" | "grok" | "antigravity";
 
 export type UsageLevel = "safe" | "moderate" | "critical";
 
@@ -130,6 +130,51 @@ export interface GrokUsageData {
   lastUpdated: string;
 }
 
+export interface AntigravityQuota {
+  name: string;
+  remainingPercent: number | null;
+  remainingAmount: number | null;
+  resetTime: string | null;
+  disabled: boolean;
+}
+
+export interface AntigravityHistorySource {
+  surface: "app" | "ide" | "cli";
+  state: "ok" | "empty" | "unreadable";
+  conversations: number;
+  steps: number;
+}
+
+export interface AntigravityUsageData {
+  quota?: {
+    observedAt: string;
+    source: string;
+    quotas: AntigravityQuota[];
+  };
+  invocationSummary?: {
+    calls: number;
+    medianMs: number;
+    p95Ms: number;
+    lastCompletedAt: string;
+  };
+  history: {
+    conversations: number;
+    steps: number;
+    surfaces?: AntigravityHistorySource[];
+    lastActivity: string | null;
+    observedAt: string;
+  } | null;
+  session: {
+    model: string | null;
+    inputTokens: number | null;
+    outputTokens: number | null;
+    contextPercent: number | null;
+    quotas: AntigravityQuota[];
+    observedAt: string;
+  } | null;
+  warnings: string[];
+}
+
 // --- API Responses ---
 
 export interface ApiResponse<T> {
@@ -145,13 +190,14 @@ export interface ProviderHealthEntry {
   configured: boolean;
   connected: boolean;
   error?: string;
-  code?: "MISSING_CREDENTIALS" | "AUTH_EXPIRED" | "FETCH_ERROR";
+  code?: "MISSING_CREDENTIALS" | "MISSING_SOURCE" | "AUTH_EXPIRED" | "FETCH_ERROR";
 }
 
 export interface ProviderHealth {
   claude: ProviderHealthEntry;
   openai: ProviderHealthEntry;
   grok: ProviderHealthEntry;
+  antigravity: ProviderHealthEntry;
 }
 
 // --- Agent Monitor ---

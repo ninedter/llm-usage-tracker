@@ -1,0 +1,170 @@
+# Antigravity call hook (optional)
+
+`antigravity-invocation.py` records Antigravity model calls: which are in
+flight right now, and how long completed ones took. It uses only the
+documented `PreInvocation` and `PostInvocation` hooks
+(<https://antigravity.google/docs/hooks>) and writes two small, sanitized
+files for the tracker to read: `live.json` for the Agent Monitor's live view,
+and `invocations.json` for call-duration history. It uses only the Python 3.9+
+standard library: no network, no installs.
+
+## Install
+
+Merge the single entry from [`antigravity-hooks.example.json`](antigravity-hooks.example.json)
+into one of the hook files Antigravity loads:
+
+- globally: `~/.gemini/config/hooks.json`
+- per workspace: `<workspace>/.agents/hooks.json`
+
+The top-level key (`llm-usage-tracker-invocations`) is the hook's name. Add it
+next to any hooks you already have; don't replace the file. Then change the
+example path to the absolute path of this checkout's
+`hooks/antigravity-invocation.py`. Keep the double quotes around it, because
+paths with spaces (such as `…/Git Related/…`) break otherwise. The script
+needs one argument, `pre` or `post`. The two payloads have the same shape,
+so the argument is the only way to tell them apart.
+
+```json
+"command": "python3 -I -S \"/Users/you/Code Projects/llm-usage-tracker/hooks/antigravity-invocation.py\" pre"
+```
+
+- `-I -S` starts an isolated interpreter without site-packages, which is
+  quicker and can't pick up stray modules.
+- On macOS, `/usr/bin/python3` is a stub that adds start-up time, and
+  start-up is counted in every duration (see below). An interpreter path such
+  as `/opt/homebrew/bin/python3` measures a little tighter.
+- `timeout: 5` gives headroom over the hook's 2 s lock wait. The host default
+  is 30 s.
+- To move the output or state, prefix the command with POSIX `sh` syntax,
+  for example
+  `"command": "ANTIGRAVITY_USAGE_DIR=\"/abs/usage dir\" python3 -I -S \"…/antigravity-invocation.py\" pre"`.
+  On Windows, set the variables in the environment instead.
+
+## Output
+
+`$ANTIGRAVITY_USAGE_DIR/invocations.json` (default
+`~/.llm-usage-tracker/antigravity/`, next to `collector.py`'s
+`history.json` and `session.json`). Each completed call replaces it
+atomically with mode `0644`:
+
+```json
+{"version":1,"calls":[{"model":"gemini-3.6-flash-medium","completedAt":"2026-11-29T11:42:41.565Z","durationMs":1234}]}
+```
+
+- It holds up to 100 completed calls, newest first.
+- `model` is `null` when the name is absent or doesn't look like a model
+  label. For example, anything starting with `/` or `~`, or longer than
+  128 characters, becomes `null`.
+- The file appears after the first completed call.
+
+### Live view: `live.json`
+
+Every event (pre and post) replaces `$ANTIGRAVITY_USAGE_DIR/live.json`
+atomically with mode `0644`. The tracker's Agent Monitor reads it through
+`src/lib/monitor/antigravity-live.ts`:
+
+```json
+{"version":1,"updatedAt":"2026-11-29T11:42:41.565Z","activeTtlMs":900000,
+ "active":[{"id":"3f9c…16 hex","session":"a1b2…16 hex","model":"gemini-3.6-flash-medium",
+            "startedAt":"2026-11-29T11:42:40.100Z","expiresAt":"2026-11-29T11:57:40.100Z"}],
+ "recent":[{"id":"…","session":"…","model":"…","startedAt":"…","completedAt":"…"}]}
+```
+
+- `active` lists calls whose PreInvocation has no PostInvocation yet. Each one
+  is shown for at most 15 minutes (`expiresAt`), so a call whose post never
+  fires, such as a failed or cancelled one, stops counting as in flight.
+- `recent` lists calls completed in the last 10 minutes.
+- `id` is the same for a call while in flight and after it completes.
+- `session` is the same for every call of one conversation.
+- Both are HMAC-SHA256 digests under the per-install salt, cut to 16 hex
+  digits. They can't be reversed or matched against a conversation UUID.
+- `session` is `null` for a call recorded by an older version of this hook.
+- Nothing else is stored: no prompts, paths or conversation ids.
+
+The tracker reports a start or completion only if it happened in the last 5
+minutes, and an in-flight call only until its `expiresAt`. With an older hook
+that writes only `invocations.json`, it falls back to the completed calls there,
+without session attribution.
+
+## What `durationMs` measures
+
+`durationMs` is wall-clock time from the end of the PreInvocation hook (the
+host waits for it before calling the model) to the start of the matching
+PostInvocation hook. That is the model call plus the host spawning the post
+hook and that hook's interpreter start-up.
+
+Measured on macOS, a simulated 100 ms call read as about 130 ms with
+Homebrew Python 3.14 and about 143 ms with `/usr/bin/python3`. Treat values
+as latency trends, not exact billing figures.
+
+- If the clock steps backwards mid-call, that call is dropped.
+- If the machine sleeps mid-call, the sleep is counted.
+
+## Matching rules
+
+Pairs are keyed by `(conversationId, invocationNum)`. `initialNumSteps`
+distinguishes invocations that reuse an `invocationNum`. Two events with the
+same key count as the same invocation unless both carry `initialNumSteps`
+and the values differ.
+
+| Situation | Result |
+|---|---|
+| Duplicate pre for the same invocation | The first start is kept. |
+| Pre replayed after its pair completed | Ignored (remembered for 24 h, up to 1024 pairs). |
+| Duplicate or replayed post | Ignored; the call is recorded once. |
+| New pre with the same `invocationNum` but different `initialNumSteps` | Treated as a new call, which replaces an orphaned earlier pre. |
+| Post whose `initialNumSteps` differs from the pending pre's | Ignored, so a late post for a replaced orphan can't steal the newer pre. |
+| Either side omits `initialNumSteps` | The pair still matches, and replays are still suppressed. Without the field, an `invocationNum` that restarts within 24 h can't be told apart from a replay, so that call is skipped. |
+| Post with no pending pre | Ignored. |
+| Pre older than 1 h | Expires; a later post is unmatched. |
+
+At most 256 pairs can be pending.
+
+Concurrent hook runs, such as several conversations at once, are serialized
+with an exclusive lock on `state.lock`. If the lock stays busy for 2 s, the
+event is dropped rather than stalling the agent.
+
+## Privacy and safety
+
+- **stdout:** always exactly `{}` (neutral: no injected steps, no
+  termination) with exit code 0. That holds for malformed or oversized
+  (>16 MiB) input, unwritable directories, and any other failure. Set
+  `ANTIGRAVITY_HOOK_DEBUG=1` to see the failing exception's type on stderr.
+- **What is read:** only `conversationId`, `invocationNum`,
+  `initialNumSteps` and `modelName`.
+- **What is never stored:** `lastUserInput`, `transcriptPath`,
+  `workspacePaths` and `artifactDirectoryPath`.
+- **Conversation IDs:** never written to disk. Pair keys are HMAC-SHA256
+  digests under a random per-install salt, so they can't be matched against
+  a known UUID either.
+- **Private state:** lives in `$ANTIGRAVITY_STATE_DIR` (default
+  `~/.llm-usage-tracker/antigravity-state`). The hook creates that directory
+  as `0700` and its `state.json` as `0600`. State is capped: 256 pending,
+  1024 completed keys, 100 calls.
+- **Placement:** the hook refuses to run if the state directory is the usage
+  directory or sits inside it. It also refuses relative paths.
+- **Existing paths:** the hook never chmods them. The only modes it sets are
+  on the temp files it creates and then renames into place.
+- **Docker:** mount the usage directory read-only for the tracker
+  (`docker-compose.antigravity.yml` mounts it at `/antigravity-usage`, and
+  both files live there). Never mount the state directory.
+
+## Not covered by the docs
+
+The Antigravity docs don't say whether `command` runs through a shell. The
+quoting above assumes it does, as "shell command" suggests. They also don't
+say whether PostInvocation fires for failed or cancelled calls. If it
+doesn't, the pre expires unmatched after an hour and no call is recorded.
+
+## Tests
+
+```sh
+python3 -m unittest discover -s hooks/tests -p 'test_*.py'
+npx vitest run src/lib/monitor/__tests__/antigravity-live.test.ts
+```
+
+The tests run the real script as Antigravity would, against a fixture shaped
+like the documented payload, in temporary directories whose names contain
+spaces. They cover concurrency, replays, orphans, expiry, size bounds, file
+modes, privacy (no IDs, prompts or paths on disk), and executing the example
+config through `/bin/sh`.

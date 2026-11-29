@@ -1,11 +1,19 @@
 "use client";
 
+import Image from "next/image";
 import { ConnectionBadge } from "@/components/ui/StatusBadge";
+import { PROVIDER_INFO } from "@/lib/constants";
+import type { ProviderId } from "@/types";
+
+const productIcons = {
+  claude: "/icons/providers/claude.svg",
+  openai: "/icons/providers/chatgpt.svg",
+  grok: "/icons/providers/grok.svg",
+  antigravity: "/icons/providers/antigravity.svg",
+} satisfies Record<ProviderId, string>;
 
 interface ProviderCardProps {
-  name: string;
-  color: string;
-  icon: React.ReactNode;
+  provider: ProviderId;
   connected: boolean;
   lastUpdated?: string;
   error?: string;
@@ -13,14 +21,14 @@ interface ProviderCardProps {
 }
 
 export function ProviderCard({
-  name,
-  color,
-  icon,
+  provider,
   connected,
   lastUpdated,
   error,
   children,
 }: ProviderCardProps) {
+  const { displayName, color } = PROVIDER_INFO[provider];
+  const monochrome = provider === "openai" || provider === "grok";
   return (
     <div className="flex h-full flex-col overflow-hidden rounded-xl border border-zinc-200 bg-white dark:border-zinc-800 dark:bg-zinc-900">
       {/* Header accent line */}
@@ -31,13 +39,20 @@ export function ProviderCard({
         <div className="mb-4 flex items-center justify-between">
           <div className="flex items-center gap-2.5">
             <div
-              className="flex h-8 w-8 items-center justify-center rounded-lg"
-              style={{ backgroundColor: color + "20", color }}
+              className="flex size-8 shrink-0 items-center justify-center rounded-lg"
+              style={{ backgroundColor: color + "20" }}
             >
-              {icon}
+              <Image
+                src={productIcons[provider]}
+                alt=""
+                width={20}
+                height={20}
+                unoptimized
+                className={`size-5 shrink-0 object-contain${monochrome ? " dark:invert" : ""}`}
+              />
             </div>
             <h3 className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-              {name}
+              {displayName}
             </h3>
           </div>
           <ConnectionBadge
@@ -58,7 +73,7 @@ export function ProviderCard({
         {/* Footer */}
         {lastUpdated && (
           <p className="mt-4 text-xs text-zinc-400 dark:text-zinc-500">
-            Updated {formatRelativeTime(lastUpdated)}
+            Updated <time dateTime={lastUpdated} title={new Date(lastUpdated).toLocaleString()}>{formatRelativeTime(lastUpdated)}</time>
           </p>
         )}
       </div>

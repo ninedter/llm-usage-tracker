@@ -1,3 +1,5 @@
+import { grokHookSessionIds } from "@/lib/monitor/grok-live";
+import { grokHookScope } from "@/lib/monitor/grok-hook-scope";
 import Database from "better-sqlite3";
 import { join } from "path";
 import { existsSync, mkdirSync, statSync } from "fs";
@@ -440,10 +442,16 @@ export function listAgents(filters?: {
   machine_id?: string;
   limit?: number;
   offset?: number;
+  /** Live monitoring only: working/idle agents of active, non-stale sessions (see STALE_SESSION_MS). */
+  current?: boolean;
 }): AgentRecord[] {
   const clauses: string[] = [];
   const values: unknown[] = [];
 
+  if (filters?.current) {
+    clauses.push("a.status IN ('working', 'idle') AND s.status = 'active' AND s.updated_at >= ?");
+    values.push(Date.now() - STALE_SESSION_MS);
+  }
   if (filters?.machine_id) { clauses.push("a.machine_id = ?"); values.push(filters.machine_id); }
   if (filters?.session_id) { clauses.push("a.session_id = ?"); values.push(filters.session_id); }
   if (filters?.status) { clauses.push("a.status = ?"); values.push(filters.status); }
@@ -451,6 +459,7 @@ export function listAgents(filters?: {
   if (filters?.provider) { clauses.push("s.provider = ?"); values.push(filters.provider); }
 
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
+  const grok = filters?.current ? grokHookScope(filters.provider, filters.machine_id) : { sql: "", args: [] };
   const limit = filters?.limit ?? 100;
   const offset = filters?.offset ?? 0;
 
@@ -461,10 +470,10 @@ export function listAgents(filters?: {
     SELECT a.*, COALESCE(s.provider, 'anthropic') AS provider
     FROM agents a
     LEFT JOIN sessions s ON s.id = a.session_id AND s.machine_id = a.machine_id
-    ${where}
+    ${where}${grok.sql}
     ORDER BY a.started_at DESC
     LIMIT ? OFFSET ?
-  `).all(...values, limit, offset) as AgentRecord[];
+  `).all(...values, ...grok.args, limit, offset) as AgentRecord[];
 }
 
 export function getAgentChildren(parentId: string, machineId?: string): AgentRecord[] {
@@ -597,11 +606,37 @@ export function listEvents(agentId: string, filters?: {
 // Newest events across every agent — hydrates the Activity feed, which would
 // otherwise show only events broadcast over SSE while the page happens to be
 // open (Codex backfill, for one, is never broadcast).
-export function listRecentEvents(limit = 100, provider?: DbProvider, machineId?: string): AgentEvent[] {
+export function listRecentEvents(limit = 100, provider?: DbProvider, machineId?: string, current = false): AgentEvent[] {
+  if (current) {
+    const grok = grokHookScope(provider, machineId);
+    // Session-first, so the plan starts from a sessions index (status, or machine
+    // when scoped) and reads each live session's events through
+    // idx_events_machine_session. A correlated EXISTS walked idx_events_timestamp
+    // across the entire event history instead, even when no session was active.
+    // CROSS JOIN pins that join order in SQLite. Scope filters go on the session
+    // row (equal to the event's through the join, as in listSessions): a constant
+    // e.machine_id would steer SQLite onto idx_events_machine_ts and every event
+    // that machine ever sent.
+    return getDb().prepare(`
+      SELECT e.* FROM sessions s
+      CROSS JOIN agent_events e ON e.machine_id = s.machine_id AND e.session_id = s.id
+      WHERE s.status = 'active' AND s.updated_at >= ?${pSql("s.", provider, machineId)}${grok.sql}
+      ORDER BY e.timestamp DESC, e.id DESC
+      LIMIT ?
+    `).all(Date.now() - STALE_SESSION_MS, ...pArg(provider, machineId), ...grok.args, limit) as AgentEvent[];
+  }
   return getDb().prepare(
     `SELECT * FROM agent_events WHERE 1=1${pSql("", provider, machineId)} ORDER BY timestamp DESC, id DESC LIMIT ?`
   ).all(...pArg(provider, machineId), limit) as AgentEvent[];
 }
+
+// "Current" for live monitoring = a session still marked active and updated within
+// the stale cutoff. abandonStaleSessions() later marks the same sessions abandoned
+// (from the stats sweep) and session_end completes them; the updated_at check keeps
+// a stale session out even before that sweep has run. Persisted history is
+// untouched; only the monitor's opt-in `scope=current` reads use this. Rows match
+// on machine_id too: session ids are only unique per machine.
+const STALE_SESSION_MS = 5 * 60 * 1000;
 
 export function listSessionEvents(sessionId: string, filters?: {
   event_type?: string;
@@ -686,11 +721,13 @@ export function upsertCodexIngest(row: CodexIngestRow): void {
 
 // --- Sessions with aggregated data ---
 
-export function listSessions(limit = 50, provider?: DbProvider, machineId?: string): AgentSession[] {
+export function listSessions(limit = 50, provider?: DbProvider, machineId?: string, current = false): AgentSession[] {
   const clauses: string[] = [];
   const values: unknown[] = [];
+  if (current) { clauses.push("s.status = 'active' AND s.updated_at >= ?"); values.push(Date.now() - STALE_SESSION_MS); }
   if (provider) { clauses.push("s.provider = ?"); values.push(provider); }
   if (machineId) { clauses.push("s.machine_id = ?"); values.push(machineId); }
+  const grok = current ? grokHookScope(provider, machineId) : { sql: "", args: [] };
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
 
   // Every correlated read below matches machine_id as well as the id: session
@@ -714,11 +751,11 @@ export function listSessions(limit = 50, provider?: DbProvider, machineId?: stri
       s.updated_at as last_activity
     FROM sessions s
     LEFT JOIN agents a ON a.session_id = s.id AND a.machine_id = s.machine_id
-    ${where}
+    ${where}${grok.sql}
     GROUP BY s.machine_id, s.id
     ORDER BY s.updated_at DESC
     LIMIT ?
-  `).all(...values, limit) as AgentSession[];
+  `).all(...values, ...grok.args, limit) as AgentSession[];
 }
 
 export function getSessionAgents(sessionId: string, machineId?: string): AgentRecord[] {
@@ -975,7 +1012,7 @@ export function runRetentionIfDue(nowMs: number): import("@/types").PurgeResult 
 
 // Abandon stale sessions (idle > 5 minutes)
 export function abandonStaleSessions(): number {
-  const cutoff = Date.now() - 5 * 60 * 1000;
+  const cutoff = Date.now() - STALE_SESSION_MS;
   const result = prep("UPDATE sessions SET status = 'abandoned', ended_at = ? WHERE status = 'active' AND updated_at < ?").run(Date.now(), cutoff);
   // Also complete their agents
   if (result.changes > 0) {
@@ -1100,21 +1137,47 @@ const mSql = (machineId?: string) => (machineId ? " AND machine_id = ?" : "");
 
 // Per-day cost/tokens for a single provider, derived live from token_usage
 // because the daily_usage rollup isn't provider-aware.
+const analyticsRosters = new WeakMap<Database.Database, string>();
+
+/** Read views keep Grok's Claude-compatible hook copies out of Claude and combined session analysis. */
+export function getAnalyticsDb(): Database.Database {
+  const connection = getDb();
+  if (!analyticsRosters.has(connection)) {
+    connection.exec(`
+      CREATE TEMP TABLE analytics_grok_ids (id TEXT PRIMARY KEY) WITHOUT ROWID;
+      CREATE TEMP VIEW analytics_sessions AS SELECT * FROM main.sessions
+        WHERE machine_id <> 'local' OR provider <> 'anthropic' OR id NOT IN (SELECT id FROM analytics_grok_ids);
+      CREATE TEMP VIEW analytics_events AS SELECT * FROM main.agent_events
+        WHERE machine_id <> 'local' OR provider <> 'anthropic' OR session_id NOT IN (SELECT id FROM analytics_grok_ids);
+    `);
+    analyticsRosters.set(connection, "[]");
+  }
+  const roster = JSON.stringify(grokHookSessionIds());
+  if (analyticsRosters.get(connection) !== roster) {
+    connection.transaction(() => {
+      connection.prepare("DELETE FROM analytics_grok_ids").run();
+      connection.prepare("INSERT OR IGNORE INTO analytics_grok_ids SELECT value FROM json_each(?)").run(roster);
+    })();
+    analyticsRosters.set(connection, roster);
+  }
+  return connection;
+}
+
 function providerCostRows(from: number, to: number, provider: DbProvider, machineId?: string) {
-  return getDb().prepare(`
+  return getAnalyticsDb().prepare(`
     SELECT
       strftime('%Y-%m-%d', s.started_at / 1000, 'unixepoch', 'localtime') as date,
       SUM(t.cost) as cost,
       SUM(t.input_tokens + t.output_tokens) as tokens
     FROM token_usage t
-    JOIN sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
+    JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
     WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
     GROUP BY date
   `).all(from, to, ...pArg(provider, machineId)) as { date: string; cost: number; tokens: number }[];
 }
 
 export function getAnalyticsOverview(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").AnalyticsOverview {
-  const d = getDb();
+  const d = getAnalyticsDb();
   const periodLength = to - from;
   const prevFrom = from - periodLength;
   const prevTo = from;
@@ -1129,21 +1192,21 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
       COALESCE(SUM(input_tokens), 0) as total_input_tokens,
       COALESCE(SUM(output_tokens), 0) as total_output_tokens
     FROM token_usage t
-    JOIN sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
+    JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
     WHERE s.started_at >= ? AND s.started_at < ?${sP}
   `).get(from, to, ...pa) as { total_cost: number; total_input_tokens: number; total_output_tokens: number };
 
   // Session count from sessions table directly (independent of token data)
   const sessionData = d.prepare(`
     SELECT COUNT(*) as session_count
-    FROM sessions
+    FROM analytics_sessions
     WHERE started_at >= ? AND started_at < ?${eP}
   `).get(from, to, ...pa) as { session_count: number };
 
   const prev = d.prepare(`
     SELECT COALESCE(SUM(cost), 0) as total_cost
     FROM token_usage t
-    JOIN sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
+    JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
     WHERE s.started_at >= ? AND s.started_at < ?${sP}
   `).get(prevFrom, prevTo, ...pa) as { total_cost: number };
 
@@ -1153,7 +1216,7 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
 
   const avgDuration = d.prepare(`
     SELECT COALESCE(AVG(COALESCE(ended_at, ?) - started_at), 0) as avg_ms
-    FROM sessions
+    FROM analytics_sessions
     WHERE started_at >= ? AND started_at < ?${eP}
   `).get(Date.now(), from, to, ...pa) as { avg_ms: number };
 
@@ -1165,7 +1228,7 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
            SUM(cost) as model_cost,
            SUM(input_tokens + output_tokens) as model_tokens
     FROM token_usage t
-    JOIN sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
+    JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
     WHERE s.started_at >= ? AND s.started_at < ?${sP}
     GROUP BY model ORDER BY model_cost DESC, model_tokens DESC LIMIT 1
   `).get(from, to, ...pa) as { model: string; model_cost: number; model_tokens: number } | undefined;
@@ -1174,13 +1237,13 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
     SELECT
       COUNT(CASE WHEN event_type = 'tool_call' THEN 1 END) as calls,
       COUNT(CASE WHEN event_type = 'tool_result' THEN 1 END) as results
-    FROM agent_events
+    FROM analytics_events
     WHERE timestamp >= ? AND timestamp < ?${eP}
   `).get(from, to, ...pa) as { calls: number; results: number };
 
   const toolFailures = d.prepare(`
     SELECT COUNT(*) as failures
-    FROM agent_events
+    FROM analytics_events
     WHERE event_type = 'tool_result' AND timestamp >= ? AND timestamp < ?${eP}
       AND (summary LIKE '%error%' OR summary LIKE '%fail%' OR summary LIKE '%Error%')
   `).get(from, to, ...pa) as { failures: number };
@@ -1212,7 +1275,7 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
 }
 
 export function getAnalyticsTrends(from: number, to: number, granularity: "hourly" | "daily", provider?: DbProvider, machineId?: string): import("@/types").TrendPoint[] {
-  const d = getDb();
+  const d = getAnalyticsDb();
   const bucketExpr = granularity === "daily" ? "%Y-%m-%d" : "%Y-%m-%dT%H:00";
   const eP = pSql("", provider, machineId);
   const pa = pArg(provider, machineId);
@@ -1221,14 +1284,14 @@ export function getAnalyticsTrends(from: number, to: number, granularity: "hourl
   // must show even when no token/cost data was captured for it.
   const sessionRows = d.prepare(`
     SELECT strftime('${bucketExpr}', started_at / 1000, 'unixepoch', 'localtime') as date, COUNT(*) as n
-    FROM sessions
+    FROM analytics_sessions
     WHERE started_at >= ? AND started_at < ?${eP}
     GROUP BY date
   `).all(from, to, ...pa) as { date: string; n: number }[];
 
   const eventRows = d.prepare(`
     SELECT strftime('${bucketExpr}', timestamp / 1000, 'unixepoch', 'localtime') as date, COUNT(*) as n
-    FROM agent_events
+    FROM analytics_events
     WHERE timestamp >= ? AND timestamp < ?${eP}
     GROUP BY date
   `).all(from, to, ...pa) as { date: string; n: number }[];
@@ -1287,7 +1350,7 @@ export function getAnalyticsTrends(from: number, to: number, granularity: "hourl
 }
 
 export function getSessionAnalytics(from: number, to: number, sort = "started_at", order = "desc", limit = 20, offset = 0, provider?: DbProvider, machineId?: string): import("@/types").SessionAnalyticRow[] {
-  const d = getDb();
+  const d = getAnalyticsDb();
   const validSorts: Record<string, string> = {
     started_at: "s.started_at",
     cost: "cost",
@@ -1310,14 +1373,14 @@ export function getSessionAnalytics(from: number, to: number, sort = "started_at
       COALESCE(tu.cost, 0) as cost,
       COALESCE(ec.tool_count, 0) as tool_count,
       s.started_at
-    FROM sessions s
+    FROM analytics_sessions s
     LEFT JOIN (
       SELECT machine_id, session_id, SUM(input_tokens + output_tokens) AS total_tokens, SUM(cost) AS cost
       FROM token_usage GROUP BY machine_id, session_id
     ) tu ON tu.session_id = s.id AND tu.machine_id = s.machine_id
     LEFT JOIN (
       SELECT machine_id, session_id, COUNT(*) AS tool_count
-      FROM agent_events WHERE event_type = 'tool_call' GROUP BY machine_id, session_id
+      FROM analytics_events WHERE event_type = 'tool_call' GROUP BY machine_id, session_id
     ) ec ON ec.session_id = s.id AND ec.machine_id = s.machine_id
     WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
     ORDER BY ${sortCol} ${sortOrder}
@@ -1326,7 +1389,7 @@ export function getSessionAnalytics(from: number, to: number, sort = "started_at
 }
 
 export function getToolAnalytics(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").ToolAnalytics {
-  const d = getDb();
+  const d = getAnalyticsDb();
   const eP = pSql("", provider, machineId);
   const pa = pArg(provider, machineId);
 
@@ -1338,7 +1401,7 @@ export function getToolAnalytics(from: number, to: number, provider?: DbProvider
       0 as failure_count,
       100.0 as success_rate,
       0 as avg_duration_ms
-    FROM agent_events
+    FROM analytics_events
     WHERE event_type = 'tool_call' AND tool_name IS NOT NULL
       AND timestamp >= ? AND timestamp < ?${eP}
     GROUP BY tool_name
@@ -1348,7 +1411,7 @@ export function getToolAnalytics(from: number, to: number, provider?: DbProvider
   // One grouped scan for failures (SQLite LIKE is already case-insensitive
   // for ASCII, so two patterns cover error/Error/FAIL/fail).
   const failureRows = d.prepare(`
-    SELECT tool_name, COUNT(*) as cnt FROM agent_events
+    SELECT tool_name, COUNT(*) as cnt FROM analytics_events
     WHERE event_type = 'tool_result' AND tool_name IS NOT NULL
       AND timestamp >= ? AND timestamp < ?${eP}
       AND (summary LIKE '%error%' OR summary LIKE '%fail%')
@@ -1369,7 +1432,7 @@ export function getToolAnalytics(from: number, to: number, provider?: DbProvider
           PARTITION BY agent_id, tool_name ORDER BY timestamp
           ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING
         ) AS last_call_ts
-      FROM agent_events
+      FROM analytics_events
       WHERE event_type IN ('tool_call','tool_result') AND tool_name IS NOT NULL
         AND timestamp >= ? AND timestamp < ?${eP}
     )
@@ -1396,7 +1459,7 @@ export function getToolAnalytics(from: number, to: number, provider?: DbProvider
       timestamp,
       1 as success,
       0 as duration_ms
-    FROM agent_events
+    FROM analytics_events
     WHERE event_type = 'tool_call' AND tool_name IS NOT NULL
       AND timestamp >= ? AND timestamp < ?${eP}
     ORDER BY timestamp DESC
@@ -1407,11 +1470,11 @@ export function getToolAnalytics(from: number, to: number, provider?: DbProvider
 }
 
 export function getFileAnalytics(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").FileAnalytics {
-  const d = getDb();
+  const d = getAnalyticsDb();
 
   const rows = d.prepare(`
     SELECT files_affected, tool_name
-    FROM agent_events
+    FROM analytics_events
     WHERE files_affected IS NOT NULL AND files_affected != ''
       AND timestamp >= ? AND timestamp < ?${pSql("", provider, machineId)}
   `).all(from, to, ...pArg(provider, machineId)) as { files_affected: string; tool_name: string | null }[];
@@ -1462,7 +1525,7 @@ export function getFileAnalytics(from: number, to: number, provider?: DbProvider
 }
 
 export function getModelAnalytics(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").ModelAnalytics {
-  const d = getDb();
+  const d = getAnalyticsDb();
 
   const models = d.prepare(`
     SELECT
@@ -1473,7 +1536,7 @@ export function getModelAnalytics(from: number, to: number, provider?: DbProvide
       SUM(t.cache_read_tokens) as cache_read_tokens,
       SUM(t.cache_write_tokens) as cache_write_tokens
     FROM token_usage t
-    JOIN sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
+    JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
     WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
     GROUP BY t.model
     ORDER BY cost DESC
@@ -1489,7 +1552,7 @@ export function getModelAnalytics(from: number, to: number, provider?: DbProvide
           SUM(t.cost) as cost,
           SUM(t.input_tokens + t.output_tokens) as tokens
         FROM token_usage t
-        JOIN sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
+        JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
         WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
         GROUP BY date, t.model
         ORDER BY date ASC
@@ -1514,7 +1577,7 @@ const EXPLORE_TOOLS = "('Read', 'Grep', 'Glob', 'WebFetch', 'WebSearch', 'web_se
 const MODIFY_TOOLS = "('Edit', 'Write', 'NotebookEdit', 'apply_patch')";
 
 export function getUsageInsights(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").UsageInsights {
-  const d = getDb();
+  const d = getAnalyticsDb();
   const eP = pSql("", provider, machineId);
   const aeP = pSql("ae.", provider, machineId);
   const sP = pSql("s.", provider, machineId);
@@ -1525,7 +1588,7 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
       CAST(strftime('%w', timestamp / 1000, 'unixepoch', 'localtime') AS INTEGER) as dow,
       CAST(strftime('%H', timestamp / 1000, 'unixepoch', 'localtime') AS INTEGER) as hour,
       COUNT(*) as events
-    FROM agent_events
+    FROM analytics_events
     WHERE timestamp >= ? AND timestamp < ?${eP}
     GROUP BY dow, hour
   `).all(from, to, ...pa) as import("@/types").HeatmapCell[];
@@ -1538,8 +1601,8 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
       SUM(CASE WHEN ae.event_type = 'tool_call' THEN 1 ELSE 0 END) as tool_calls,
       COUNT(DISTINCT strftime('%Y-%m-%d', ae.timestamp / 1000, 'unixepoch', 'localtime')) as active_days,
       MAX(s.updated_at) as last_active
-    FROM sessions s
-    LEFT JOIN agent_events ae ON ae.session_id = s.id AND ae.machine_id = s.machine_id AND ae.timestamp >= ? AND ae.timestamp < ?${aeP}
+    FROM analytics_sessions s
+    LEFT JOIN analytics_events ae ON ae.session_id = s.id AND ae.machine_id = s.machine_id AND ae.timestamp >= ? AND ae.timestamp < ?${aeP}
     WHERE s.started_at >= ? AND s.started_at < ?${sP}
     GROUP BY s.project
     ORDER BY events DESC
@@ -1548,7 +1611,7 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
 
   const dayRows = d.prepare(`
     SELECT strftime('%Y-%m-%d', timestamp / 1000, 'unixepoch', 'localtime') as date, COUNT(*) as events
-    FROM agent_events
+    FROM analytics_events
     WHERE timestamp >= ? AND timestamp < ?${eP}
     GROUP BY date
     ORDER BY events DESC
@@ -1556,7 +1619,7 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
 
   const peakHourRow = d.prepare(`
     SELECT CAST(strftime('%H', timestamp / 1000, 'unixepoch', 'localtime') AS INTEGER) as hour, COUNT(*) as events
-    FROM agent_events
+    FROM analytics_events
     WHERE timestamp >= ? AND timestamp < ?${eP}
     GROUP BY hour
     ORDER BY events DESC
@@ -1571,23 +1634,23 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
       COALESCE(MAX(
         COALESCE(
           s.ended_at,
-          (SELECT MAX(ae.timestamp) FROM agent_events ae WHERE ae.session_id = s.id AND ae.machine_id = s.machine_id),
+          (SELECT MAX(ae.timestamp) FROM analytics_events ae WHERE ae.session_id = s.id AND ae.machine_id = s.machine_id),
           s.started_at
         ) - s.started_at
       ), 0) as longest_ms
-    FROM sessions s
+    FROM analytics_sessions s
     WHERE s.started_at >= ? AND s.started_at < ?${sP}
   `).get(from, to, ...pa) as { n: number; longest_ms: number };
 
   const eventCount = d.prepare(
-    `SELECT COUNT(*) as n FROM agent_events WHERE timestamp >= ? AND timestamp < ?${eP}`
+    `SELECT COUNT(*) as n FROM analytics_events WHERE timestamp >= ? AND timestamp < ?${eP}`
   ).get(from, to, ...pa) as { n: number };
 
   const toolMix = d.prepare(`
     SELECT
       SUM(CASE WHEN tool_name IN ${EXPLORE_TOOLS} THEN 1 ELSE 0 END) as explore_calls,
       SUM(CASE WHEN tool_name IN ${MODIFY_TOOLS} THEN 1 ELSE 0 END) as modify_calls
-    FROM agent_events
+    FROM analytics_events
     WHERE event_type = 'tool_call' AND timestamp >= ? AND timestamp < ?${eP}
   `).get(from, to, ...pa) as { explore_calls: number | null; modify_calls: number | null };
 
@@ -1600,7 +1663,7 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
   let execModify = 0;
   const execHeads = d.prepare(`
     SELECT substr(content, 1, 300) as head
-    FROM agent_events
+    FROM analytics_events
     WHERE event_type = 'tool_call' AND tool_name = 'exec' AND content IS NOT NULL
       AND timestamp >= ? AND timestamp < ?${eP}
   `).all(from, to, ...pa) as { head: string }[];
@@ -1613,7 +1676,7 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
 
   const topTool = d.prepare(`
     SELECT tool_name, COUNT(*) as n
-    FROM agent_events
+    FROM analytics_events
     WHERE event_type = 'tool_call' AND tool_name IS NOT NULL AND timestamp >= ? AND timestamp < ?${eP}
     GROUP BY tool_name ORDER BY n DESC LIMIT 1
   `).get(from, to, ...pa) as { tool_name: string; n: number } | undefined;
@@ -1622,7 +1685,7 @@ export function getUsageInsights(from: number, to: number, provider?: DbProvider
   // (independent of the selected range so it reads as "as of now")
   const recentDays = d.prepare(`
     SELECT DISTINCT strftime('%Y-%m-%d', timestamp / 1000, 'unixepoch', 'localtime') as date
-    FROM agent_events
+    FROM analytics_events
     WHERE timestamp >= ?${eP}
   `).all(Date.now() - 60 * 86400000, ...pa) as { date: string }[];
   const daySet = new Set(recentDays.map(r => r.date));

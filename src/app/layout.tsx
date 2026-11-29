@@ -15,7 +15,7 @@ const geistMono = Geist_Mono({
 export const metadata: Metadata = {
   title: "LLM Usage Tracker",
   description:
-    "Track your AI usage across Claude, OpenAI, and Google Gemini in one dashboard.",
+    "Track Claude, OpenAI, Grok, and Antigravity usage from the dashboard and your editor.",
 };
 
 export default function RootLayout({

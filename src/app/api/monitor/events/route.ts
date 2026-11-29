@@ -1,3 +1,5 @@
+import { requestedLocalFeed } from "@/lib/monitor/current";
+import type { MonitorEvent } from "@/lib/monitor/frontier-types";
 import { NextRequest, NextResponse } from "next/server";
 import { listRecentEvents } from "@/lib/db";
 import { maybeRollupDaily, processMonitorEvent, validateEventInput } from "@/lib/monitor-ingest";
@@ -7,7 +9,7 @@ import type { ApiResponse, AgentEvent } from "@/types";
 
 // GET /api/monitor/events — Newest events across all agents (optionally one
 // provider), newest first. Hydrates the Activity feed on load/provider switch.
-export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<AgentEvent[]>>> {
+export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<MonitorEvent[]>>> {
   try {
     const url = new URL(req.url);
     const provider = readProvider(url);
@@ -15,7 +17,10 @@ export async function GET(req: NextRequest): Promise<NextResponse<ApiResponse<Ag
     if (machine === null) return invalidMachineResponse();
     const limit = Math.min(Math.max(parseInt(url.searchParams.get("limit") || "100", 10) || 100, 1), 500);
 
-    const events = listRecentEvents(limit, provider, machine);
+    // ?scope=current: only events of still-active sessions, so the live feed never replays ended ones.
+    const fileFeed = requestedLocalFeed(url, machine);
+    if (fileFeed) return NextResponse.json({ success: true, data: fileFeed.events.slice(0, limit) });
+    const events = listRecentEvents(limit, provider, machine, url.searchParams.get("scope") === "current");
     return NextResponse.json({ success: true, data: events });
   } catch (error) {
     return NextResponse.json(

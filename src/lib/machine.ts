@@ -14,6 +14,11 @@ export const LOCAL_MACHINE_ID = "local";
 export const MAX_MACHINE_ID_LENGTH = 128;
 export const MAX_MACHINE_LABEL_LENGTH = 128;
 
+// One batch is deliberately small: the hub writes to SQLite single-threaded, so
+// a huge batch would hold the write lock long enough to stall the local hook
+// path. Edges should chunk rather than send more.
+export const MAX_BATCH_SIZE = 500;
+
 /** Machine scope handed to the db helpers. `label` is display-only. */
 export interface MachineCtx {
   id: string;

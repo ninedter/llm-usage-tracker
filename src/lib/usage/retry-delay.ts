@@ -16,7 +16,7 @@ export function usageRetryDelay(
   retryIntervalMs = 5_000,
   random: () => number = Math.random
 ): number {
-  if (code === "MISSING_CREDENTIALS") return REFRESH_INTERVALS.usage;
+  if (code === "MISSING_CREDENTIALS" || code === "MISSING_SOURCE") return REFRESH_INTERVALS.usage;
   const backoff = ~~((random() + 0.5) * (1 << Math.min(retryCount, 8))) * retryIntervalMs;
   return Math.min(backoff, REFRESH_INTERVALS.usage);
 }

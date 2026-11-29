@@ -5,7 +5,12 @@ const nextConfig: NextConfig = {
   allowedDevOrigins: ["127.0.0.1"],
   serverExternalPackages: ["better-sqlite3"],
   outputFileTracingExcludes: {
-    "*": ["node_modules/typescript/**"],
+    // Runtime data is provided by the hub operator. A native development
+    // checkout can also contain private data alongside editor build artifacts.
+    "/*": [
+      "node_modules/typescript/**", ".env*", "credentials.enc.json",
+      ".data/**", ".docker-data/**", "build/**", "dist-electron/**", "integrations/**",
+    ],
   },
 };
 

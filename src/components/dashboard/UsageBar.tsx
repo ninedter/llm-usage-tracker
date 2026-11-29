@@ -12,6 +12,8 @@ interface UsageBarProps {
   label: string;
   percentage: number;
   level: UsageLevel;
+  percentageLabel?: string;
+  detail?: string;
   used?: string;
   limit?: string;
   resetTime?: string | null;
@@ -21,11 +23,15 @@ export function UsageBar({
   label,
   percentage,
   level,
+  percentageLabel,
+  detail,
   used,
   limit,
   resetTime,
 }: UsageBarProps) {
   const clampedPct = Math.min(100, Math.max(0, percentage));
+  const value = percentageLabel ?? `${clampedPct.toFixed(1)}%`;
+  const caption = used && limit ? `${used} / ${limit}` : detail;
 
   return (
     <div>
@@ -34,24 +40,28 @@ export function UsageBar({
           {label}
         </span>
         <span className="text-sm font-semibold text-zinc-900 dark:text-zinc-100">
-          {clampedPct.toFixed(1)}%
+          {value}
         </span>
       </div>
-      <div className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700">
+      <div
+        role="meter"
+        aria-label={label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={clampedPct}
+        aria-valuetext={caption ? `${value} used · ${caption}` : value}
+        className="h-2.5 w-full overflow-hidden rounded-full bg-zinc-200 dark:bg-zinc-700"
+      >
         <div
           className={`h-full rounded-full transition-all duration-500 ${BAR_COLORS[level]}`}
           style={{ width: `${clampedPct}%` }}
         />
       </div>
-      {(used || limit || resetTime) && (
-        <div className="mt-1 flex items-center justify-between text-xs text-zinc-500 dark:text-zinc-400">
-          {used && limit && (
-            <span>
-              {used} / {limit}
-            </span>
-          )}
+      {(caption || resetTime) && (
+        <div className="mt-1 flex flex-wrap items-center justify-between gap-x-2 text-xs text-zinc-500 dark:text-zinc-400">
+          {caption && <span>{caption}</span>}
           {resetTime && (
-            <span>Resets {formatResetTime(resetTime)}</span>
+            <time dateTime={resetTime} title={new Date(resetTime).toLocaleString()}>Resets {formatResetTime(resetTime)}</time>
           )}
         </div>
       )}

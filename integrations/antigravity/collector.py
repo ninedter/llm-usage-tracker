@@ -1,0 +1,1221 @@
+#!/usr/bin/env python3
+"""Local-only usage bridge for Google Antigravity.
+
+The collector reads three things and nothing else:
+
+* ``conversation_summaries.db`` (App, IDE and CLI): only the conversation id,
+  step count and last-modified time columns. Titles, previews, workspaces,
+  transcripts and the protobuf summary blob are never selected.
+* The documented CLI ``statusLine`` JSON payload on stdin.
+* Its own private ledger.
+
+Published output (``ANTIGRAVITY_USAGE_DIR``) is three small, sanitized JSON
+snapshots that the tracker hub may read over a read-only mount. Private state
+(``ANTIGRAVITY_STATE_DIR``) holds a SQLite ledger keyed by HMAC'd conversation
+and session ids. It must never be mounted or published, and the collector
+refuses to run when the two directories overlap.
+
+Runs on the system Python 3.9+ standard library.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import hmac
+import json
+import os
+import re
+import secrets
+import shutil
+import sqlite3
+import stat
+import sys
+import tempfile
+import time
+from datetime import date, datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+SCHEMA_VERSION = 1
+# (public surface name, folder under ~/.gemini)
+SURFACES = (("app", "antigravity"), ("ide", "antigravity-ide"), ("cli", "antigravity-cli"))
+APP_NAMES = tuple(folder for _, folder in SURFACES)
+MAX_STEPS = 10**12
+MAX_TOKENS = 10**12
+MAX_COST_USD = 10**6
+MAX_QUOTAS = 64
+MAX_STDIN_BYTES = 1_000_000
+DAILY_DAYS = 90
+MAX_MODELS = 32
+MAX_DAY_MODELS = 12
+SEEN_TUPLES = 32
+SNAPSHOT_ATTEMPTS = 3
+PUBLIC_DIR_MODE = 0o755
+PUBLIC_FILE_MODE = 0o644
+PRIVATE_DIR_MODE = 0o700
+PRIVATE_FILE_MODE = 0o600
+MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/()+\-]{0,63}")
+
+Conversation = Tuple[int, float, Optional[str]]  # (steps, epoch seconds, normalized ISO)
+
+
+class ConfigError(Exception):
+    """Unsafe directory configuration. The message never contains paths."""
+
+
+# --------------------------------------------------------------------------
+# Paths and files
+# --------------------------------------------------------------------------
+
+def output_dir() -> Path:
+    configured = os.environ.get("ANTIGRAVITY_USAGE_DIR")
+    return Path(configured).expanduser() if configured else Path.home() / ".llm-usage-tracker" / "antigravity"
+
+
+def state_dir() -> Path:
+    configured = os.environ.get("ANTIGRAVITY_STATE_DIR")
+    return Path(configured).expanduser() if configured else Path.home() / ".llm-usage-tracker" / "antigravity-state"
+
+
+def gemini_dir() -> Path:
+    configured = os.environ.get("ANTIGRAVITY_GEMINI_DIR")
+    return Path(configured).expanduser() if configured else Path.home() / ".gemini"
+
+
+def check_separation(published: Path, private: Path) -> None:
+    a = published.expanduser().resolve()
+    b = private.expanduser().resolve()
+    if a == b or a in b.parents or b in a.parents:
+        raise ConfigError("ANTIGRAVITY_STATE_DIR must not be inside, equal to, or a parent of ANTIGRAVITY_USAGE_DIR")
+
+
+def ensure_dir(path: Path, leaf_mode: int, parent_mode: int = PUBLIC_DIR_MODE) -> None:
+    """Create missing directories with explicit modes (not umask-dependent).
+
+    Pre-existing directories are never chmod'ed: they may be arbitrary user
+    choices. ``doctor`` explains when a pre-existing mode is too restrictive.
+    """
+    if path.is_dir():
+        return
+    missing: List[Path] = []
+    cursor = path
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:
+            break
+        cursor = cursor.parent
+    for index, directory in enumerate(reversed(missing)):
+        mode = leaf_mode if index == len(missing) - 1 else parent_mode
+        try:
+            os.mkdir(directory, mode)
+        except FileExistsError:
+            continue
+        os.chmod(directory, mode)
+
+
+def now_iso(instant: Optional[float] = None) -> str:
+    moment = datetime.fromtimestamp(time.time() if instant is None else instant, timezone.utc)
+    return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def atomic_json(path: Path, value: Dict[str, Any]) -> None:
+    """Atomically publish a world-readable JSON snapshot.
+
+    mkstemp creates 0600 files; the hub container usually runs under a
+    different UID, so the file is fchmod'ed to 0644 before the rename. Only
+    sanitized aggregates are ever written through this function.
+    """
+    ensure_dir(path.parent, PUBLIC_DIR_MODE)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(value, handle, separators=(",", ":"), sort_keys=True, allow_nan=False)
+            handle.flush()
+            os.fchmod(handle.fileno(), PUBLIC_FILE_MODE)
+            os.fsync(handle.fileno())
+        os.replace(name, path)
+    except BaseException:
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def parse_time(value: object) -> Tuple[float, Optional[str]]:
+    if not isinstance(value, str) or not value or len(value) > 64:
+        return (0.0, None)
+    try:
+        normalized = value.strip().replace("Z", "+00:00")
+        instant = datetime.fromisoformat(normalized)
+        if instant.tzinfo is None:
+            instant = instant.replace(tzinfo=timezone.utc)
+        instant = instant.astimezone(timezone.utc)
+        return (instant.timestamp(), instant.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+    except ValueError:
+        pass
+    # Antigravity writes Go-style timestamps with microseconds and "+00:00";
+    # Python 3.9's fromisoformat needs exactly 3 or 6 fractional digits.
+    match = re.fullmatch(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:?\d{2})?", value.strip())
+    if not match:
+        return (0.0, None)
+    day, clock, fraction, zone = match.groups()
+    micros = (fraction or "0")[:6].ljust(6, "0")
+    zone = "+00:00" if zone in (None, "Z") else (zone if ":" in zone else zone[:3] + ":" + zone[3:])
+    try:
+        instant = datetime.fromisoformat(f"{day}T{clock}.{micros}{zone}").astimezone(timezone.utc)
+    except ValueError:
+        return (0.0, None)
+    return (instant.timestamp(), instant.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
+
+
+def finite_number(value: object, minimum: float = 0, maximum: float = MAX_TOKENS) -> Optional[float]:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    value = float(value)
+    if value != value or not (minimum <= value <= maximum):
+        return None
+    return int(value) if value.is_integer() else value
+
+
+def counter(value: object, maximum: int = MAX_TOKENS) -> Optional[int]:
+    number = finite_number(value, 0, maximum)
+    if number is None or number != int(number):
+        return None
+    return int(number)
+
+
+def clean_model(value: object) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    value = value.strip()
+    return value if MODEL_PATTERN.fullmatch(value) else None
+
+
+def local_day(instant: float) -> str:
+    return datetime.fromtimestamp(instant).date().isoformat()
+
+
+# --------------------------------------------------------------------------
+# conversation_summaries.db — read-only, consistent
+# --------------------------------------------------------------------------
+
+def _fingerprint(db_path: Path) -> Tuple[Any, ...]:
+    parts: List[Any] = []
+    for candidate in (db_path, Path(f"{db_path}-wal")):
+        try:
+            info = candidate.stat()
+            parts.append((info.st_size, info.st_mtime_ns, info.st_ino))
+        except FileNotFoundError:
+            parts.append(None)
+    return tuple(parts)
+
+
+def _query_summaries(connection: sqlite3.Connection) -> Optional[Dict[str, Conversation]]:
+    """None means the database has no conversation_summaries table yet."""
+    has_table = connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversation_summaries'"
+    ).fetchone()
+    if not has_table:
+        return None
+    output: Dict[str, Conversation] = {}
+    for conversation_id, step_count, modified in connection.execute(
+        "SELECT conversation_id, step_count, last_modified_time FROM conversation_summaries"
+    ):
+        if not isinstance(conversation_id, str) or not conversation_id or len(conversation_id) > 256:
+            continue
+        steps = step_count if isinstance(step_count, int) and 0 <= step_count <= MAX_STEPS else 0
+        stamp, normalized = parse_time(modified)
+        current = output.get(conversation_id)
+        if current is None or stamp > current[1] or (stamp == current[1] and steps > current[0]):
+            output[conversation_id] = (steps, stamp, normalized)
+    return output
+
+
+def _read_uri(uri: str) -> Optional[Dict[str, Conversation]]:
+    connection = sqlite3.connect(uri, uri=True, timeout=0.25)
+    try:
+        connection.execute("PRAGMA query_only = 1")
+        return _query_summaries(connection)
+    finally:
+        connection.close()
+
+
+def _read_private_copy(db_path: Path, scratch_parent: Optional[Path]) -> Optional[Dict[str, Conversation]]:
+    """Copy the database and its WAL into a private 0700 temp dir and read the copy.
+
+    Used only when the WAL holds frames that a read-only open cannot replay
+    (for example the live -shm cannot be opened). The copy is deleted at once.
+    """
+    if scratch_parent is not None:
+        ensure_dir(scratch_parent, PRIVATE_DIR_MODE, PRIVATE_DIR_MODE)
+    with tempfile.TemporaryDirectory(prefix="agsnap-", dir=str(scratch_parent) if scratch_parent else None) as scratch:
+        copy = Path(scratch) / "summaries.db"
+        shutil.copyfile(db_path, copy)
+        wal = Path(f"{db_path}-wal")
+        if wal.exists():
+            shutil.copyfile(wal, Path(f"{copy}-wal"))
+        connection = sqlite3.connect(str(copy), timeout=0.25)
+        try:
+            return _query_summaries(connection)
+        finally:
+            connection.close()
+
+
+def read_summary_source(db_path: Path, scratch_parent: Optional[Path] = None) -> Tuple[str, Dict[str, Conversation], Optional[str]]:
+    """Return (state, rows, method). state is "ok" | "empty" | "unreadable".
+
+    Strategy, cheapest and least invasive first:
+    1. No WAL or an empty WAL: ``immutable=1`` reads the main file only and
+       creates no -shm/-wal sidecars. The file fingerprint must be unchanged
+       after the read, otherwise a checkpoint raced us and we retry.
+    2. Non-empty WAL and a live -shm (the app is running): ``mode=ro`` lets
+       SQLite replay the WAL consistently under its own locking. (``mode=ro``
+       fails with "unable to open database file" when the -shm cannot be
+       opened, and ``immutable=1`` would silently ignore the WAL frames.)
+    3. Otherwise: read a private copy of db + WAL, accepted only if the
+       fingerprint is stable across the copy. We never create a -shm in the
+       Antigravity folder ourselves.
+    """
+    try:
+        if db_path.stat().st_size == 0:
+            return ("empty", {}, None)
+    except OSError:
+        return ("unreadable", {}, None)
+    shm = Path(f"{db_path}-shm")
+    for _ in range(SNAPSHOT_ATTEMPTS):
+        before = _fingerprint(db_path)
+        wal_state = before[1]
+        wal_has_frames = wal_state is not None and wal_state[0] > 0
+        try:
+            if not wal_has_frames:
+                rows = _read_uri(db_path.resolve().as_uri() + "?immutable=1")
+                method = "immutable"
+            else:
+                rows, method = None, "snapshot"
+                if shm.exists():
+                    try:
+                        rows = _read_uri(db_path.resolve().as_uri() + "?mode=ro")
+                        return ("empty", {}, "ro") if rows is None else ("ok", rows, "ro")
+                    except sqlite3.Error:
+                        pass
+                rows = _read_private_copy(db_path, scratch_parent)
+        except (sqlite3.Error, OSError):
+            rows, method = None, "failed"
+        if method != "failed" and _fingerprint(db_path) == before:
+            return ("empty", {}, method) if rows is None else ("ok", rows, method)
+        time.sleep(0.05)
+    return ("unreadable", {}, None)
+
+
+def read_summary_db(db_path: Path) -> Tuple[Dict[str, Conversation], List[str]]:
+    """Back-compatible helper: rows plus warning codes."""
+    state, rows, _ = read_summary_source(db_path)
+    return rows, ([f"source_unreadable:{db_path.parent.name}"] if state == "unreadable" else [])
+
+
+def collect_history(root: Optional[Path] = None, scratch_parent: Optional[Path] = None) -> Tuple[Dict[str, Any], Dict[str, Conversation]]:
+    """Return (history.json payload, deduplicated conversations keyed by raw id).
+
+    The raw ids never leave this process except as HMAC keys in the private
+    ledger. An existing-but-uninitialised database (no schema yet, as a fresh
+    IDE install leaves behind) is reported as "empty" and adds no warning.
+    """
+    base = root if root is not None else gemini_dir()
+    conversations: Dict[str, Conversation] = {}
+    surfaces: List[Dict[str, Any]] = []
+    warnings: List[str] = []
+    for surface, folder in SURFACES:
+        candidate = base / folder / "conversation_summaries.db"
+        if not candidate.is_file():
+            continue
+        state, rows, _ = read_summary_source(candidate, scratch_parent)
+        if state == "unreadable":
+            warnings.append(f"source_unreadable:{surface}")
+        surfaces.append({
+            "surface": surface,
+            "state": state,
+            "conversations": len(rows),
+            "steps": sum(item[0] for item in rows.values()),
+        })
+        for conversation_id, item in rows.items():
+            current = conversations.get(conversation_id)
+            if current is None or item[1] > current[1] or (item[1] == current[1] and item[0] > current[0]):
+                conversations[conversation_id] = item
+    latest = max(conversations.values(), key=lambda item: item[1], default=(0, 0.0, None))
+    result = {
+        "conversations": len(conversations),
+        "steps": sum(item[0] for item in conversations.values()),
+        "lastActivity": latest[2],
+        "observedAt": now_iso(),
+        "warnings": warnings,
+        "sources": sum(1 for item in surfaces if item["state"] == "ok"),
+        "surfaces": surfaces,
+    }
+    return result, conversations
+
+
+# --------------------------------------------------------------------------
+# statusLine payload
+# --------------------------------------------------------------------------
+
+def quota_reset_time(value: object) -> Optional[str]:
+    """Normalize a pool's ``reset_time``; the CLI's "no reset" sentinel becomes null.
+
+    Pools without a reset window (observed on the ``3p-*`` pools) report the
+    Unix epoch (with ``reset_in_seconds: 0``). Go's zero time is treated the
+    same way. Any instant at or before the epoch is not a real reset.
+    """
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        if value != value or value <= 0 or value > 4102444800:  # NaN, sentinel, or after 2100
+            return None
+        return now_iso(float(value))
+    stamp, normalized = parse_time(value)
+    return normalized if normalized is not None and stamp > 0 else None
+
+
+def quota_snapshot(raw: object) -> List[Dict[str, Any]]:
+    """Keep exactly five fields per pool; real zeros and fractions are preserved."""
+    if not isinstance(raw, dict):
+        return []
+    quotas: List[Dict[str, Any]] = []
+    for name, source in raw.items():
+        if len(quotas) >= MAX_QUOTAS:
+            break
+        if not isinstance(name, str) or not name or len(name) > 128 or not isinstance(source, dict):
+            continue
+        remaining_fraction = finite_number(source.get("remaining_fraction"), 0, 1)
+        remaining_amount = finite_number(source.get("remaining_amount"))
+        reset_time = quota_reset_time(source.get("reset_time"))
+        quotas.append({
+            "name": name,
+            "remainingPercent": round(remaining_fraction * 100, 4) if remaining_fraction is not None else None,
+            "remainingAmount": remaining_amount,
+            "resetTime": reset_time,
+            "disabled": source.get("disabled") is True,
+        })
+    return quotas
+
+
+def _model_fields(data: Dict[str, Any]) -> Tuple[Optional[str], Optional[str]]:
+    """(attribution key, display label). The id is stable; the label is for humans."""
+    value = data.get("model")
+    if isinstance(value, str):
+        cleaned = clean_model(value)
+        return cleaned, cleaned
+    if not isinstance(value, dict):
+        return None, None
+    model_id = clean_model(value.get("id"))
+    label = clean_model(value.get("display_name"))
+    return model_id or label, label or model_id
+
+
+def status_snapshot(payload: object) -> Dict[str, Any]:
+    """session.json — unchanged public shape used by readAntigravityUsage()."""
+    data = payload if isinstance(payload, dict) else {}
+    _, label = _model_fields(data)
+    context = data.get("context_window")
+    context = context if isinstance(context, dict) else {}
+    return {
+        "model": label,
+        "inputTokens": finite_number(context.get("total_input_tokens")),
+        "outputTokens": finite_number(context.get("total_output_tokens")),
+        "contextPercent": finite_number(context.get("used_percentage"), 0, 100),
+        "quotas": quota_snapshot(data.get("quota")),
+        "observedAt": now_iso(),
+    }
+
+
+def parse_statusline(payload: object) -> Dict[str, Any]:
+    """Extract only the fields the ledger needs. The session id stays in memory."""
+    data = payload if isinstance(payload, dict) else {}
+    session_id = None
+    for field in ("session_id", "conversation_id"):
+        candidate = data.get(field)
+        if isinstance(candidate, str) and 0 < len(candidate) <= 256:
+            session_id = candidate
+            break
+    model, label = _model_fields(data)
+    context = data.get("context_window")
+    context = context if isinstance(context, dict) else {}
+    total_in = counter(context.get("total_input_tokens"))
+    total_out = counter(context.get("total_output_tokens"))
+    usage = context.get("current_usage")
+    last_call = None
+    if isinstance(usage, dict):
+        last_call = {
+            "model": label,
+            "inputTokens": counter(usage.get("input_tokens")),
+            "outputTokens": counter(usage.get("output_tokens")),
+            "cacheReadTokens": counter(usage.get("cache_read_input_tokens")),
+            "cacheWriteTokens": counter(usage.get("cache_creation_input_tokens")),
+        }
+        if all(last_call[key] is None for key in ("inputTokens", "outputTokens", "cacheReadTokens", "cacheWriteTokens")):
+            last_call = None
+    used = finite_number(context.get("used_percentage"), 0, 100)
+    size = counter(context.get("context_window_size"))
+    cost = data.get("cost")
+    estimated_cost = finite_number(cost.get("total_usd"), 0, MAX_COST_USD) if isinstance(cost, dict) else None
+    return {
+        "sessionId": session_id,
+        "model": model,
+        "totals": (total_in, total_out) if total_in is not None and total_out is not None else None,
+        "lastCall": last_call,
+        "context": {"usedPercent": used, "windowSize": size} if used is not None or size is not None else None,
+        "estimatedCostUsd": estimated_cost,
+    }
+
+
+# --------------------------------------------------------------------------
+# Private ledger
+# --------------------------------------------------------------------------
+
+LEDGER_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS conversations (
+  key TEXT PRIMARY KEY, steps INTEGER NOT NULL, last_modified REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS step_daily (
+  day TEXT NOT NULL, key TEXT NOT NULL,
+  observed INTEGER NOT NULL DEFAULT 0, baseline INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, key));
+CREATE TABLE IF NOT EXISTS cli_sessions (
+  key TEXT PRIMARY KEY, model TEXT, input INTEGER NOT NULL, output INTEGER NOT NULL,
+  seen TEXT NOT NULL, first_seen REAL NOT NULL, last_seen REAL NOT NULL);
+CREATE TABLE IF NOT EXISTS token_daily (
+  day TEXT NOT NULL, model TEXT NOT NULL, key TEXT NOT NULL,
+  input INTEGER NOT NULL DEFAULT 0, output INTEGER NOT NULL DEFAULT 0,
+  PRIMARY KEY (day, model, key));
+"""
+QUALITY_KEYS = ("statuslinesProcessed", "duplicatesIgnored", "replaysIgnored", "resetsDetected", "untrackedPayloads")
+UNATTRIBUTED = ""  # model column value for tokens that cannot be assigned to one model
+
+
+class Ledger:
+    """Idempotent accounting store. Lives only in the private state directory.
+
+    Rollback-journal mode (no WAL) so it never needs -shm coherence, and every
+    mutation runs in ``BEGIN IMMEDIATE`` so concurrent statusLine processes
+    serialize instead of double counting.
+    """
+
+    def __init__(self, directory: Path, published: Optional[Path] = None) -> None:
+        if published is not None:
+            check_separation(published, directory)
+        ensure_dir(directory, PRIVATE_DIR_MODE)
+        self.path = directory / "ledger.db"
+        if not self.path.exists():
+            os.close(os.open(self.path, os.O_CREAT | os.O_RDWR, PRIVATE_FILE_MODE))
+        self.db = sqlite3.connect(str(self.path), timeout=5.0, isolation_level=None)
+        self.db.execute("PRAGMA journal_mode = DELETE")
+        self.db.executescript(LEDGER_SCHEMA)
+        self._secret: Optional[bytes] = None
+
+    def close(self) -> None:
+        self.db.close()
+
+    def __enter__(self) -> "Ledger":
+        return self
+
+    def __exit__(self, *_: object) -> None:
+        self.close()
+
+    # -- helpers ---------------------------------------------------------
+    def meta(self, key: str) -> Optional[str]:
+        row = self.db.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+        return row[0] if row else None
+
+    def set_meta(self, key: str, value: str) -> None:
+        self.db.execute("INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v", (key, value))
+
+    def bump(self, key: str) -> None:
+        self.set_meta(f"q:{key}", str(int(self.meta(f"q:{key}") or 0) + 1))
+
+    def key(self, kind: str, raw_id: str) -> str:
+        if self._secret is None:
+            stored = self.meta("hmac_key")
+            if stored is None:
+                stored = secrets.token_hex(32)
+                self.set_meta("hmac_key", stored)
+            self._secret = bytes.fromhex(stored)
+        return hmac.new(self._secret, f"{kind}\0{raw_id}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+    def begin(self) -> None:
+        self.db.execute("BEGIN IMMEDIATE")
+
+    def commit(self) -> None:
+        self.db.execute("COMMIT")
+
+    def rollback(self) -> None:
+        if self.db.in_transaction:
+            self.db.execute("ROLLBACK")
+
+    # -- history -----------------------------------------------------------
+    def record_history(self, conversations: Dict[str, Conversation], summary: Dict[str, Any], now: float) -> None:
+        since_raw = self.meta("history_since")
+        first_scan = since_raw is None
+        since = now if first_scan else float(since_raw)
+        if first_scan:
+            self.set_meta("history_since", repr(now))
+        for conversation_id, (steps, modified, _) in conversations.items():
+            key = self.key("conversation", conversation_id)
+            when = min(modified, now) if modified > 0 else now
+            row = self.db.execute("SELECT steps FROM conversations WHERE key = ?", (key,)).fetchone()
+            if row is None:
+                # Pre-tracking work (first scan, or a source that just became
+                # readable with old conversations) is a dated estimate.
+                baseline = first_scan or when < since
+                if steps > 0:
+                    self._add_steps(local_day(when), key, 0 if baseline else steps, steps if baseline else 0)
+                self.db.execute("INSERT INTO conversations (key, steps, last_modified) VALUES (?, ?, ?)", (key, steps, modified))
+                continue
+            previous = row[0]
+            if steps > previous:
+                self._add_steps(local_day(when), key, steps - previous, 0)
+            if steps != previous:
+                # A decrease (revert/truncation) moves the baseline without a negative delta.
+                self.db.execute("UPDATE conversations SET steps = ?, last_modified = ? WHERE key = ?", (steps, modified, key))
+        public_summary = {key: summary[key] for key in ("conversations", "steps", "lastActivity", "surfaces")}
+        self.set_meta("history_summary", json.dumps(public_summary, sort_keys=True))
+        self.set_meta("history_warnings", json.dumps(summary.get("warnings", [])))
+
+    def _add_steps(self, day: str, key: str, observed: int, baseline: int) -> None:
+        self.db.execute(
+            "INSERT INTO step_daily (day, key, observed, baseline) VALUES (?, ?, ?, ?) "
+            "ON CONFLICT(day, key) DO UPDATE SET observed = observed + excluded.observed, baseline = baseline + excluded.baseline",
+            (day, key, observed, baseline),
+        )
+
+    # -- CLI statusLine ------------------------------------------------------
+    def record_statusline(self, parsed: Dict[str, Any], now: float) -> str:
+        """Fold one statusLine observation into the ledger. Returns the outcome."""
+        self.bump("statuslinesProcessed")
+        self.set_meta("cli_last_observed", repr(now))
+        if self.meta("cli_since") is None:
+            self.set_meta("cli_since", repr(now))
+        outcome = self._record_counters(parsed, now)
+        if outcome != "replay":
+            # A recognised stale replay must not overwrite newer last-call data.
+            if parsed["lastCall"] is not None:
+                self.set_meta("last_call", json.dumps(dict(parsed["lastCall"], observedAt=now_iso(now))))
+            if parsed["context"] is not None:
+                self.set_meta("context", json.dumps(dict(parsed["context"], observedAt=now_iso(now))))
+            self._record_cost(parsed)
+        return outcome
+
+    def _record_cost(self, parsed: Dict[str, Any]) -> None:
+        """Keep the CLI's own cost estimate for the latest session only.
+
+        A new session without a reported estimate clears it; a payload of the
+        same session that momentarily omits ``cost`` keeps the last value.
+        """
+        if parsed["sessionId"] is None:
+            return
+        key = self.key("cli-session", parsed["sessionId"])
+        value = parsed["estimatedCostUsd"]
+        try:
+            stored = json.loads(self.meta("estimated_cost") or "null")
+        except ValueError:
+            stored = None
+        same_session = isinstance(stored, dict) and stored.get("key") == key
+        if value is not None or not same_session:
+            self.set_meta("estimated_cost", json.dumps({"key": key, "value": value}))
+
+    def _record_counters(self, parsed: Dict[str, Any], now: float) -> str:
+        if parsed["sessionId"] is None or parsed["totals"] is None:
+            self.bump("untrackedPayloads")
+            return "untracked"
+        key = self.key("cli-session", parsed["sessionId"])
+        total_in, total_out = parsed["totals"]
+        model = parsed["model"]
+        signature = f"{total_in}:{total_out}"
+        row = self.db.execute("SELECT model, input, output, seen FROM cli_sessions WHERE key = ?", (key,)).fetchone()
+        if row is None:
+            # First sight of a session. Tokens it already carries were spent
+            # before we were watching, possibly on several models: never
+            # attribute them to the current one.
+            if total_in or total_out:
+                self._add_tokens(local_day(now), UNATTRIBUTED, key, total_in, total_out)
+            self.db.execute(
+                "INSERT INTO cli_sessions (key, model, input, output, seen, first_seen, last_seen) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (key, model, total_in, total_out, json.dumps([signature]), now, now),
+            )
+            return "first"
+        previous_model, previous_in, previous_out, seen_raw = row
+        try:
+            seen = [item for item in json.loads(seen_raw) if isinstance(item, str)]
+        except ValueError:
+            seen = []
+        if (total_in, total_out) == (previous_in, previous_out):
+            # Repeated statusLine: no tokens were spent in between, so the
+            # current model is a safe start for the next interval.
+            self.bump("duplicatesIgnored")
+            self.db.execute("UPDATE cli_sessions SET model = ?, last_seen = ? WHERE key = ?", (model, now, key))
+            return "duplicate"
+        if signature in seen:
+            self.bump("replaysIgnored")
+            return "replay"
+        if total_in >= previous_in and total_out >= previous_out:
+            delta_in, delta_out, outcome = total_in - previous_in, total_out - previous_out, "delta"
+        else:
+            # Any decrease of a cumulative counter means it restarted from 0.
+            self.bump("resetsDetected")
+            delta_in, delta_out, outcome = total_in, total_out, "reset"
+        # Attribute only when the interval started and ended on the same model.
+        attributed = model if model is not None and model == previous_model else UNATTRIBUTED
+        self._add_tokens(local_day(now), attributed, key, delta_in, delta_out)
+        seen = (seen + [signature])[-SEEN_TUPLES:]
+        self.db.execute(
+            "UPDATE cli_sessions SET model = ?, input = ?, output = ?, seen = ?, last_seen = ? WHERE key = ?",
+            (model, total_in, total_out, json.dumps(seen), now, key),
+        )
+        return outcome
+
+    def _add_tokens(self, day: str, model: str, key: str, input_tokens: int, output_tokens: int) -> None:
+        if not input_tokens and not output_tokens:
+            return
+        self.db.execute(
+            "INSERT INTO token_daily (day, model, key, input, output) VALUES (?, ?, ?, ?, ?) "
+            "ON CONFLICT(day, model, key) DO UPDATE SET input = input + excluded.input, output = output + excluded.output",
+            (day, model, key, input_tokens, output_tokens),
+        )
+
+    # -- public analytics ----------------------------------------------------
+    def analytics(self, now: float) -> Dict[str, Any]:
+        warnings: List[str] = []
+        history_warnings = self.meta("history_warnings")
+        if history_warnings:
+            warnings.extend(code for code in json.loads(history_warnings) if isinstance(code, str))
+        return {
+            "schemaVersion": SCHEMA_VERSION,
+            "generatedAt": now_iso(now),
+            "dayBoundary": "host-local",
+            "history": self._history_section(self._cutoff("step_daily")),
+            "cli": self._cli_section(self._cutoff("token_daily"), warnings),
+            "warnings": sorted(set(warnings)),
+        }
+
+    def _cutoff(self, table: str) -> str:
+        """The DAILY_DAYS window ends at the table's latest recorded day, not today.
+
+        Imported baseline history can be months old; anchoring to "now" would
+        export an empty series. The window stays bounded either way.
+        """
+        assert table in ("step_daily", "token_daily")
+        latest = self.db.execute(f"SELECT MAX(day) FROM {table}").fetchone()[0]
+        if latest is None:
+            return "9999-12-31"
+        return (date.fromisoformat(latest) - timedelta(days=DAILY_DAYS - 1)).isoformat()
+
+    def _history_section(self, cutoff: str) -> Optional[Dict[str, Any]]:
+        summary_raw = self.meta("history_summary")
+        if summary_raw is None:
+            return None
+        summary = json.loads(summary_raw)
+        since = self.meta("history_since")
+        daily = [
+            {"date": day, "observedSteps": observed, "baselineSteps": baseline, "activeConversations": active}
+            for day, observed, baseline, active in self.db.execute(
+                "SELECT day, SUM(observed), SUM(baseline), COUNT(*) FROM step_daily WHERE day >= ? "
+                "GROUP BY day ORDER BY day", (cutoff,))
+        ]
+        return {
+            "trackingSince": now_iso(float(since)) if since else None,
+            "lastActivity": summary.get("lastActivity"),
+            "conversations": summary.get("conversations", 0),
+            "steps": summary.get("steps", 0),
+            "surfaces": summary.get("surfaces", []),
+            "daily": daily,
+        }
+
+    def _cli_section(self, cutoff: str, warnings: List[str]) -> Optional[Dict[str, Any]]:
+        since = self.meta("cli_since")
+        if since is None:
+            return None
+        totals = self.db.execute("SELECT COALESCE(SUM(input), 0), COALESCE(SUM(output), 0) FROM token_daily").fetchone()
+        unattributed = self.db.execute(
+            "SELECT COALESCE(SUM(input), 0), COALESCE(SUM(output), 0) FROM token_daily WHERE model = ?", (UNATTRIBUTED,)
+        ).fetchone()
+        models = self.db.execute(
+            "SELECT model, SUM(input), SUM(output), COUNT(DISTINCT key) FROM token_daily WHERE model != ? "
+            "GROUP BY model ORDER BY SUM(input) + SUM(output) DESC, model LIMIT ?", (UNATTRIBUTED, MAX_MODELS + 1)
+        ).fetchall()
+        if len(models) > MAX_MODELS:
+            warnings.append("models_truncated")
+            models = models[:MAX_MODELS]
+        days: Dict[str, Dict[str, Any]] = {}
+        for day, model, input_tokens, output_tokens in self.db.execute(
+            "SELECT day, model, SUM(input), SUM(output) FROM token_daily WHERE day >= ? GROUP BY day, model "
+            "ORDER BY day, SUM(input) + SUM(output) DESC, model", (cutoff,)
+        ):
+            bucket = days.setdefault(day, {
+                "date": day, "inputTokens": 0, "outputTokens": 0,
+                "unattributed": {"inputTokens": 0, "outputTokens": 0}, "models": [],
+            })
+            bucket["inputTokens"] += input_tokens
+            bucket["outputTokens"] += output_tokens
+            if model == UNATTRIBUTED:
+                bucket["unattributed"] = {"inputTokens": input_tokens, "outputTokens": output_tokens}
+            elif len(bucket["models"]) < MAX_DAY_MODELS:
+                bucket["models"].append({"model": model, "inputTokens": input_tokens, "outputTokens": output_tokens})
+            else:
+                warnings.append("models_truncated")
+        last_call = self.meta("last_call")
+        context = self.meta("context")
+        try:
+            cost_record = json.loads(self.meta("estimated_cost") or "null")
+        except ValueError:
+            cost_record = None
+        cost = cost_record.get("value") if isinstance(cost_record, dict) else None
+        if not isinstance(cost, (int, float)) or isinstance(cost, bool):
+            cost = None
+        last_observed = self.meta("cli_last_observed") or since
+        return {
+            "trackingSince": now_iso(float(since)),
+            "lastObservedAt": now_iso(float(last_observed)),
+            "sessions": self.db.execute("SELECT COUNT(*) FROM cli_sessions").fetchone()[0],
+            "totals": {"inputTokens": totals[0], "outputTokens": totals[1]},
+            "byModel": [
+                {"model": model, "inputTokens": input_tokens, "outputTokens": output_tokens, "sessions": sessions}
+                for model, input_tokens, output_tokens, sessions in models
+            ],
+            "unattributed": {"inputTokens": unattributed[0], "outputTokens": unattributed[1]},
+            "daily": list(days.values()),
+            "lastCall": json.loads(last_call) if last_call else None,
+            "context": json.loads(context) if context else None,
+            "estimatedCostUsd": cost,
+            "quality": {key: int(self.meta(f"q:{key}") or 0) for key in QUALITY_KEYS},
+        }
+
+    def publish(self, directory: Path, now: float) -> Dict[str, Any]:
+        result = self.analytics(now)
+        atomic_json(directory / "analytics.json", result)
+        return result
+
+
+# --------------------------------------------------------------------------
+# Commands
+# --------------------------------------------------------------------------
+
+def has_real_history(result: Dict[str, Any]) -> bool:
+    """True when at least one summary database was actually read (ok or empty schema)."""
+    return any(item["state"] in ("ok", "empty") for item in result.get("surfaces", []))
+
+
+def write_history(now: Optional[float] = None) -> Dict[str, Any]:
+    """Scan, account and publish under the ledger lock so overlapping runs serialize.
+
+    With no readable summary database the history is *missing*, not zero: the
+    previous history.json (if any) is left untouched and the ledger summary is
+    not replaced.
+    """
+    published, private = output_dir(), state_dir()
+    check_separation(published, private)
+    ensure_dir(private, PRIVATE_DIR_MODE)
+    instant = time.time() if now is None else now
+    with Ledger(private, published) as ledger:
+        ledger.begin()
+        try:
+            result, conversations = collect_history(scratch_parent=private / "scratch")
+            if has_real_history(result):
+                atomic_json(published / "history.json", result)
+                ledger.record_history(conversations, result, instant)
+            else:
+                ledger.set_meta("history_warnings", json.dumps(result["warnings"]))
+            ledger.publish(published, instant)
+            ledger.commit()
+        except BaseException:
+            ledger.rollback()
+            raise
+    return result
+
+
+def usable_session_snapshot(snapshot: Dict[str, Any]) -> bool:
+    """Startup payloads often carry nothing yet; they must not erase good data."""
+    return bool(snapshot["quotas"]) or any(
+        snapshot[key] is not None for key in ("model", "inputTokens", "outputTokens", "contextPercent"))
+
+
+QUOTA_SOURCES = ("cli-statusline", "cli-quota-command")
+AGY_TIMEOUT_SECONDS = 60.0
+MAX_COMMAND_OUTPUT = 64 * 1024
+# `agy -p "/quota"` prints one tab-separated record per pool:
+#   <group>\t<window> Limit Remaining\t<percent>%\t<reset ISO, UTC when piped>
+QUOTA_GROUPS = {"gemini models": "gemini", "claude and gpt models": "3p"}
+QUOTA_WINDOWS = {"weekly limit remaining": "weekly", "five hour limit remaining": "5h"}
+
+
+def _slug(value: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:60]
+
+
+BUCKET_ID = re.compile(r"[a-z0-9][a-z0-9._-]{0,63}")
+
+
+def parse_quota_buckets(data: object) -> List[Dict[str, Any]]:
+    """Structured `agy --output-format json -p "/quota"`: ``command.data.groups[].buckets[]``.
+
+    Uses the exact ``remaining_fraction`` (not the rounded TSV percent) and the
+    bucket's own stable ``id`` (gemini-5h, gemini-weekly, 3p-5h, 3p-weekly).
+    Only the five public fields are kept.
+    """
+    groups = data.get("groups") if isinstance(data, dict) else None
+    if not isinstance(groups, list):
+        return []
+    quotas: List[Dict[str, Any]] = []
+    seen = set()
+    for group in groups[:32]:
+        buckets = group.get("buckets") if isinstance(group, dict) else None
+        if not isinstance(buckets, list):
+            continue
+        group_name = group.get("name") if isinstance(group.get("name"), str) else ""
+        for bucket in buckets[:MAX_QUOTAS]:
+            if not isinstance(bucket, dict) or len(quotas) >= MAX_QUOTAS:
+                continue
+            bucket_id = bucket.get("id")
+            if not (isinstance(bucket_id, str) and BUCKET_ID.fullmatch(bucket_id)):
+                window = bucket.get("window") if isinstance(bucket.get("window"), str) else ""
+                group_key = QUOTA_GROUPS.get(group_name.lower()) or _slug(group_name)
+                bucket_id = f"{group_key}-{_slug(window)}" if group_key and _slug(window) else None
+            if not bucket_id or bucket_id in seen:
+                continue
+            seen.add(bucket_id)
+            fraction = finite_number(bucket.get("remaining_fraction"), 0, 1)
+            quotas.append({
+                "name": bucket_id,
+                "remainingPercent": round(fraction * 100, 4) if fraction is not None else None,
+                "remainingAmount": finite_number(bucket.get("remaining_amount")),
+                "resetTime": quota_reset_time(bucket.get("reset_time")),
+                "disabled": bucket.get("disabled") is True,
+            })
+    return quotas
+
+
+def parse_quota_command(text: str) -> List[Dict[str, Any]]:
+    """Parse `agy -p "/quota"` output: native JSON (preferred) or the TSV records.
+
+    JSON: ``{status, command: {name, data: {groups: [{name, buckets: [...]}]}}}``.
+    A non-SUCCESS status yields nothing.
+    TSV: known pools map to stable names (gemini-5h, gemini-weekly, 3p-5h,
+    3p-weekly). An unknown pool keeps a slug of its own labels rather than
+    being dropped or guessed. Rows that do not parse are skipped; the epoch
+    reset sentinel becomes null.
+    """
+    stripped = text.strip()
+    if stripped.startswith("{"):
+        try:
+            document = json.loads(stripped)
+        except ValueError:
+            return []
+        if not isinstance(document, dict):
+            return []
+        if isinstance(document.get("quota"), dict):
+            return quota_snapshot(document["quota"])
+        if "status" in document and document.get("status") != "SUCCESS":
+            return []
+        command = document.get("command")
+        if isinstance(command, dict) and isinstance(command.get("data"), dict):
+            return parse_quota_buckets(command["data"])
+        result = document.get("result")
+        if not isinstance(result, str):
+            return []
+        stripped = result
+    quotas: List[Dict[str, Any]] = []
+    seen = set()
+    for line in stripped.splitlines()[:256]:
+        columns = [column.strip() for column in line.split("\t")]
+        if len(columns) != 4 or not columns[2].endswith("%"):
+            continue
+        group, window, percent_text, reset_text = columns
+        group_key = QUOTA_GROUPS.get(group.lower()) or _slug(group)
+        window_key = QUOTA_WINDOWS.get(window.lower()) or _slug(re.sub(r"(?i)\s*limit remaining$", "", window))
+        try:
+            percent = float(percent_text[:-1])
+        except ValueError:
+            continue
+        name = f"{group_key}-{window_key}"
+        if not group_key or not window_key or not (0 <= percent <= 100) or name in seen or len(quotas) >= MAX_QUOTAS:
+            continue
+        seen.add(name)
+        quotas.append({
+            "name": name,
+            "remainingPercent": int(percent) if percent.is_integer() else percent,
+            "remainingAmount": None,
+            "resetTime": quota_reset_time(reset_text),
+            "disabled": False,
+        })
+    return quotas
+
+
+def publish_quota(payload: object, source: str, now: float, published: Path, private: Path,
+                  quotas: Optional[List[Dict[str, Any]]] = None) -> bool:
+    """Publish ``quota.json`` from the payload's own ``quota`` object (or parsed command rows).
+
+    Independent of session.json and analytics.json, so account quota keeps its
+    own true observation time. Nothing is written (and nothing is re-dated)
+    when the source reports no usable pool. Writers serialize on a private
+    lock file, and an older observation never replaces a newer one.
+    """
+    assert source in QUOTA_SOURCES
+    if quotas is None:
+        quotas = quota_snapshot(payload.get("quota") if isinstance(payload, dict) else None)
+    if not quotas:
+        return False
+    import fcntl  # POSIX only, like the rest of the host-side bridge
+
+    ensure_dir(private, PRIVATE_DIR_MODE)
+    target = published / "quota.json"
+    with open(private / "quota.lock", "a") as lock:
+        os.chmod(lock.name, PRIVATE_FILE_MODE)
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            previous = json.loads(target.read_text(encoding="utf-8")) if target.is_file() and target.stat().st_size <= 128 * 1024 else {}
+            previous_stamp, _ = parse_time(previous.get("observedAt") if isinstance(previous, dict) else None)
+        except (OSError, ValueError):
+            previous_stamp = 0.0
+        if previous_stamp > now:
+            return False
+        atomic_json(target, {"observedAt": now_iso(now), "source": source, "quotas": quotas})
+    return True
+
+
+def record_quota_text(text: str, now: Optional[float] = None) -> Tuple[str, int]:
+    """Quota-only feed: no ledger, no session.json, no analytics.json changes.
+
+    Accepts a statusLine-format JSON payload (source ``cli-statusline``) or the
+    output of `agy -p "/quota"`, TSV or `--output-format json`
+    (source ``cli-quota-command``). Returns (outcome, pools).
+    """
+    published, private = output_dir(), state_dir()
+    check_separation(published, private)
+    instant = time.time() if now is None else now
+    source = "cli-quota-command"
+    try:
+        document = json.loads(text) if text.lstrip().startswith("{") else None
+    except ValueError:
+        document = None
+    if isinstance(document, dict) and isinstance(document.get("quota"), dict):
+        source, quotas = "cli-statusline", quota_snapshot(document["quota"])
+    else:
+        quotas = parse_quota_command(text)
+    if not quotas:
+        return ("none", 0)
+    return ("written" if publish_quota(None, source, instant, published, private, quotas) else "stale", len(quotas))
+
+
+def default_agy() -> Optional[str]:
+    found = shutil.which("agy")
+    if found:
+        return found
+    candidate = Path.home() / ".local" / "bin" / "agy"
+    return str(candidate) if candidate.is_file() and os.access(candidate, os.X_OK) else None
+
+
+def run_agy_quota(agy: Optional[str], timeout: float) -> Tuple[Optional[str], str]:
+    """Run the official read-only `agy --output-format json -p "/quota"`. Returns (stdout, status).
+
+    No shell, stdin closed, own process group killed on timeout. Raw stdout and
+    stderr are never printed or stored: only the parsed pools leave here.
+    """
+    import signal
+    import subprocess
+
+    executable = agy or default_agy()
+    if not executable or not os.access(executable, os.X_OK):
+        return None, "agy not found"
+    private = state_dir()
+    ensure_dir(private, PRIVATE_DIR_MODE)
+    try:
+        process = subprocess.Popen(
+            [executable, "--output-format", "json", "-p", "/quota"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, cwd=str(private), start_new_session=True,
+        )
+    except OSError:
+        return None, "agy could not be started"
+    try:
+        stdout, _ = process.communicate(timeout=timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(process.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        process.communicate()
+        return None, f"agy timed out after {timeout:g}s"
+    if process.returncode == 2:
+        return None, "agy reports no account quota for this sign-in (exit 2)"
+    if process.returncode != 0:
+        return None, f"agy exited with code {process.returncode}"
+    return stdout[:MAX_COMMAND_OUTPUT].decode("utf-8", "replace"), "ok"
+
+
+def run_quota(run_agy: bool = False, agy: Optional[str] = None, timeout: float = AGY_TIMEOUT_SECONDS) -> int:
+    """`collector.py quota [--run-agy]`.
+
+    Exit 0 when quota.json was written, 3 when no pool was reported (nothing
+    written), 2 on any error. Prints one sanitized status line, never raw output.
+    """
+    if run_agy:
+        text, status = run_agy_quota(agy, max(1.0, min(timeout, 300.0)))
+        if text is None:
+            print(f"Antigravity quota: {status}", file=sys.stderr)
+            return 3 if "no account quota" in status else 2
+    else:
+        try:
+            text = sys.stdin.read(MAX_STDIN_BYTES + 1)
+        except OSError:
+            text = ""
+        if not text or len(text) > MAX_STDIN_BYTES:
+            print("Antigravity quota: unreadable input", file=sys.stderr)
+            return 2
+    try:
+        outcome, pools = record_quota_text(text)
+    except (OSError, ConfigError) as error:
+        print(f"Antigravity quota: could not publish ({type(error).__name__})", file=sys.stderr)
+        return 2
+    if outcome == "none":
+        print("Antigravity quota: no quota pools reported", file=sys.stderr)
+        return 3
+    print(f"Antigravity quota: {pools} pools {'published' if outcome == 'written' else 'older than quota.json, skipped'}")
+    return 0
+
+
+def record_statusline_payload(payload: object, now: Optional[float] = None) -> str:
+    """Classify, then publish session.json + analytics.json in the same locked step.
+
+    A recognised stale replay changes neither snapshot, so an older session can
+    no longer overwrite the current model/quota view. When the payload carries
+    a ``quota`` object, quota.json is published too (source ``cli-statusline``).
+    """
+    published, private = output_dir(), state_dir()
+    check_separation(published, private)
+    instant = time.time() if now is None else now
+    with Ledger(private, published) as ledger:
+        ledger.begin()
+        try:
+            outcome = ledger.record_statusline(parse_statusline(payload), instant)
+            if outcome != "replay":
+                snapshot = status_snapshot(payload)
+                if usable_session_snapshot(snapshot):
+                    # Every field, quotas included, is exactly what this payload
+                    # reported at observedAt. Quotas it did not report are
+                    # omitted, never carried over under a newer timestamp.
+                    snapshot["observedAt"] = now_iso(instant)
+                    atomic_json(published / "session.json", snapshot)
+                ledger.publish(published, instant)
+                publish_quota(payload, "cli-statusline", instant, published, private)
+            ledger.commit()
+        except BaseException:
+            ledger.rollback()
+            raise
+    return outcome
+
+
+def run_statusline() -> int:
+    label = "Antigravity"
+    try:
+        raw = sys.stdin.read(MAX_STDIN_BYTES + 1)
+        if len(raw) > MAX_STDIN_BYTES:
+            raise ValueError("payload too large")
+        payload = json.loads(raw)
+        snapshot = status_snapshot(payload)
+        parts = []
+        if snapshot["model"]:
+            parts.append(str(snapshot["model"]))
+        if snapshot["contextPercent"] is not None:
+            parts.append(f"ctx {snapshot['contextPercent']:.0f}%")
+        label = " · ".join(parts) or label
+        record_statusline_payload(payload)
+    except (json.JSONDecodeError, OSError, TypeError, ValueError, sqlite3.Error, ConfigError):
+        # The host suppresses a status line after repeated failures. Keep its
+        # UI usable even when an incomplete payload arrives during startup.
+        pass
+    print(label)
+    return 0
+
+
+def _mode(path: Path) -> Optional[str]:
+    try:
+        return oct(stat.S_IMODE(path.stat().st_mode))
+    except OSError:
+        return None
+
+
+def doctor() -> int:
+    """Report directory modes and separation. Never prints file contents."""
+    published, private = output_dir(), state_dir()
+    ok = True
+    lines: List[str] = []
+    try:
+        check_separation(published, private)
+        lines.append("separation: ok (private state is outside the published directory)")
+    except ConfigError as error:
+        ok = False
+        lines.append(f"separation: FAIL - {error}")
+    published_mode = _mode(published)
+    lines.append(f"published dir: {published} mode={published_mode or 'missing'}")
+    if published_mode is not None and (int(published_mode, 8) & 0o005) != 0o005:
+        lines.append(
+            "  note: others cannot list/read this directory. A hub container running as a different UID "
+            "(e.g. node, UID 1000) may be denied. Point ANTIGRAVITY_USAGE_DIR at a new dedicated directory "
+            "(the collector creates it as 0755) or adjust this directory's mode yourself."
+        )
+    for name in ("history.json", "session.json", "analytics.json", "quota.json"):
+        path = published / name
+        mode = _mode(path)
+        if mode is None:
+            lines.append(f"  {name}: missing")
+            continue
+        size = path.stat().st_size
+        readable = (int(mode, 8) & 0o004) == 0o004
+        ok = ok and readable
+        lines.append(f"  {name}: mode={mode} bytes={size}{'' if readable else '  NOT world-readable: rerun the collector to republish'}")
+    private_mode = _mode(private)
+    lines.append(f"private state dir: {private} mode={private_mode or 'missing'}")
+    if private_mode is not None and int(private_mode, 8) & 0o077:
+        lines.append("  note: the private state dir is accessible to other users; chmod 700 it. Never mount it.")
+    lines.append(
+        "container check: docker compose -f docker-compose.yml -f docker-compose.antigravity.yml exec tracker "
+        "sh -c 'id -u; ls -ln /antigravity-usage; wc -c /antigravity-usage/*.json'"
+    )
+    print("\n".join(lines))
+    return 0 if ok else 1
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Export local Antigravity aggregate usage")
+    subcommands = parser.add_subparsers(dest="command", required=True)
+    subcommands.add_parser("history", help="Scan conversation summaries once and publish snapshots")
+    watch = subcommands.add_parser("watch", help="Refresh history periodically")
+    watch.add_argument("--interval", type=float, default=30.0)
+    subcommands.add_parser("statusline", help="Record the documented statusLine payload from stdin")
+    quota = subcommands.add_parser(
+        "quota", help="Publish quota.json only: from stdin (statusLine JSON or `agy -p /quota` output) or --run-agy")
+    quota.add_argument("--run-agy", action="store_true", help='run the official read-only `agy --output-format json -p "/quota"` (no shell)')
+    quota.add_argument("--agy", help="path to the agy executable (default: PATH, then ~/.local/bin/agy)")
+    quota.add_argument("--timeout", type=float, default=AGY_TIMEOUT_SECONDS, help="seconds before agy is killed (1-300)")
+    subcommands.add_parser("doctor", help="Check directory modes and state separation")
+    args = parser.parse_args()
+    if args.command == "statusline":
+        return run_statusline()
+    if args.command == "quota":
+        return run_quota(args.run_agy, args.agy, args.timeout)
+    if args.command == "doctor":
+        return doctor()
+    if args.command == "history":
+        write_history()
+        return 0
+    interval = max(1.0, min(args.interval, 3600.0))
+    while True:
+        try:
+            write_history()
+        except (OSError, sqlite3.Error) as error:
+            print(f"antigravity collector: history refresh failed ({type(error).__name__})", file=sys.stderr)
+        time.sleep(interval)
+
+
+if __name__ == "__main__":
+    try:
+        raise SystemExit(main())
+    except ConfigError as error:
+        print(f"antigravity collector: {error}", file=sys.stderr)
+        raise SystemExit(2)

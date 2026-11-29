@@ -2,14 +2,17 @@ import { getCredentials } from "@/lib/credentials";
 import { ClaudeClient, type ClaudeSessionCreds } from "./claude-client";
 import { OpenAIClient } from "./openai-client";
 import { readGrokUsage } from "./grok-client";
+import { readAntigravityUsage } from "./antigravity-client";
+import { readInvocations } from "./antigravity-invocations";
+import { invocationTiming } from "@/lib/usage/antigravity";
 import { CLAUDE_OAUTH_EXPIRED_MESSAGE, UpstreamAuthError } from "./errors";
 import { claudeUsageCache, openaiUsageCache } from "./usage-cache";
-import type { ClaudeUsageData, GrokUsageData, OpenAIUsageData } from "@/types";
+import type { AntigravityUsageData, ClaudeUsageData, GrokUsageData, OpenAIUsageData } from "@/types";
 
-export type UsageErrorCode = "MISSING_CREDENTIALS" | "AUTH_EXPIRED" | "FETCH_ERROR";
+export type UsageErrorCode = "MISSING_CREDENTIALS" | "MISSING_SOURCE" | "AUTH_EXPIRED" | "FETCH_ERROR";
 export type UsageResult<T> =
   | { ok: true; data: T }
-  | { ok: false; code: UsageErrorCode; message: string; status: 401 | 502 };
+  | { ok: false; code: UsageErrorCode; message: string; status: 401 | 404 | 502 };
 
 interface UsageOpts {
   /** Bypass the server-side TTL cache and refetch from upstream. */
@@ -95,4 +98,31 @@ export async function getGrokUsage(): Promise<UsageResult<GrokUsageData>> {
   } catch (error) {
     return toFailure(error, "Failed to read Grok Bot usage cache");
   }
+}
+
+export async function getAntigravityUsage(): Promise<UsageResult<AntigravityUsageData>> {
+  const warnings = [];
+  let data: AntigravityUsageData | null = null;
+  try {
+    data = readAntigravityUsage();
+  } catch {
+    warnings.push("The Antigravity usage snapshots could not be read.");
+  }
+  let timing = null;
+  try {
+    timing = invocationTiming(readInvocations() ?? []);
+  } catch {
+    warnings.push("The invocation timing snapshot could not be read.");
+  }
+  if (!data && !timing) {
+    return warnings.length
+      ? { ok: false, code: "FETCH_ERROR", status: 502, message: warnings.join(" ") }
+      : { ok: false, code: "MISSING_SOURCE", status: 404, message: "Waiting for the first Antigravity collector snapshot." };
+  }
+  return { ok: true, data: {
+    history: data?.history ?? null, session: data?.session ?? null,
+    ...(data?.quota && { quota: data.quota }),
+    warnings: [...(data?.warnings ?? []), ...warnings],
+    ...(timing && { invocationSummary: timing }),
+  } };
 }

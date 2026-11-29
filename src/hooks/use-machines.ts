@@ -18,8 +18,8 @@ const EMPTY: MachineSummary[] = [];
  * Refreshed lazily (5 min): a machine appearing is rare compared to the 60 s
  * data polls, and this list only ever populates a filter's options.
  */
-export function useMachines(): MachineSummary[] {
-  const { data } = useSWR<MachineSummary[]>("/api/machines", fetcher, {
+export function useMachines(enabled = true): MachineSummary[] {
+  const { data } = useSWR<MachineSummary[]>(enabled ? "/api/machines" : null, fetcher, {
     revalidateOnFocus: false,
     refreshInterval: 300_000,
   });

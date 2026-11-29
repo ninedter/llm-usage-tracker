@@ -1,14 +1,15 @@
 "use client";
 
 import { useState, useMemo, memo } from "react";
-import type { AgentRecord, AgentEvent } from "@/types";
+import { MONITOR_EVENT_LABELS, MONITOR_LABELS, type MonitorAgent as AgentRecord, type MonitorEvent as AgentEvent } from "@/lib/monitor/frontier-types";
 import { FONT_CLASSES, type MonitorFontSize } from "@/hooks/use-monitor-settings";
 import { useNow } from "@/hooks/use-now";
 
 interface AgentCardProps {
   agent: AgentRecord;
   events: AgentEvent[];
-  onExpandEvents: (agentId: string) => void;
+  /** Hydrates this agent's timeline; gets the agent so the fetch is scoped to its machine. */
+  onExpandEvents: (agent: AgentRecord) => void;
   compact?: boolean;
   fontSize?: MonitorFontSize;
 }
@@ -19,6 +20,11 @@ const STATUS_CONFIG: Record<string, { dot: string; bg: string; text: string; lab
   completed: { dot: "bg-zinc-500", bg: "border-zinc-700/50 bg-zinc-900/30", text: "text-zinc-500", label: "Completed" },
   failed: { dot: "bg-red-500", bg: "border-red-500/20 bg-red-950/5", text: "text-red-400", label: "Failed" },
   cancelled: { dot: "bg-zinc-600", bg: "border-zinc-700/50 bg-zinc-900/30", text: "text-zinc-600", label: "Cancelled" },
+};
+
+const PROVIDER_BADGES = {
+  anthropic: "bg-amber-500/15 text-amber-400", openai: "bg-emerald-500/15 text-emerald-400",
+  grok: "bg-violet-500/15 text-violet-400", antigravity: "bg-blue-500/15 text-blue-400",
 };
 
 const EVENT_ICONS: Record<string, string> = {
@@ -68,8 +74,8 @@ function AgentCardImpl({ agent, events, onExpandEvents, compact, fontSize = "sm"
   const handleToggleExpand = () => {
     const next = !expanded;
     setExpanded(next);
-    if (next && events.length === 0) {
-      onExpandEvents(agent.id);
+    if (next) {
+      onExpandEvents(agent);
     }
   };
 
@@ -123,12 +129,10 @@ function AgentCardImpl({ agent, events, onExpandEvents, compact, fontSize = "sm"
             {agent.provider && (
               <span
                 className={`flex-shrink-0 rounded-full px-1.5 py-0.5 ${fc.tiny} font-medium ${
-                  agent.provider === "openai"
-                    ? "bg-emerald-500/15 text-emerald-400"
-                    : "bg-amber-500/15 text-amber-400"
+                  PROVIDER_BADGES[agent.provider]
                 }`}
               >
-                {agent.provider === "openai" ? "OpenAI" : "Claude"}
+                {MONITOR_LABELS[agent.provider]}
               </span>
             )}
           </div>
@@ -231,7 +235,7 @@ function AgentCardImpl({ agent, events, onExpandEvents, compact, fontSize = "sm"
           <button
             onClick={() => {
               setShowTimeline(!showTimeline);
-              if (!showTimeline && events.length === 0) onExpandEvents(agent.id);
+              if (!showTimeline) onExpandEvents(agent);
             }}
             className={`mt-2.5 flex items-center gap-1 ${fc.micro} font-medium text-zinc-600 hover:text-zinc-400 transition-colors`}
           >
@@ -248,7 +252,7 @@ function AgentCardImpl({ agent, events, onExpandEvents, compact, fontSize = "sm"
           {showTimeline && (
             <div className="mt-2 ml-1 border-l border-zinc-800 pl-3 max-h-72 overflow-auto space-y-0.5">
               {events.length === 0 ? (
-                <p className={`${fc.micro} text-zinc-700 italic py-2`}>Loading events...</p>
+                <p className={`${fc.micro} text-zinc-700 italic py-2`}>Waiting for events</p>
               ) : (
                 events.map((e) => (
                   <div key={e.id} className="flex items-start gap-2 py-1">
@@ -260,6 +264,7 @@ function AgentCardImpl({ agent, events, onExpandEvents, compact, fontSize = "sm"
                         <span className={`${fc.micro} font-mono text-zinc-600`}>
                           {formatTime(e.timestamp)}
                         </span>
+                        <span className={`${fc.micro} text-zinc-400`}>{MONITOR_EVENT_LABELS[e.event_type] ?? e.event_type}</span>
                         {e.tool_name && (
                           <span className={`${fc.micro} text-blue-400 font-mono font-medium`}>
                             {e.tool_name}

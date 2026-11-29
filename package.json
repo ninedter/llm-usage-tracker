@@ -1,9 +1,9 @@
 {
   "name": "llm-usage-tracker",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "private": true,
   "author": "LLM Usage Tracker",
-  "description": "Monitor your AI usage and Claude Code agent activity",
+  "description": "Track Claude, OpenAI, Grok and Antigravity usage and session activity",
   "scripts": {
     "dev": "next dev",
     "build": "next build",

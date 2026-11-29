@@ -1,0 +1,19 @@
+{
+  "llm-usage-tracker-invocations": {
+    "enabled": true,
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I -S \"/Users/you/Code Projects/llm-usage-tracker/hooks/antigravity-invocation.py\" pre",
+        "timeout": 5
+      }
+    ],
+    "PostInvocation": [
+      {
+        "type": "command",
+        "command": "python3 -I -S \"/Users/you/Code Projects/llm-usage-tracker/hooks/antigravity-invocation.py\" post",
+        "timeout": 5
+      }
+    ]
+  }
+}
