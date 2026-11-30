@@ -75,8 +75,9 @@ function remoteUsage(raw: unknown): AntigravityUsageData | null {
 
 type Candidate = { data: AntigravityUsageData; source?: Source };
 function warningPart(warning: string): "quota" | "history" | "session" {
+  if (/conversation history|history snapshot/i.test(warning)) return "history";
   if (/quota/i.test(warning)) return "quota";
-  if (/session|CLI/i.test(warning)) return "session";
+  if (/session|CLI token analytics/i.test(warning)) return "session";
   return "history";
 }
 
@@ -94,7 +95,7 @@ export function selectAntigravityUsage(local: AntigravityUsageData | null): Anti
   const pick = (part: "quota" | "history" | "session", at: (data: AntigravityUsageData) => number) =>
     candidates.filter(c => c.data[part] != null).sort((a, b) => at(b.data) - at(a.data))[0];
   const quota = pick("quota", d => time(d.quota?.observedAt));
-  const history = pick("history", d => Math.max(time(d.history?.observedAt), time(d.history?.lastActivity)));
+  const history = pick("history", d => time(d.history?.observedAt ?? d.history?.lastActivity));
   const session = pick("session", d => time(d.session?.observedAt));
   const warnings = new Set<string>();
   for (const [part, chosen] of [["quota", quota], ["history", history], ["session", session]] as const) {
@@ -104,7 +105,7 @@ export function selectAntigravityUsage(local: AntigravityUsageData | null): Anti
       for (const warning of fallback?.data.warnings ?? []) if (warningPart(warning) === part) warnings.add(warning);
     }
   }
-  const winnerSource = history ? history.source : quota?.source;
+  const winnerSource = history ? history.source : quota ? quota.source : session?.source;
   return {
     ...(quota?.data.quota && { quota: quota.data.quota }),
     history: history?.data.history ?? null,

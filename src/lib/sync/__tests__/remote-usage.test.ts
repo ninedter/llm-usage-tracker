@@ -74,6 +74,43 @@ it("leaves source local when local history wins alongside a remote quota", () =>
   expect(selected?.source).toBeUndefined();
 });
 
+it("ranks history by observedAt even when an older observation has later activity", () => {
+  const oldObservation = { ...antigravity("2026-11-30T01:00:00Z"), history: {
+    conversations: 1, steps: 1, observedAt: "2026-11-30T02:00:00Z", lastActivity: "2026-11-30T10:00:00Z",
+  } };
+  const newObservation = { ...antigravity("2026-11-30T01:00:00Z"), history: {
+    conversations: 2, steps: 2, observedAt: "2026-11-30T03:00:00Z", lastActivity: "2026-11-30T04:00:00Z",
+  } };
+  save("antigravity_usage", oldObservation);
+  save("antigravity_usage", newObservation, "newer-observer");
+  const selected = usage.selectAntigravityUsage(null);
+  expect(selected?.history?.conversations).toBe(2);
+  expect(selected?.source?.machineId).toBe("newer-observer");
+});
+
+it("attributes a remote session when history and quota are absent", () => {
+  save("antigravity_usage", { history: null, session: {
+    model: "gemini", inputTokens: 1, outputTokens: 2, contextPercent: 3, quotas: [], observedAt: "2026-11-30T02:00:00Z",
+  }, warnings: [] });
+  const selected = usage.selectAntigravityUsage(null);
+  expect(selected?.session?.model).toBe("gemini");
+  expect(selected?.source).toEqual(remoteSource);
+});
+
+it("keeps a CLI conversation-history warning from the chosen history source", () => {
+  const warning = "The Antigravity CLI conversation history could not be read, so its counts are left out.";
+  const local = { ...antigravity("2026-11-30T01:00:00Z"), history: {
+    conversations: 1, steps: 2, observedAt: "2026-11-30T03:00:00Z", lastActivity: null,
+  }, session: { model: "old", inputTokens: 1, outputTokens: 1, contextPercent: 1, quotas: [], observedAt: "2026-11-30T01:00:00Z" }, warnings: [warning] };
+  save("antigravity_usage", { history: null, session: {
+    model: "new", inputTokens: 2, outputTokens: 2, contextPercent: 2, quotas: [], observedAt: "2026-11-30T04:00:00Z",
+  }, warnings: [] });
+  const selected = usage.selectAntigravityUsage(local);
+  expect(selected?.history?.conversations).toBe(1);
+  expect(selected?.session?.model).toBe("new");
+  expect(selected?.warnings).toContain(warning);
+});
+
 it("selects analytics by generatedAt and merges, sorts, and caps invocations", () => {
   const analytic = (generatedAt: string): import("@/lib/providers/antigravity-analytics").AntigravityAnalytics => ({ schemaVersion: 1, generatedAt, dayBoundary: "host-local", history: null, cli: null, warnings: [], limitations: [] });
   const calls = Array.from({ length: 100 }, (_, i) => ({ model: "gemini", completedAt: new Date(1_800_000_000_000 + i * 1000).toISOString(), durationMs: i }));
