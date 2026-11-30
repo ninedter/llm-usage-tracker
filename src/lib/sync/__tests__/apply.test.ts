@@ -36,6 +36,45 @@ afterEach(() => {
 });
 
 describe("applySyncBatch", () => {
+  it("accepts fractional epoch milliseconds and stores rounded timestamps", () => {
+    const fractionalSession = { ...session, started_at: 1793321264273.25, ended_at: 1793321264273.7271, updated_at: 1793512625821.4729 };
+    const fractionalAgent = { ...agent, started_at: 1793321264273.25, ended_at: 1793321264273.7271, created_at: 1793321264273.75 };
+    const result = applySyncBatch(m, {
+      machine_id: m.id, sessions: [fractionalSession], agents: [fractionalAgent],
+      events: [{ ...event("fractional-event"), timestamp: 1793321264273.7271 }],
+      token_usage: [{ ...token, updated_at: 1793512625821.4729 }],
+    });
+    expect(result.rejected).toEqual([]);
+    expect(result.accepted).toMatchObject({ sessions: 1, agents: 1, events: 1, token_usage: 1 });
+    const d = db.getDb();
+    expect(d.prepare("SELECT started_at, ended_at, updated_at, typeof(ended_at) AS stored_type FROM sessions WHERE machine_id = ? AND id = ?").get(m.id, session.id))
+      .toEqual({ started_at: 1793321264273, ended_at: 1793321264274, updated_at: 1793512625821, stored_type: "integer" });
+    expect(d.prepare("SELECT started_at, ended_at, created_at, typeof(ended_at) AS stored_type FROM agents WHERE machine_id = ? AND id = ?").get(m.id, agent.id))
+      .toEqual({ started_at: 1793321264273, ended_at: 1793321264274, created_at: 1793321264274, stored_type: "integer" });
+    expect(d.prepare("SELECT timestamp, typeof(timestamp) AS stored_type FROM agent_events WHERE machine_id = ? AND source_id = ?").get(m.id, "fractional-event"))
+      .toEqual({ timestamp: 1793321264274, stored_type: "integer" });
+    expect(d.prepare("SELECT updated_at, typeof(updated_at) AS stored_type FROM token_usage WHERE machine_id = ? AND session_id = ?").get(m.id, session.id))
+      .toEqual({ updated_at: 1793512625821, stored_type: "integer" });
+  });
+
+  it.each([NaN, Infinity, -1, "1793321264273.7271"])("rejects invalid timestamp %s", value => {
+    const badTimestamp = value as number;
+    const result = applySyncBatch(m, { machine_id: m.id, sessions: [
+      { ...session, id: "bad-start", started_at: badTimestamp },
+      { ...session, id: "bad-end", ended_at: badTimestamp },
+    ], agents: [{ ...agent, ended_at: badTimestamp }] });
+    expect(result.rejected).toEqual([
+      { stream: "sessions", key: "bad-start", reason: "invalid started_at" },
+      { stream: "sessions", key: "bad-end", reason: "invalid ended_at" },
+      { stream: "agents", key: agent.id, reason: "invalid ended_at" },
+    ]);
+  });
+
+  it("keeps integer-only validation for counters", () => {
+    const result = applySyncBatch(m, { machine_id: m.id, token_usage: [{ ...token, input_tokens: 1.5 }] });
+    expect(result.rejected).toEqual([{ stream: "token_usage", key: "shared:claude", reason: "invalid input_tokens" }]);
+  });
+
   it("stores rows under the collector's machine id", () => {
     const result = applySyncBatch(m, batch);
     expect(db.getSession("shared", m.id)).toMatchObject({ machine_id: m.id, machine_label: m.label, project: "collector" });

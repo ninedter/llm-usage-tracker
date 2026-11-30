@@ -141,6 +141,17 @@ describe("POST /api/ingest/v1/sync", () => {
     expect(list.data).toMatchObject([{ id: "auriga-macmini", label: "Auriga Mac mini" }]);
   });
 
+  it("accepts and rounds fractional session timestamps through the ingest route", async () => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [{
+      ...session(), ended_at: 1793321264273.7271, updated_at: 1793512625821.4729,
+    }] });
+    expect(status).toBe(200);
+    expect(json.data.rejected).toEqual([]);
+    expect(json.data.accepted.sessions).toBe(1);
+    expect(db.getDb().prepare("SELECT ended_at, updated_at FROM sessions WHERE machine_id = ? AND id = ?").get("auriga-macmini", "session-1"))
+      .toEqual({ ended_at: 1793321264274, updated_at: 1793512625821 });
+  });
+
   it("lets applySyncBatch reject malformed rows while accepting valid rows", async () => {
     const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [session(), { ...session(), id: "invalid", started_at: "wrong" }] });
     expect(status).toBe(200);

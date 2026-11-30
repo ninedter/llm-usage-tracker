@@ -5,6 +5,7 @@ import type { AgentEvent, SnapshotKind, SyncStream } from "@/types";
 import { SNAPSHOT_MAX_BYTES, validateSyncRow, type SyncAgentRow, type SyncBatch, type SyncResult, type SyncSnapshot } from "./types";
 
 const snapshotKinds: SnapshotKind[] = ["grok_sessions", "antigravity"];
+const roundNullableTimestamp = (value: number | null): number | null => value === null ? null : Math.round(value);
 
 function rowKey(row: unknown, fields: string[]): string {
   if (row === null || typeof row !== "object" || Array.isArray(row)) return "?";
@@ -93,24 +94,24 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
   d.transaction(() => {
     for (const row of validRows("sessions", batch.sessions ?? [], ["id"])) {
       applyRow("sessions", row.id, () => {
-        sessionInsert.run(machine.id, row.id, machine.label ?? null, row.status, row.project, row.cwd, row.entrypoint, row.provider, row.started_at, row.ended_at, row.updated_at, row.metadata);
+        sessionInsert.run(machine.id, row.id, machine.label ?? null, row.status, row.project, row.cwd, row.entrypoint, row.provider, Math.round(row.started_at), roundNullableTimestamp(row.ended_at), Math.round(row.updated_at), row.metadata);
       });
     }
     for (const row of parentsFirst(validRows("agents", batch.agents ?? [], ["id"]))) {
       applyRow("agents", row.id, () => {
-        agentInsert.run(machine.id, row.id, row.session_id, row.parent_agent_id, row.type, row.subagent_type, row.description, row.status, row.current_tool, row.started_at, row.ended_at, row.metadata, row.created_at);
+        agentInsert.run(machine.id, row.id, row.session_id, row.parent_agent_id, row.type, row.subagent_type, row.description, row.status, row.current_tool, Math.round(row.started_at), roundNullableTimestamp(row.ended_at), row.metadata, Math.round(row.created_at));
       });
     }
     for (const row of validRows("events", batch.events ?? [], ["source_id"])) {
       applyRow("events", row.source_id, () => {
-        const event = createEvent(row, row.provider, row.source_id, machine.id);
+        const event = createEvent({ ...row, timestamp: Math.round(row.timestamp) }, row.provider, row.source_id, machine.id);
         if (event.inserted) insertedEvents.push(event);
         else result.duplicates++;
         return event.inserted;
       });
     }
     for (const row of validRows("token_usage", batch.token_usage ?? [], ["session_id", "model"])) {
-      applyRow("token_usage", `${row.session_id}:${row.model}`, () => upsertTokenUsage(row, row.provider, machine.id));
+      applyRow("token_usage", `${row.session_id}:${row.model}`, () => upsertTokenUsage({ ...row, updated_at: Math.round(row.updated_at) }, row.provider, machine.id));
     }
     for (const row of validRows("daily_usage", batch.daily_usage ?? [], ["date", "model", "project"])) {
       applyRow("daily_usage", `${row.date}:${row.model}:${row.project}`, () => {

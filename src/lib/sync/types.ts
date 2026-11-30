@@ -46,11 +46,16 @@ const textFields: Record<SyncStream, string[]> = {
   daily_usage: ["date", "model", "project"],
 };
 const integerFields: Record<SyncStream, string[]> = {
-  sessions: ["started_at", "updated_at"],
-  agents: ["started_at", "created_at"],
-  events: ["timestamp"],
-  token_usage: ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "updated_at"],
+  sessions: [], agents: [], events: [],
+  token_usage: ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens"],
   daily_usage: ["input_tokens", "output_tokens", "cache_read_tokens", "cache_write_tokens", "session_count", "tool_calls", "tool_failures"],
+};
+const timestampFields: Record<SyncStream, string[]> = {
+  sessions: ["started_at", "updated_at"], agents: ["started_at", "created_at"],
+  events: ["timestamp"], token_usage: ["updated_at"], daily_usage: [],
+};
+const nullableTimestamps: Record<SyncStream, string[]> = {
+  sessions: ["ended_at"], agents: ["ended_at"], events: [], token_usage: [], daily_usage: [],
 };
 const nullableText: Record<SyncStream, string[]> = {
   sessions: ["metadata"],
@@ -58,9 +63,8 @@ const nullableText: Record<SyncStream, string[]> = {
   events: ["tool_name", "summary", "content", "files_affected"],
   token_usage: [], daily_usage: [],
 };
-const nullableInteger: Record<SyncStream, string[]> = {
-  sessions: ["ended_at"], agents: ["ended_at"], events: [], token_usage: [], daily_usage: [],
-};
+const validTimestamp = (value: unknown): value is number =>
+  typeof value === "number" && Number.isFinite(value) && value >= 0;
 
 /** Check wire values before SQLite can coerce them into another type. */
 export function validateSyncRow(stream: SyncStream, row: unknown): string | null {
@@ -72,11 +76,14 @@ export function validateSyncRow(stream: SyncStream, row: unknown): string | null
   for (const field of integerFields[stream]) {
     if (!Number.isSafeInteger(r[field]) || (field.includes("tokens") || field === "session_count" || field === "tool_calls" || field === "tool_failures") && (r[field] as number) < 0) return `invalid ${field}`;
   }
+  for (const field of timestampFields[stream]) {
+    if (!validTimestamp(r[field])) return `invalid ${field}`;
+  }
   for (const field of nullableText[stream]) {
     if (r[field] !== null && typeof r[field] !== "string") return `invalid ${field}`;
   }
-  for (const field of nullableInteger[stream]) {
-    if (r[field] !== null && !Number.isSafeInteger(r[field])) return `invalid ${field}`;
+  for (const field of nullableTimestamps[stream]) {
+    if (r[field] !== null && !validTimestamp(r[field])) return `invalid ${field}`;
   }
   if (stream === "token_usage" || stream === "daily_usage") {
     if (typeof r.cost !== "number" || !Number.isFinite(r.cost) || r.cost < 0) return "invalid cost";
