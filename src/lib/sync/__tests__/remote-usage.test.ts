@@ -3,6 +3,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AntigravityUsageData } from "@/types";
+import type { AntigravityAnalytics } from "@/lib/providers/antigravity-analytics";
 
 let dir: string;
 let db: typeof import("@/lib/db");
@@ -11,6 +12,16 @@ const machine = { id: "macbook", label: "MacBook" };
 const remoteSource = { machineId: machine.id, label: machine.label };
 const raw = (readAtMs: number, nextResetMs = readAtMs + 100_000) => ({ value: { kind: "present", reading: { readAtMs, usage: { percentUsed: 4.8, nextResetMs } } } });
 const antigravity = (observedAt: string): AntigravityUsageData => ({ history: null, session: null, quota: { observedAt, source: "Antigravity account", quotas: [] }, warnings: [] });
+const analytics = (generatedAt: string, lastActivity: string | null, cliDay?: string): AntigravityAnalytics => ({
+  schemaVersion: 1, generatedAt, dayBoundary: "host-local", warnings: [], limitations: [],
+  history: lastActivity === null ? null : { trackingSince: null, lastActivity, conversations: 1, steps: 1, surfaces: [], daily: [] },
+  cli: cliDay ? { trackingSince: generatedAt, lastObservedAt: generatedAt, sessions: 1,
+    totals: { inputTokens: 1, outputTokens: 1 }, byModel: [], unattributed: { inputTokens: 0, outputTokens: 0 },
+    daily: [{ date: cliDay, inputTokens: 1, outputTokens: 1, unattributed: { inputTokens: 0, outputTokens: 0 }, models: [] }],
+    lastCall: null, context: null, estimatedCostUsd: null,
+    quality: { statuslinesProcessed: 1, duplicatesIgnored: 0, replaysIgnored: 0, resetsDetected: 0, untrackedPayloads: 0 },
+  } : null,
+});
 const save = (kind: "grok_usage" | "antigravity_usage" | "antigravity", payload: unknown, id = machine.id) =>
   db.upsertMachineSnapshot({ id, label: id === machine.id ? machine.label : null }, kind, 1, JSON.stringify(payload));
 
@@ -74,18 +85,44 @@ it("leaves source local when local history wins alongside a remote quota", () =>
   expect(selected?.source).toBeUndefined();
 });
 
-it("ranks history by observedAt even when an older observation has later activity", () => {
-  const oldObservation = { ...antigravity("2026-11-30T01:00:00Z"), history: {
-    conversations: 1, steps: 1, observedAt: "2026-11-30T02:00:00Z", lastActivity: "2026-11-30T10:00:00Z",
+it("chooses history and analytics by activity even when another machine observed one second later", () => {
+  const newerActivity = { ...antigravity("2026-11-30T08:53:29Z"), history: {
+    conversations: 39, steps: 20418, observedAt: "2026-11-30T08:53:29Z", lastActivity: "2026-11-30T06:05:00Z",
   } };
-  const newObservation = { ...antigravity("2026-11-30T01:00:00Z"), history: {
-    conversations: 2, steps: 2, observedAt: "2026-11-30T03:00:00Z", lastActivity: "2026-11-30T04:00:00Z",
+  const laterObservation = { ...antigravity("2026-11-30T08:53:30Z"), history: {
+    conversations: 12, steps: 6, observedAt: "2026-11-30T08:53:30Z", lastActivity: "2026-11-30T05:39:00Z",
   } };
-  save("antigravity_usage", oldObservation);
-  save("antigravity_usage", newObservation, "newer-observer");
+  save("antigravity_usage", newerActivity);
+  save("antigravity_usage", laterObservation, "later-observer");
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:29Z", "2026-11-30T06:05:00Z") });
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:30Z", "2026-11-30T05:39:00Z") }, "later-observer");
   const selected = usage.selectAntigravityUsage(null);
-  expect(selected?.history?.conversations).toBe(2);
-  expect(selected?.source?.machineId).toBe("newer-observer");
+  expect(selected?.history?.conversations).toBe(39);
+  expect(selected?.quota?.observedAt).toBe("2026-11-30T08:53:30Z");
+  expect(selected?.source).toEqual(remoteSource);
+  expect(usage.selectAntigravityAnalytics(null)?.source).toEqual(remoteSource);
+});
+
+it("falls back to observation for missing history activity and breaks activity ties by observation", () => {
+  const history = (observedAt: string, lastActivity: string | null, conversations: number) => ({
+    ...antigravity(observedAt), history: { conversations, steps: conversations, observedAt, lastActivity },
+  });
+  save("antigravity_usage", history("2026-11-30T03:00:00Z", null, 1));
+  save("antigravity_usage", history("2026-11-30T02:00:00Z", "2026-11-30T02:30:00Z", 2), "other");
+  expect(usage.selectAntigravityUsage(null)?.history?.conversations).toBe(1);
+  save("antigravity_usage", history("2026-11-30T01:00:00Z", "2026-11-30T03:00:00Z", 3), "other");
+  expect(usage.selectAntigravityUsage(null)?.history?.conversations).toBe(1);
+});
+
+it("uses CLI-day activity before generation time, then generation time when no activity exists", () => {
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:29Z", null, "2026-11-30") });
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:30Z", null, "2026-11-29") }, "other");
+  expect(usage.selectAntigravityAnalytics(null)?.source).toEqual(remoteSource);
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:30Z", "2026-11-28T01:00:00Z", "2026-11-29") }, "other");
+  expect(usage.selectAntigravityAnalytics(null)?.source?.machineId).toBe("other");
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:29Z", null) });
+  save("antigravity", { analytics: analytics("2026-11-30T08:53:30Z", null) }, "other");
+  expect(usage.selectAntigravityAnalytics(null)?.source?.machineId).toBe("other");
 });
 
 it("attributes a remote session when history and quota are absent", () => {

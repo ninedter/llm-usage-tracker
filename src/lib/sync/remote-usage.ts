@@ -95,7 +95,12 @@ export function selectAntigravityUsage(local: AntigravityUsageData | null): Anti
   const pick = (part: "quota" | "history" | "session", at: (data: AntigravityUsageData) => number) =>
     candidates.filter(c => c.data[part] != null).sort((a, b) => at(b.data) - at(a.data))[0];
   const quota = pick("quota", d => time(d.quota?.observedAt));
-  const history = pick("history", d => time(d.history?.observedAt ?? d.history?.lastActivity));
+  const history = candidates.filter(c => c.data.history != null).sort((a, b) => {
+    const aHistory = a.data.history!;
+    const bHistory = b.data.history!;
+    return time(bHistory.lastActivity ?? bHistory.observedAt) - time(aHistory.lastActivity ?? aHistory.observedAt) ||
+      time(bHistory.observedAt) - time(aHistory.observedAt);
+  })[0];
   const session = pick("session", d => time(d.session?.observedAt));
   const warnings = new Set<string>();
   for (const [part, chosen] of [["quota", quota], ["history", history], ["session", session]] as const) {
@@ -117,6 +122,11 @@ export function selectAntigravityUsage(local: AntigravityUsageData | null): Anti
 }
 
 export function selectAntigravityAnalytics(local: AntigravityAnalytics | null): AntigravityAnalytics | null {
+  const activity = (data: AntigravityAnalytics): [number, number] => {
+    if (data.history?.lastActivity) return [2, time(data.history.lastActivity)];
+    const newestCliDay = data.cli?.daily.reduce((latest, day) => day.date > latest ? day.date : latest, "");
+    return newestCliDay ? [1, time(`${newestCliDay}T00:00:00Z`)] : [0, time(data.generatedAt)];
+  };
   let winner = local;
   for (const row of listMachineSnapshots("antigravity")) {
     try {
@@ -124,7 +134,13 @@ export function selectAntigravityAnalytics(local: AntigravityAnalytics | null): 
       const payload = row.payload as Record<string, unknown>;
       if (payload.analytics === null) continue;
       const parsed = normalizeAntigravityAnalytics(payload.analytics);
-      if (!winner || time(parsed.generatedAt) > time(winner.generatedAt)) winner = { ...parsed, source: source(row) };
+      const [rank, at] = activity(parsed);
+      const [winnerRank, winnerAt] = winner ? activity(winner) : [-1, -Infinity];
+      if (!winner || rank > winnerRank ||
+        (rank === winnerRank && (at > winnerAt ||
+          (at === winnerAt && time(parsed.generatedAt) > time(winner.generatedAt))))) {
+        winner = { ...parsed, source: source(row) };
+      }
     } catch { /* A corrupt machine does not hide a healthy reading. */ }
   }
   return winner;

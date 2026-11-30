@@ -205,7 +205,7 @@ LOCAL_MACHINE_LABEL=Hub Mac mini
 
 The collector sends one sync at startup, then every **10 minutes** by default, and sends an empty batch when there is no new activity so the hub can see it is alive. Change the interval in the hub's **Settings → Collector sync** card; the hub returns that value to each collector, which saves it for subsequent runs. The supported intervals are 1, 5, 10, 15, 30 and 60 minutes. A failed sync retries with bounded backoff; a rejected ingest token halts automatic retries until the token is fixed and **Sync now** is pressed (or the collector restarts). The collector's Settings card shows its state, last and next sync times, interval, errors and rejected-row count. The hub's card lists collectors and their last sync times.
 
-The hub uses the freshest available Grok usage reading from its own cache or a collector. For Antigravity usage, it takes the freshest quota, history and session readings from their respective machines; analytics uses the newest snapshot, and the invocation list combines recent calls from all machines. Remote readings show their machine label.
+The hub uses the freshest available Grok usage reading from its own cache or a collector. For Antigravity, quota uses the freshest account reading, while history and analytics come from the machine where Antigravity was used most recently. The CLI session uses its latest recorded status update, and the invocation list combines recent calls from all machines. Remote readings show their machine label.
 
 ### Posting a batch
 
