@@ -300,7 +300,7 @@ export interface MachineSummary {
 }
 
 export type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage";
-export type SnapshotKind = "grok_sessions" | "antigravity" | "grok_usage" | "antigravity_usage";
+export type SnapshotKind = "grok_sessions" | "antigravity" | "grok_usage" | "antigravity_usage" | "monitor_live";
 export interface CollectorStatus {
   hub_url: string;
   machine_id: string;
