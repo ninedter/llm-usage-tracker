@@ -1,0 +1,114 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import type { SyncBatch } from "@/lib/sync/types";
+
+const broadcast = vi.hoisted(() => vi.fn());
+vi.mock("@/lib/ws", () => ({ broadcastEvent: broadcast }));
+
+const m = { id: "auriga-macmini", label: "Auriga Mac mini" };
+const now = Date.now();
+const session = { id: "shared", status: "active" as const, project: "collector", cwd: "/collector", entrypoint: "cli", provider: "anthropic" as const, started_at: now - 1000, ended_at: null, updated_at: now, metadata: null };
+const agent = { id: "agent-1", session_id: "shared", parent_agent_id: null, type: "main", subagent_type: null, description: "agent", status: "working" as const, current_tool: null, started_at: now - 1000, ended_at: null, metadata: null, created_at: now - 1000 };
+const event = (source_id: string) => ({ source_id, agent_id: "agent-1", session_id: "shared", provider: "anthropic" as const, event_type: "tool_call" as const, tool_name: "Read", summary: null, content: null, files_affected: null, timestamp: now });
+const token = { session_id: "shared", model: "claude", provider: "anthropic" as const, input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: 1, updated_at: now };
+const daily = { date: "2026-11-30", model: "claude", project: "collector", input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, cache_write_tokens: 0, cost: 1, session_count: 1, tool_calls: 2, tool_failures: 0 };
+const batch: SyncBatch = { machine_id: m.id, sessions: [session], agents: [agent], events: [event("e1"), event("e2")], token_usage: [token], daily_usage: [daily] };
+
+let dir: string;
+let db: typeof import("@/lib/db");
+let applySyncBatch: typeof import("@/lib/sync/apply").applySyncBatch;
+
+beforeEach(async () => {
+  dir = mkdtempSync(join(tmpdir(), "sync-apply-"));
+  process.env.LLM_DATA_DIR = dir;
+  vi.resetModules();
+  broadcast.mockClear();
+  db = await import("@/lib/db");
+  ({ applySyncBatch } = await import("@/lib/sync/apply"));
+});
+
+afterEach(() => {
+  db.getDb().close();
+  delete process.env.LLM_DATA_DIR;
+  rmSync(dir, { recursive: true, force: true });
+});
+
+describe("applySyncBatch", () => {
+  it("stores rows under the collector's machine id", () => {
+    const result = applySyncBatch(m, batch);
+    expect(db.getSession("shared", m.id)).toMatchObject({ machine_id: m.id, machine_label: m.label, project: "collector" });
+    expect(db.getSessionTokenUsage("shared", m.id)).toHaveLength(1);
+    expect(result.accepted).toEqual({ sessions: 1, agents: 1, events: 2, token_usage: 1, daily_usage: 1, snapshots: 0 });
+    expect(result.rejected).toEqual([]);
+  });
+
+  it("is idempotent on replay", () => {
+    applySyncBatch(m, batch);
+    const result = applySyncBatch(m, batch);
+    expect(result.duplicates).toBe(2);
+    expect((db.getDb().prepare("SELECT COUNT(*) n FROM agent_events WHERE machine_id = ?").get(m.id) as { n: number }).n).toBe(2);
+    expect(db.getSessionTokenUsage("shared", m.id)[0].input_tokens).toBe(10);
+  });
+
+  it("applies agents parents-first", () => {
+    const child = { ...agent, id: "child", parent_agent_id: "agent-1" };
+    const result = applySyncBatch(m, { machine_id: m.id, sessions: [session], agents: [child, agent] });
+    expect(result.rejected).toEqual([]);
+    expect(db.getSessionAgents("shared", m.id)).toHaveLength(2);
+  });
+
+  it("keeps later agent rows after a foreign-key rejection", () => {
+    const result = applySyncBatch(m, { machine_id: m.id, sessions: [session], agents: [
+      { ...agent, id: "orphan", parent_agent_id: "missing" }, agent,
+    ] });
+    expect(result.rejected).toEqual([expect.objectContaining({ stream: "agents", key: "orphan" })]);
+    expect(db.getSessionAgents("shared", m.id)).toHaveLength(1);
+  });
+
+  it("rejects bad rows without dropping good ones", () => {
+    const result = applySyncBatch(m, { machine_id: m.id, token_usage: [{ ...token, input_tokens: -1 }, token] });
+    expect(result.rejected).toEqual([expect.objectContaining({ stream: "token_usage" })]);
+    expect(db.getSessionTokenUsage("shared", m.id)).toHaveLength(1);
+  });
+
+  it("does not touch local rows", () => {
+    db.createSession({ ...session, project: "local" }, "anthropic");
+    applySyncBatch(m, { machine_id: m.id, sessions: [session] });
+    expect(db.getSession("shared", "local")?.project).toBe("local");
+    expect(db.getSession("shared", m.id)?.project).toBe("collector");
+  });
+
+  it("stores snapshots and refuses oversized ones", () => {
+    const result = applySyncBatch(m, { machine_id: m.id, snapshots: [
+      { kind: "grok_sessions", generated_at: now, payload: { count: 1 } },
+      { kind: "antigravity", generated_at: now, payload: "x".repeat(4 * 1024 * 1024) },
+    ] });
+    expect(db.listMachineSnapshots("grok_sessions", m.id)[0].payload).toEqual({ count: 1 });
+    expect(result.rejected).toContainEqual({ stream: "snapshots", key: "antigravity", reason: "snapshot too large" });
+  });
+
+  it("rejects an unserializable snapshot without losing a valid one", () => {
+    const cyclic: { self?: unknown } = {};
+    cyclic.self = cyclic;
+    const result = applySyncBatch(m, { machine_id: m.id, snapshots: [
+      { kind: "antigravity", generated_at: now, payload: cyclic },
+      { kind: "grok_sessions", generated_at: now, payload: { count: 1 } },
+    ] });
+    expect(result.rejected).toEqual([{ stream: "snapshots", key: "antigravity", reason: "invalid snapshot payload" }]);
+    expect(db.listMachineSnapshots("grok_sessions", m.id)).toHaveLength(1);
+  });
+
+  it("broadcasts only newly inserted events", () => {
+    applySyncBatch(m, batch);
+    expect(broadcast).toHaveBeenCalledTimes(2);
+    applySyncBatch(m, batch);
+    expect(broadcast).toHaveBeenCalledTimes(2);
+  });
+
+  it("an empty batch still records the sync", () => {
+    applySyncBatch(m, { machine_id: m.id });
+    expect(db.listMachines()).toEqual(expect.arrayContaining([expect.objectContaining({ id: m.id, label: m.label, last_sync_at: expect.any(Number) })]));
+  });
+});
