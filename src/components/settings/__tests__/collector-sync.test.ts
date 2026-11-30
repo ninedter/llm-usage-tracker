@@ -15,3 +15,12 @@ it("shows snapshot warnings to a collector operator", () => {
   expect(html).toContain("Snapshot warnings");
   expect(html).toContain("grok_sessions snapshot exceeds 4 MiB");
 });
+
+it("shows the live Monitor switch on the hub", () => {
+  const html = renderToStaticMarkup(React.createElement(CollectorSync, { collector: null, onRefresh: async () => {} }));
+  expect(html).toContain('type="checkbox"');
+  expect(html).toContain('aria-label="Live Monitor from other machines"');
+  expect(html).toContain("<span>Live Monitor from other machines</span>");
+  expect(html).toContain('type="checkbox" aria-label="Live Monitor from other machines" disabled=""');
+  expect(html).toContain("Collectors send agent activity within seconds while they&#x27;re busy, and nothing while idle.");
+});

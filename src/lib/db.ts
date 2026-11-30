@@ -966,6 +966,16 @@ export function setSyncIntervalMinutes(key: SyncIntervalKey, minutes: number): v
   setSetting(key, String(minutes));
 }
 
+export type LiveMonitorKey = "live_monitor_enabled" | "collector_live_monitor_enabled";
+
+export function getLiveMonitorEnabled(key: LiveMonitorKey): boolean {
+  return getSetting(key) !== "0";
+}
+
+export function setLiveMonitorEnabled(key: LiveMonitorKey, enabled: boolean): void {
+  setSetting(key, enabled ? "1" : "0");
+}
+
 // --- Cleanup ---
 
 export function completeSessionAgents(sessionId: string, machineId: string = LOCAL_MACHINE_ID): void {

@@ -5,7 +5,7 @@ import useSWR from "swr";
 import type { ApiResponse, MachineSummary } from "@/types";
 import type { CollectorStatus } from "@/lib/sync/forwarder";
 
-interface SyncSettings { sync_interval_minutes: number; presets: number[] }
+interface SyncSettings { sync_interval_minutes: number; live_monitor_enabled: boolean; presets: number[] }
 
 async function read<T>(url: string): Promise<T> {
   const response = await fetch(url);
@@ -62,6 +62,19 @@ export function CollectorSync({ collector, onRefresh }: { collector: CollectorSt
     }
   }
 
+  async function changeLiveMonitor(enabled: boolean) {
+    setBusy(true);
+    setActionError(null);
+    try {
+      await write<SyncSettings>("/api/sync/settings", "PUT", { live_monitor_enabled: enabled });
+      await refreshSettings();
+    } catch (error) {
+      setActionError(error instanceof Error ? error.message : "Could not update live Monitor setting");
+    } finally {
+      setBusy(false);
+    }
+  }
+
   if (collector) return (
     <section className={card}>
       <h3 className="mb-3 text-sm font-semibold text-zinc-800 dark:text-zinc-200">Collector sync</h3>
@@ -91,7 +104,14 @@ export function CollectorSync({ collector, onRefresh }: { collector: CollectorSt
           {(settings?.presets ?? [10]).map(minutes => <option key={minutes} value={minutes}>{minutes} minutes</option>)}
         </select>
       </label>
-      {settingsError && <p role="alert" className="mt-2 text-xs text-amber-600 dark:text-amber-400">Could not load sync interval.</p>}
+      <div className="mt-4">
+        <label className="flex items-center gap-3 text-xs text-zinc-600 dark:text-zinc-400">
+          <input type="checkbox" aria-label="Live Monitor from other machines" checked={settings?.live_monitor_enabled ?? false} disabled={busy || !settings} onChange={event => void changeLiveMonitor(event.target.checked)} className="accent-emerald-600" />
+          <span>Live Monitor from other machines</span>
+        </label>
+        <p className="mt-1 text-xs text-zinc-500 dark:text-zinc-400">Collectors send agent activity within seconds while they&apos;re busy, and nothing while idle.</p>
+      </div>
+      {settingsError && <p role="alert" className="mt-2 text-xs text-amber-600 dark:text-amber-400">Could not load sync settings.</p>}
       {actionError && <p role="alert" className="mt-2 text-xs text-amber-600 dark:text-amber-400">{actionError}</p>}
       <h4 className="mb-2 mt-5 text-xs font-semibold text-zinc-700 dark:text-zinc-300">Machines</h4>
       {machinesError ? <p role="alert" className="text-xs text-amber-600 dark:text-amber-400">Could not load machines.</p> :

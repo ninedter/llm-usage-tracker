@@ -32,6 +32,7 @@ beforeEach(() => {
   process.env.INGEST_TOKEN = TOKEN;
   db.setSyncIntervalMinutes("sync_interval_minutes", 10);
   const d = db.getDb();
+  d.prepare("DELETE FROM app_settings WHERE key = 'live_monitor_enabled'").run();
   for (const table of ["agent_events", "agents", "token_usage", "sessions", "daily_usage", "machine_snapshots", "machine_sync"]) {
     d.prepare(`DELETE FROM ${table}`).run();
   }
@@ -53,6 +54,12 @@ async function post(body: unknown, token: string | null = TOKEN) {
   return { status: res.status, json: await res.json() };
 }
 
+function jsonRequest(body: unknown): NextRequest {
+  return new NextRequest("http://hub.local/api/sync/settings", {
+    method: "PUT", body: JSON.stringify(body),
+  });
+}
+
 function session() {
   return {
     id: "session-1", status: "completed", project: "proj", cwd: "/tmp", entrypoint: "cli",
@@ -61,6 +68,14 @@ function session() {
 }
 
 describe("POST /api/ingest/v1/sync", () => {
+  it("tells collectors whether live Monitor relay is on, defaulting to on", async () => {
+    const first = await post({ machine_id: "edge" });
+    expect(first.json.data.config).toEqual({ sync_interval_minutes: 10, live_monitor_enabled: true });
+    db.setLiveMonitorEnabled("live_monitor_enabled", false);
+    const second = await post({ machine_id: "edge" });
+    expect(second.json.data.config.live_monitor_enabled).toBe(false);
+  });
+
   it("rejects oversized content-length and actual bodies before parsing", async () => {
     const short = request("{invalid");
     short.headers.set("content-length", String(64 * 1024 * 1024 + 1));
@@ -142,7 +157,7 @@ describe("POST /api/ingest/v1/sync", () => {
     expect(json).toEqual({ success: true, data: {
       machine_id: "auriga-macmini",
       accepted: { sessions: 1, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0 },
-      duplicates: 0, rejected: [], config: { sync_interval_minutes: 10 },
+      duplicates: 0, rejected: [], config: { sync_interval_minutes: 10, live_monitor_enabled: true },
     } });
     const list = await (await machines.GET()).json();
     expect(list.data).toMatchObject([{ id: "auriga-macmini", label: "Auriga Mac mini" }]);
@@ -168,16 +183,35 @@ describe("POST /api/ingest/v1/sync", () => {
 });
 
 describe("/api/sync/settings", () => {
+  it("reads and updates live_monitor_enabled through /api/sync/settings", async () => {
+    expect((await (await settings.GET()).json()).data).toMatchObject({ sync_interval_minutes: 10, live_monitor_enabled: true });
+    const res = await settings.PUT(jsonRequest({ live_monitor_enabled: false }));
+    expect((await res.json()).data.live_monitor_enabled).toBe(false);
+    expect(db.getSetting("live_monitor_enabled")).toBe("0");
+    const invalidSwitch = await settings.PUT(jsonRequest({ live_monitor_enabled: "no" }));
+    expect(invalidSwitch.status).toBe(400);
+    expect((await invalidSwitch.json()).error.code).toBe("INVALID_INPUT");
+    expect((await settings.PUT(jsonRequest({}))).status).toBe(400);
+    const invalidPair = await settings.PUT(jsonRequest({ sync_interval_minutes: 5, live_monitor_enabled: "no" }));
+    expect(invalidPair.status).toBe(400);
+    expect(db.getSyncIntervalMinutes("sync_interval_minutes")).toBe(10);
+    expect(db.getLiveMonitorEnabled("live_monitor_enabled")).toBe(false);
+    const both = await (await settings.PUT(jsonRequest({ sync_interval_minutes: 5 }))).json();
+    expect(both.data).toMatchObject({ sync_interval_minutes: 5, live_monitor_enabled: false });
+    expect((await (await settings.PUT(jsonRequest({ live_monitor_enabled: true }))).json()).data.live_monitor_enabled).toBe(true);
+    expect(db.getSetting("live_monitor_enabled")).toBe("1");
+  });
+
   it("returns the hub interval and presets, then reflects a valid PUT in the next sync", async () => {
     const initial = await settings.GET();
     expect(initial.status).toBe(200);
-    expect((await initial.json()).data).toEqual({ sync_interval_minutes: 10, presets: [1, 5, 10, 15, 30, 60] });
+    expect((await initial.json()).data).toEqual({ sync_interval_minutes: 10, live_monitor_enabled: true, presets: [1, 5, 10, 15, 30, 60] });
 
     const put = await settings.PUT(new NextRequest("http://hub.local/api/sync/settings", {
       method: "PUT", body: JSON.stringify({ sync_interval_minutes: 30 }),
     }));
     expect(put.status).toBe(200);
-    expect((await put.json()).data).toEqual({ sync_interval_minutes: 30, presets: [1, 5, 10, 15, 30, 60] });
+    expect((await put.json()).data).toEqual({ sync_interval_minutes: 30, live_monitor_enabled: true, presets: [1, 5, 10, 15, 30, 60] });
 
     const { json } = await post({ machine_id: "auriga-macmini" });
     expect(json.data.config.sync_interval_minutes).toBe(30);
