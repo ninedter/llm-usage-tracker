@@ -972,16 +972,46 @@ export function completeSessionAgents(sessionId: string, machineId: string = LOC
 const OLD_SESSION_EXISTS = (table: string) =>
   `EXISTS (SELECT 1 FROM sessions s WHERE s.id = ${table}.session_id AND s.machine_id = ${table}.machine_id AND s.started_at < ?)`;
 
+function collectorRetentionScope(table: string, stream: SyncStream): { sql: string; args: number[] } {
+  if (!process.env.HUB_URL || !process.env.MACHINE_ID) return { sql: "", args: [] };
+  const cursor = getSyncCursor(stream);
+  return stream === "events"
+    ? { sql: ` AND ${table}.machine_id = 'local' AND ${table}.id <= ?`, args: [cursor.seq] }
+    : { sql: ` AND ${table}.machine_id = 'local' AND (${table}.sync_seq < ? OR (${table}.sync_seq = ? AND ${table}.rowid <= ?))`, args: [cursor.seq, cursor.seq, cursor.rowid] };
+}
+
 export function deleteBefore(cutoffMs: number): import("@/types").PurgeCounts {
   const d = getDb();
   const run = d.transaction((): import("@/types").PurgeCounts => {
-    const events = prep(`DELETE FROM agent_events WHERE ${OLD_SESSION_EXISTS("agent_events")}`).run(cutoffMs).changes;
+    const eventScope = collectorRetentionScope("agent_events", "events");
+    const agentScope = collectorRetentionScope("agents", "agents");
+    const tokenScope = collectorRetentionScope("token_usage", "token_usage");
+    const sessionScope = collectorRetentionScope("sessions", "sessions");
+    const collector = Boolean(process.env.HUB_URL && process.env.MACHINE_ID);
+    const events = prep(`DELETE FROM agent_events WHERE ${OLD_SESSION_EXISTS("agent_events")}${eventScope.sql}`).run(cutoffMs, ...eventScope.args).changes;
     // Counted before the delete: the parent/child FK cascades, and rows removed
     // by a cascade don't show up in .changes.
-    const agents = (prep(`SELECT COUNT(*) n FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`).get(cutoffMs) as { n: number }).n;
-    prep(`DELETE FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`).run(cutoffMs);
-    const token_usage = prep(`DELETE FROM token_usage WHERE ${OLD_SESSION_EXISTS("token_usage")}`).run(cutoffMs).changes;
-    const sessions = prep("DELETE FROM sessions WHERE started_at < ?").run(cutoffMs).changes;
+    let agents: number;
+    if (collector) {
+      // Delete leaves first so a shipped parent cannot cascade into an
+      // unshipped child. Repeat to clear fully shipped parent chains now.
+      agents = 0;
+      let removed: number;
+      do {
+        removed = prep(`DELETE FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}${agentScope.sql}
+          AND NOT EXISTS (SELECT 1 FROM agents child WHERE child.machine_id = agents.machine_id AND child.parent_agent_id = agents.id)`)
+          .run(cutoffMs, ...agentScope.args).changes;
+        agents += removed;
+      } while (removed > 0);
+    } else {
+      agents = (prep(`SELECT COUNT(*) n FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`).get(cutoffMs) as { n: number }).n;
+      prep(`DELETE FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`).run(cutoffMs);
+    }
+    const token_usage = prep(`DELETE FROM token_usage WHERE ${OLD_SESSION_EXISTS("token_usage")}${tokenScope.sql}`).run(cutoffMs, ...tokenScope.args).changes;
+    const remaining = collector ? ` AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.machine_id = sessions.machine_id AND a.session_id = sessions.id)
+      AND NOT EXISTS (SELECT 1 FROM agent_events e WHERE e.machine_id = sessions.machine_id AND e.session_id = sessions.id)
+      AND NOT EXISTS (SELECT 1 FROM token_usage t WHERE t.machine_id = sessions.machine_id AND t.session_id = sessions.id)` : "";
+    const sessions = prep(`DELETE FROM sessions WHERE started_at < ?${sessionScope.sql}${remaining}`).run(cutoffMs, ...sessionScope.args).changes;
     return { sessions, agents, events, token_usage };
   });
   return run();
@@ -992,7 +1022,8 @@ export function deleteOldSessions(olderThanMs: number): number {
   return deleteBefore(Date.now() - olderThanMs).sessions;
 }
 
-// Count what deleteBefore(cutoffMs) would remove — same predicate, no writes.
+// Estimate rows in the age range without writes. In collector mode the
+// shipping guard and dependent-row retention can lower the actual count.
 export function previewPurge(cutoffMs: number): import("@/types").PurgeCounts {
   const one = (sql: string) => (prep(sql).get(cutoffMs) as { n: number }).n;
   return {
