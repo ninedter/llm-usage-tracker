@@ -5,7 +5,7 @@ import { buildMonitorLive, MonitorLiveTracker, readLocalChangeMarker, sameMarker
 import { MAX_BATCH_SIZE } from "@/lib/machine";
 import type { MonitorLivePayload } from "@/lib/sync/monitor-live";
 import type { SyncResponse, SyncSnapshot } from "@/lib/sync/types";
-import type { CollectorStatus } from "@/types";
+import type { CollectorStatus, SyncCursor, SyncStream } from "@/types";
 export type { CollectorStatus } from "@/types";
 
 interface ForwarderOptions {
@@ -27,6 +27,9 @@ interface ForwarderState {
   liveTimer: unknown;
   liveTicks: number;
   lastMarker: LocalChangeMarker | null;
+  liveBacklog: boolean;
+  fullWarnings: string[];
+  liveWarnings: string[];
   inFlight: Promise<SendResult> | null;
   inFlightKind: "full" | "live" | null;
   failures: number;
@@ -38,6 +41,7 @@ const globals = globalThis as typeof globalThis & Record<symbol, ForwarderState 
 const state = globals[forwarderKey] ??= {
   tracker: new SnapshotTracker(), liveTracker: new MonitorLiveTracker(), started: false, options: {}, status: null,
   timer: undefined, liveTimer: undefined, liveTicks: 0, lastMarker: null,
+  liveBacklog: false, fullWarnings: [], liveWarnings: [],
   inFlight: null, inFlightKind: null, failures: 0, pageLimit: MAX_BATCH_SIZE,
 };
 
@@ -69,6 +73,10 @@ function currentStatus(): CollectorStatus {
     };
   }
   return state.status;
+}
+
+function updateWarnings(): void {
+  currentStatus().snapshot_warnings = [...new Set([...state.fullWarnings, ...state.liveWarnings])];
 }
 
 function cancelTimer(): void {
@@ -195,7 +203,8 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
   let sentRows = false;
   state.pageLimit = MAX_BATCH_SIZE;
   const built = buildSnapshots(now());
-  current.snapshot_warnings = built.warnings;
+  state.fullWarnings = built.warnings;
+  updateWarnings();
   for (;;) {
     const page = readOutboxPage(state.pageLimit);
     const requestTime = now();
@@ -210,6 +219,7 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
     if (!page.more) break;
   }
   current.state = "ok";
+  state.liveBacklog = false;
   schedule(current.interval_minutes * 60_000);
   armLiveTimer();
   return sentRows ? "sent" : "idle";
@@ -217,45 +227,51 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
 
 async function sendLive(marker: LocalChangeMarker, snapshot: SyncSnapshot | null): Promise<SendResult> {
   const current = currentStatus();
-  state.pageLimit = MAX_BATCH_SIZE;
-  let first = true;
-  let sent = false;
+  let cursorOverride: Partial<Record<SyncStream, SyncCursor>> = {};
   for (;;) {
-    const page = readOutboxPage(state.pageLimit, MONITOR_STREAMS);
-    const snapshots = first && snapshot ? [snapshot] : [];
+    const page = readOutboxPage(state.pageLimit, MONITOR_STREAMS, cursorOverride);
+    const snapshots = snapshot ? [snapshot] : [];
     if (!Object.values(page.batch).some(rows => rows.length > 0) && snapshots.length === 0) {
-      // These cursors cover only rows filtered from the wire payload.
-      if (Object.keys(page.next).length === 0) break;
-      commitOutboxPage(page);
-      if (!page.more) break;
+      // Filtered rows are traversed in memory; only an acknowledged page commits them.
+      if (!page.more || Object.keys(page.next).length === 0) break;
+      cursorOverride = { ...cursorOverride, ...page.next };
       continue;
     }
-    const result = await postPage(page, snapshots);
-    if (result === "retry") continue;
-    if (result !== "ok") return sent ? "sent" : result;
+    const result = await postPage({ ...page, next: { ...cursorOverride, ...page.next } }, snapshots);
+    if (result === "retry") {
+      state.liveBacklog = true;
+      return "idle";
+    }
+    if (result !== "ok") return result;
     if (snapshots.length) state.liveTracker.acked(snapshot!.payload as MonitorLivePayload, now());
     current.last_live_at = now();
-    sent = true;
-    first = false;
-    if (!page.more) break;
+    state.liveBacklog = page.more;
+    if (!page.more) state.lastMarker = marker;
+    return "sent";
   }
+  state.liveBacklog = false;
   state.lastMarker = marker;
-  return sent ? "sent" : "idle";
+  return "idle";
 }
 
-export function runLiveTick(): Promise<"sent" | "idle" | "skipped"> {
+export function runLiveTick(): Promise<"sent" | "idle" | "skipped" | "failed"> {
   const current = state.started && isCollectorMode() ? currentStatus() : null;
   if (!current || !current.live_enabled || current.state === "halted" || current.state === "backoff" || state.inFlight) return Promise.resolve("skipped");
   const marker = readLocalChangeMarker();
   const build = ++state.liveTicks % 2 === 0 ? buildMonitorLive(now()) : null;
-  if (build?.warning && !current.snapshot_warnings.includes(build.warning)) current.snapshot_warnings.push(build.warning);
+  if (build) {
+    state.liveWarnings = build.warning ? build.warning.split("; ") : [];
+    updateWarnings();
+  }
   const snapshot = build?.snapshot && state.liveTracker.due(build.snapshot.payload as MonitorLivePayload, now()) ? build.snapshot : null;
-  if (sameMarker(state.lastMarker, marker) && !snapshot) return Promise.resolve("idle");
+  if (sameMarker(state.lastMarker, marker) && !snapshot && !state.liveBacklog) return Promise.resolve("idle");
   state.inFlightKind = "live";
-  const run = sendLive(marker, snapshot).catch(backoff).then(result => result === "idle" ? "idle" as const : "sent" as const)
+  const run = sendLive(marker, snapshot).catch(backoff)
     .finally(() => { state.inFlight = null; state.inFlightKind = null; });
   state.inFlight = run;
-  return run;
+  return run.then(result =>
+    result === "backoff" || result === "halted" ? "failed" as const :
+    result === "idle" && state.liveBacklog ? "skipped" as const : result);
 }
 
 /** Start one collector loop per server process. */

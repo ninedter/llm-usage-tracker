@@ -150,11 +150,90 @@ describe("collector forwarder", () => {
       insertEvent.run("local", "eligible");
     })();
 
+    const sessionBefore = db.getSyncCursor("sessions");
     expect(await forwarder.runLiveTick()).toBe("sent");
     expect(fetchImpl).toHaveBeenCalledTimes(2);
     expect(body(fetchImpl, 1).events.map((row: { source_id: string }) => row.source_id)).toEqual(["eligible"]);
     expect(body(fetchImpl, 1).sessions).toEqual([]);
+    expect(db.getSyncCursor("sessions").seq).toBeGreaterThan(sessionBefore.seq);
     expect(forwarder.getCollectorStatus()?.live_requests_total).toBe(1);
+  });
+
+  it("keeps durable cursors unchanged when an eligible row behind excluded pages fails", async () => {
+    const grokDir = join(dir, "missing-grok", "project", "grok-hook");
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(join(grokDir, "events.jsonl"), "{}\n");
+    db.createSession({ id: "local", status: "active", project: "test", cwd: dir, entrypoint: "cli", started_at: 1, ended_at: null, metadata: null });
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(ok()).mockRejectedValueOnce(new Error("offline"));
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await settle();
+    db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES ('grok-hook', 'anthropic', 1, 1)").run();
+    const insertEvent = db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES ('main', ?, ?, 'tool_call', 2, 2)");
+    db.getDb().transaction(() => {
+      for (let i = 0; i < MAX_BATCH_SIZE; i++) insertEvent.run("grok-hook", `grok-${i}`);
+      insertEvent.run("local", "eligible");
+    })();
+    const before = { sessions: db.getSyncCursor("sessions"), events: db.getSyncCursor("events") };
+
+    expect(await forwarder.runLiveTick()).toBe("failed");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(body(fetchImpl, 1).events.map((row: { source_id: string }) => row.source_id)).toEqual(["eligible"]);
+    expect(db.getSyncCursor("sessions")).toEqual(before.sessions);
+    expect(db.getSyncCursor("events")).toEqual(before.events);
+  });
+
+  it("leaves excluded-only pages uncommitted and makes no request", async () => {
+    const grokDir = join(dir, "missing-grok", "project", "grok-hook");
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(join(grokDir, "events.jsonl"), "{}\n");
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await settle();
+    db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES ('grok-hook', 'anthropic', 1, 1)").run();
+    const insertEvent = db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES ('main', 'grok-hook', ?, 'tool_call', 2, 2)");
+    db.getDb().transaction(() => { for (let i = 0; i < MAX_BATCH_SIZE + 1; i++) insertEvent.run(`grok-${i}`); })();
+    const before = { sessions: db.getSyncCursor("sessions"), events: db.getSyncCursor("events") };
+
+    expect(await forwarder.runLiveTick()).toBe("idle");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(db.getSyncCursor("sessions")).toEqual(before.sessions);
+    expect(db.getSyncCursor("events")).toEqual(before.events);
+  });
+
+  it("sends one backlog page per tick until drained without a new local change", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await settle();
+    db.createSession({ id: "local", status: "active", project: "test", cwd: dir, entrypoint: "cli", started_at: 1, ended_at: null, metadata: null });
+    const insertEvent = db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES ('main', 'local', ?, 'tool_call', 2, 2)");
+    db.getDb().transaction(() => { for (let i = 0; i < MAX_BATCH_SIZE + 1; i++) insertEvent.run(`event-${i}`); })();
+
+    expect(await forwarder.runLiveTick()).toBe("sent");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(body(fetchImpl, 1).events).toHaveLength(MAX_BATCH_SIZE);
+    expect(await forwarder.runLiveTick()).toBe("sent");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(body(fetchImpl, 2).events).toHaveLength(1);
+    expect(await forwarder.runLiveTick()).toBe("idle");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+  });
+
+  it("retries a live 413 with a smaller page on the next tick", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(ok())
+      .mockResolvedValueOnce(new Response(null, { status: 413 })).mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await settle();
+    db.createSession({ id: "local", status: "active", project: "test", cwd: dir, entrypoint: "cli", started_at: 1, ended_at: null, metadata: null });
+    const insertEvent = db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES ('main', 'local', ?, 'tool_call', 2, 2)");
+    db.getDb().transaction(() => { for (let i = 0; i < MAX_BATCH_SIZE + 1; i++) insertEvent.run(`event-${i}`); })();
+    const before = db.getSyncCursor("events");
+
+    expect(await forwarder.runLiveTick()).toBe("skipped");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(db.getSyncCursor("events")).toEqual(before);
+    expect(await forwarder.runLiveTick()).toBe("sent");
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(body(fetchImpl, 2).events).toHaveLength(Math.floor(MAX_BATCH_SIZE / 2));
   });
 
   it("does not send again after calls merely age out", async () => {
@@ -220,12 +299,29 @@ describe("collector forwarder", () => {
     expect(fetchImpl).toHaveBeenCalledTimes(1);
   });
 
+  it("keeps live reader warnings after a full sync", async () => {
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await settle();
+    liveReaders.grok.mockImplementation(() => { throw new Error("private path"); });
+    await forwarder.runLiveTick();
+    await forwarder.runLiveTick();
+    expect(forwarder.getCollectorStatus()?.snapshot_warnings).toEqual(["grok live calls are unreadable"]);
+
+    mkdirSync(process.env.ANTIGRAVITY_USAGE_DIR!);
+    writeFileSync(join(process.env.ANTIGRAVITY_USAGE_DIR!, "analytics.json"), "{invalid");
+    await forwarder.runSync("manual");
+    expect(forwarder.getCollectorStatus()?.snapshot_warnings).toEqual([
+      "antigravity analytics snapshot is unreadable", "grok live calls are unreadable",
+    ]);
+  });
+
   it("backs off on a failed live flush and stays quiet until a retry succeeds", async () => {
     const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(ok()).mockRejectedValueOnce(new Error("offline")).mockResolvedValue(ok());
     forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
     await settle();
     seedMonitor();
-    expect(await forwarder.runLiveTick()).toBe("sent");
+    expect(await forwarder.runLiveTick()).toBe("failed");
     expect(forwarder.getCollectorStatus()?.state).toBe("backoff");
     seedMonitor("second");
     expect(await forwarder.runLiveTick()).toBe("skipped");
@@ -239,7 +335,7 @@ describe("collector forwarder", () => {
     forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
     await settle();
     seedMonitor();
-    await forwarder.runLiveTick();
+    expect(await forwarder.runLiveTick()).toBe("failed");
     expect(forwarder.getCollectorStatus()).toMatchObject({ state: "halted", last_error: "hub rejected the ingest token" });
     expect(await forwarder.runLiveTick()).toBe("skipped");
   });

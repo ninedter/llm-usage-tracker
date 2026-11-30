@@ -76,6 +76,17 @@ describe("collector outbox", () => {
     expect(outbox.readOutboxPage(1, outbox.MONITOR_STREAMS).more).toBe(false);
   });
 
+  it("uses a temporary cursor override without changing durable or default reads", () => {
+    session("first");
+    session("second");
+    const first = outbox.readOutboxPage(1, outbox.MONITOR_STREAMS);
+    const advanced = outbox.readOutboxPage(1, outbox.MONITOR_STREAMS, first.next);
+    expect(first.batch.sessions?.map(row => row.id)).toEqual(["first"]);
+    expect(advanced.batch.sessions?.map(row => row.id)).toEqual(["second"]);
+    expect(db.getSyncCursor("sessions")).toEqual({ seq: -1, rowid: 0 });
+    expect(outbox.readOutboxPage(1, outbox.MONITOR_STREAMS).batch.sessions?.map(row => row.id)).toEqual(["first"]);
+  });
+
   it("indexes the keyset columns", () => {
     const names = db.getDb().prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as { name: string }[];
     expect(names.map(row => row.name)).toEqual(expect.arrayContaining([
