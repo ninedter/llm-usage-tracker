@@ -317,6 +317,7 @@ export interface StoredSnapshot {
 // GET /api/hub-info — runtime config the browser can't read from the bundle.
 export interface HubInfo {
   hub_url: string;
+  collector: import("@/lib/sync/forwarder").CollectorStatus | null;
 }
 
 // Result of one POST /api/ingest/v1 batch.

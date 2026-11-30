@@ -29,7 +29,7 @@ export default function SettingsPage() {
             Settings
           </h1>
           <p className="mt-1 text-sm text-zinc-500 dark:text-zinc-400">
-            Configure your API credentials and display preferences.
+            Configure sync, API credentials and display preferences.
           </p>
         </div>
         <div className="titlebar-no-drag flex flex-wrap items-center gap-3 gap-y-2">
@@ -139,7 +139,7 @@ export default function SettingsPage() {
           <code className="rounded bg-zinc-200 px-1 dark:bg-zinc-700">
             credentials.enc.json
           </code>
-          . No data is sent to external servers beyond the provider APIs. The
+          . In collector mode, local telemetry is sent to the configured hub. The
           encryption key is stored in{" "}
           <code className="rounded bg-zinc-200 px-1 dark:bg-zinc-700">
             .env.local

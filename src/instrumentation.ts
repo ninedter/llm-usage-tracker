@@ -13,4 +13,7 @@ export async function register(): Promise<void> {
 
   const { startClaudeUsageWatcher } = await import("@/lib/providers/claude-watcher");
   startClaudeUsageWatcher();
+
+  const { startForwarder } = await import("@/lib/sync/forwarder");
+  startForwarder();
 }

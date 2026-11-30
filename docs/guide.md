@@ -188,6 +188,23 @@ The UI and administrative APIs have no general login or authorization layer. Kee
 
 Auth v1 is a shared bearer token over plain HTTP on the tailnet — Tailscale provides the transport security. No mTLS, and SQLite stays the single-writer store; a multi-replica VPS deployment would need Postgres instead.
 
+### Collector mode
+
+On each machine that should forward its local telemetry, set `HUB_URL`, `MACHINE_ID` and `INGEST_TOKEN` in `.env.local`, then restart the tracker. `MACHINE_ID` must be a stable, unique id (1–128 characters from `[A-Za-z0-9._:-]`); `local` is reserved for the hub. `MACHINE_LABEL` is an optional display name. `LOCAL_MACHINE_LABEL` labels the hub's own rows. Use the same `INGEST_TOKEN` as the hub. Keep `.env.local` private.
+
+```dotenv
+# Collector .env.local (replace every placeholder)
+HUB_URL=http://hub-host.example:3789
+MACHINE_ID=collector-macbook
+MACHINE_LABEL=Collector MacBook
+INGEST_TOKEN=replace-with-the-hub-ingest-token
+
+# Hub .env.local (on the hub only)
+LOCAL_MACHINE_LABEL=Hub Mac mini
+```
+
+The collector sends one sync at startup, then every **10 minutes** by default, and sends an empty batch when there is no new activity so the hub can see it is alive. Change the interval in the hub's **Settings → Collector sync** card; the hub returns that value to each collector, which saves it for subsequent runs. The supported intervals are 1, 5, 10, 15, 30 and 60 minutes. A failed sync retries with bounded backoff; a rejected ingest token halts automatic retries until the token is fixed and **Sync now** is pressed (or the collector restarts). The collector's Settings card shows its state, last and next sync times, interval, errors and rejected-row count. The hub's card lists collectors and their last sync times.
+
 ### Posting a batch
 
 ```bash
@@ -286,6 +303,9 @@ All routes return `{ "success": true, "data": ... }` or `{ "success": false, "er
 | `/api/monitor/retention` | GET/POST | Auto-retention setting (daily purge while the tracker runs) |
 | `/api/monitor/clear` | DELETE | Wipe all monitor data |
 | `/api/ingest/v1` | POST | **Multi-machine ingestion** — Bearer-authenticated batch of events from a remote machine (401 without the token, 503 when `INGEST_TOKEN` is unset) |
+| `/api/ingest/v1/sync` | POST | Bearer-authenticated collector telemetry and snapshots; returns the hub sync interval |
+| `/api/sync/settings` | GET/PUT | Read or set the hub's collector sync interval |
+| `/api/sync/run` | POST | Trigger **Sync now** on a collector; 409 outside collector mode |
 | `/api/machines` | GET | Machines the hub has heard from — `id`, `label`, `last_seen_at`; populates the machine filter |
 | `/api/hub-info` | GET | The hub's configured public URL (`NEXT_PUBLIC_HUB_URL`), read at request time for Settings |
 | `/api/analytics/provider-activity` | GET | Hub-wide comparison of reported activity by date and provider |

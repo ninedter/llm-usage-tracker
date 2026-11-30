@@ -2,6 +2,7 @@
 
 import useSWR from "swr";
 import type { ApiResponse, HubInfo as HubInfoData } from "@/types";
+import { CollectorSync } from "@/components/settings/CollectorSync";
 
 async function fetcher(url: string): Promise<HubInfoData> {
   const res = await fetch(url);
@@ -19,18 +20,17 @@ async function fetcher(url: string): Promise<HubInfoData> {
  * was built with instead of what the container was started with.
  */
 export function HubInfo() {
-  const { data, error } = useSWR<HubInfoData>("/api/hub-info", fetcher, {
+  const { data, error, mutate } = useSWR<HubInfoData>("/api/hub-info", fetcher, {
     revalidateOnFocus: false,
+    refreshInterval: 5_000,
   });
 
   return (
-    <div className="mb-6 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
+    <><div className="mb-6 rounded-xl border border-zinc-200 bg-white p-5 dark:border-zinc-800 dark:bg-zinc-900">
       <h3 className="mb-1 text-sm font-semibold text-zinc-800 dark:text-zinc-200">Hub</h3>
       <p className="mb-4 text-xs text-zinc-500 dark:text-zinc-400">
-        This tracker runs as a hub: one always-on container holding the canonical
-        database, opened in any browser. Edge machines post their activity to the
-        URL below (<code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">NEXT_PUBLIC_HUB_URL</code>),
-        and the Monitor and Analytics pages can be scoped to a single machine.
+        {data?.collector ? "This tracker forwards its local activity to the hub below." :
+          <>This tracker runs as a hub: one always-on container holding the canonical database. Edge machines post their activity to the URL below (<code className="rounded bg-zinc-100 px-1 dark:bg-zinc-800">NEXT_PUBLIC_HUB_URL</code>), and the Monitor and Analytics pages can be scoped to a single machine.</>}
       </p>
 
       <div className="flex items-center gap-3">
@@ -39,16 +39,15 @@ export function HubInfo() {
         </label>
         <code
           className="min-w-0 flex-1 truncate rounded-lg border border-zinc-200 bg-zinc-50 px-3 py-1.5 text-xs text-zinc-700 dark:border-zinc-700 dark:bg-zinc-800 dark:text-zinc-300"
-          title={data?.hub_url}
+          title={data?.collector?.hub_url ?? data?.hub_url}
         >
-          {error ? "unavailable" : data?.hub_url ?? "…"}
+          {error ? "unavailable" : data?.collector?.hub_url ?? data?.hub_url ?? "…"}
         </code>
       </div>
 
       <p className="mt-3 text-xs text-zinc-500 dark:text-zinc-400">
-        Read-only here — set it in the hub&apos;s environment and restart the
-        container.
+        Read-only here — set it in the {data?.collector ? "collector’s" : "hub’s"} environment and restart the container.
       </p>
-    </div>
+    </div>{data && <CollectorSync collector={data.collector} onRefresh={() => mutate()} />}</>
   );
 }
