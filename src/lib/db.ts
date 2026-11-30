@@ -3,7 +3,7 @@ import { grokHookScope } from "@/lib/monitor/grok-hook-scope";
 import Database from "better-sqlite3";
 import { join } from "path";
 import { existsSync, mkdirSync, statSync } from "fs";
-import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, MonitorStats, DbProvider, CodexIngestRow } from "@/types";
+import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, MonitorStats, DbProvider, CodexIngestRow, SyncStream, SyncCursor, SnapshotKind, StoredSnapshot } from "@/types";
 import { extractExecCommand, classifyCommand } from "@/lib/exec-classify";
 import { LOCAL_MACHINE_ID, LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
 
@@ -178,6 +178,51 @@ function migrateMachineColumns(d: Database.Database): void {
   }
 }
 
+function migrateSyncStorage(d: Database.Database): void {
+  d.transaction(() => {
+    d.exec(`
+      CREATE TABLE IF NOT EXISTS sync_counter (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        seq INTEGER NOT NULL
+      );
+      INSERT OR IGNORE INTO sync_counter (id, seq) VALUES (1, 0);
+      CREATE TABLE IF NOT EXISTS machine_snapshots (
+        machine_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        generated_at INTEGER NOT NULL,
+        received_at INTEGER NOT NULL,
+        label TEXT,
+        payload TEXT NOT NULL,
+        PRIMARY KEY (machine_id, kind)
+      );
+      CREATE TABLE IF NOT EXISTS machine_sync (
+        machine_id TEXT PRIMARY KEY,
+        label TEXT,
+        last_sync_at INTEGER NOT NULL
+      );
+    `);
+
+    for (const table of ["sessions", "agents", "token_usage", "daily_usage"]) {
+      if (!hasColumn(d, table, "sync_seq")) {
+        d.exec(`ALTER TABLE ${table} ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0`);
+      }
+      d.exec(`
+        CREATE TRIGGER IF NOT EXISTS ${table}_sync_ins AFTER INSERT ON ${table}
+        BEGIN
+          UPDATE sync_counter SET seq = seq + 1 WHERE id = 1;
+          UPDATE ${table} SET sync_seq = (SELECT seq FROM sync_counter WHERE id = 1) WHERE rowid = NEW.rowid;
+        END;
+        CREATE TRIGGER IF NOT EXISTS ${table}_sync_upd AFTER UPDATE ON ${table}
+        WHEN NEW.sync_seq = OLD.sync_seq
+        BEGIN
+          UPDATE sync_counter SET seq = seq + 1 WHERE id = 1;
+          UPDATE ${table} SET sync_seq = (SELECT seq FROM sync_counter WHERE id = 1) WHERE rowid = NEW.rowid;
+        END;
+      `);
+    }
+  })();
+}
+
 export function getDb(): Database.Database {
   if (db) return db;
 
@@ -254,6 +299,7 @@ export function getDb(): Database.Database {
   // the indexes land on the rebuilt tables rather than being dropped with the
   // old ones.
   migrateMachineColumns(db);
+  migrateSyncStorage(db);
 
   // Indexes run last: every column they reference is guaranteed to exist by
   // now, on fresh and migrated databases alike.
@@ -766,27 +812,64 @@ export function getSessionAgents(sessionId: string, machineId?: string): AgentRe
 
 // --- Machines ---
 
-// Distinct machines the hub has heard from, newest activity first. Derived
-// rather than kept in its own table: sessions/agent_events already carry every
-// machine that ever wrote, so there's no second source of truth to keep in sync.
+// Distinct machines seen in raw records, snapshots, or successful syncs.
 export function listMachines(): import("@/types").MachineSummary[] {
   return getDb().prepare(`
     SELECT
       m.machine_id AS id,
-      (
+      COALESCE(ms.label, (
         SELECT s.machine_label FROM sessions s
         WHERE s.machine_id = m.machine_id AND s.machine_label IS NOT NULL
         ORDER BY s.updated_at DESC LIMIT 1
-      ) AS label,
-      MAX(m.last_seen_at) AS last_seen_at
+      ), (
+        SELECT sn.label FROM machine_snapshots sn
+        WHERE sn.machine_id = m.machine_id AND sn.label IS NOT NULL
+        ORDER BY sn.received_at DESC LIMIT 1
+      ), CASE WHEN m.machine_id = 'local' THEN NULLIF(TRIM(?), '') END) AS label,
+      MAX(m.last_seen_at) AS last_seen_at,
+      ms.last_sync_at
     FROM (
       SELECT machine_id, MAX(updated_at) AS last_seen_at FROM sessions GROUP BY machine_id
       UNION ALL
       SELECT machine_id, MAX(timestamp) AS last_seen_at FROM agent_events GROUP BY machine_id
+      UNION ALL
+      SELECT machine_id, MAX(received_at) AS last_seen_at FROM machine_snapshots GROUP BY machine_id
+      UNION ALL
+      SELECT machine_id, last_sync_at AS last_seen_at FROM machine_sync
     ) m
+    LEFT JOIN machine_sync ms ON ms.machine_id = m.machine_id
     GROUP BY m.machine_id
     ORDER BY last_seen_at DESC
-  `).all() as import("@/types").MachineSummary[];
+  `).all(process.env.LOCAL_MACHINE_LABEL ?? "") as import("@/types").MachineSummary[];
+}
+
+export function upsertMachineSnapshot(machine: MachineCtx, kind: SnapshotKind, generatedAt: number, payloadJson: string): void {
+  prep(`
+    INSERT INTO machine_snapshots (machine_id, kind, generated_at, received_at, label, payload)
+    VALUES (?, ?, ?, ?, ?, ?)
+    ON CONFLICT(machine_id, kind) DO UPDATE SET
+      generated_at = excluded.generated_at,
+      received_at = excluded.received_at,
+      label = excluded.label,
+      payload = excluded.payload
+  `).run(machine.id, kind, generatedAt, Date.now(), machine.label ?? null, payloadJson);
+}
+
+export function listMachineSnapshots(kind: SnapshotKind, machineId?: string): StoredSnapshot[] {
+  const rows = (machineId === undefined
+    ? prep("SELECT * FROM machine_snapshots WHERE kind = ? ORDER BY received_at DESC").all(kind)
+    : prep("SELECT * FROM machine_snapshots WHERE kind = ? AND machine_id = ? ORDER BY received_at DESC").all(kind, machineId)
+  ) as (Omit<StoredSnapshot, "payload"> & { payload: string })[];
+  return rows.map(row => ({ ...row, payload: JSON.parse(row.payload) as unknown }));
+}
+
+export function touchMachineSync(machine: MachineCtx, now: number): void {
+  prep(`
+    INSERT INTO machine_sync (machine_id, label, last_sync_at) VALUES (?, ?, ?)
+    ON CONFLICT(machine_id) DO UPDATE SET
+      label = excluded.label,
+      last_sync_at = excluded.last_sync_at
+  `).run(machine.id, machine.label ?? null, now);
 }
 
 // --- Stats ---
@@ -845,6 +928,34 @@ export function setSetting(key: string, value: string): void {
     VALUES (?, ?, ?)
     ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
   `).run(key, value, Date.now());
+}
+
+export function getSyncCursor(stream: SyncStream): SyncCursor {
+  const value = getSetting(`sync_cursor:${stream}`);
+  return value === null ? { seq: -1, rowid: 0 } : JSON.parse(value) as SyncCursor;
+}
+
+export function setSyncCursor(stream: SyncStream, cursor: SyncCursor): void {
+  setSetting(`sync_cursor:${stream}`, JSON.stringify(cursor));
+}
+
+export const SYNC_INTERVAL_PRESETS = [1, 5, 10, 15, 30, 60] as const;
+export const DEFAULT_SYNC_INTERVAL_MINUTES = 10;
+
+type SyncIntervalKey = "sync_interval_minutes" | "collector_interval_minutes";
+
+export function getSyncIntervalMinutes(key: SyncIntervalKey): number {
+  const value = Number(getSetting(key));
+  return SYNC_INTERVAL_PRESETS.includes(value as typeof SYNC_INTERVAL_PRESETS[number])
+    ? value
+    : DEFAULT_SYNC_INTERVAL_MINUTES;
+}
+
+export function setSyncIntervalMinutes(key: SyncIntervalKey, minutes: number): void {
+  if (!SYNC_INTERVAL_PRESETS.includes(minutes as typeof SYNC_INTERVAL_PRESETS[number])) {
+    throw new RangeError("Sync interval must be one of the supported presets");
+  }
+  setSetting(key, String(minutes));
 }
 
 // --- Cleanup ---

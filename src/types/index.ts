@@ -294,6 +294,24 @@ export interface MachineSummary {
   id: string;
   label: string | null;
   last_seen_at: number;
+  last_sync_at: number | null;
+}
+
+export type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage";
+export type SnapshotKind = "grok_sessions" | "antigravity";
+
+export interface SyncCursor {
+  seq: number;
+  rowid: number;
+}
+
+export interface StoredSnapshot {
+  machine_id: string;
+  label: string | null;
+  kind: SnapshotKind;
+  generated_at: number;
+  received_at: number;
+  payload: unknown;
 }
 
 // GET /api/hub-info — runtime config the browser can't read from the bundle.
