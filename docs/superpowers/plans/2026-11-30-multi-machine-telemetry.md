@@ -18,7 +18,14 @@
 - `INGEST_TOKEN` appears only in an `Authorization: Bearer` header. Never log it, return it or print it, and never put it in git, `hc` task text or chat.
 - `machine_id` rule: `normalizeMachineId` in `src/lib/machine.ts` (`[A-Za-z0-9._:-]`, 1–128 chars). The id `local` is reserved for the hub's own host and is rejected by sync.
 - Per-stream cap: **500 rows per request** (`MAX_BATCH_SIZE` from `src/lib/machine.ts`). Snapshot payload cap: **4 MiB** serialized per snapshot.
-- Forwarder timing: loop every **5 s**, nudge **~250 ms** after local inserts. Backoff **2 s → 5 min**, ±20 % jitter. Snapshots are re-sent when changed, or at least every **5 min**.
+- Forwarder timing:
+  - Scheduled sync every `sync_interval_minutes`, **default 10**, presets **1, 5, 10, 15, 30, 60**.
+  - The interval is set in the **hub's** Settings and returned in every sync response. The collector persists the last value it received.
+  - A collector also syncs once at startup, and on **Sync now**.
+  - One sync drains all pending pages back to back.
+  - On failure, back off from **30 s**, doubling, **capped at the interval**, ±20 % jitter.
+  - Snapshots go along when changed, or at least **once an hour**.
+  - No per-insert nudging.
 - New env vars, read at runtime (never `NEXT_PUBLIC_*`): `HUB_URL`, `INGEST_TOKEN`, `MACHINE_ID`, `MACHINE_LABEL`, `LOCAL_MACHINE_LABEL`. They arrive via the existing `env_file: .env.local`.
 - Content rule: snapshots carry only what the existing readers keep. Grok ids are digested, there are no prompts, titles, paths or transcript text, and Antigravity data is the collector's already-sanitized documents.
 - Tests: `npm test`, `npx tsc --noEmit`, `npm run lint` must pass at the end of every task.
@@ -50,8 +57,11 @@
   - `upsertMachineSnapshot(machine: MachineCtx, kind: SnapshotKind, generatedAt: number, payloadJson: string): void`
   - `listMachineSnapshots(kind: SnapshotKind, machineId?: string): StoredSnapshot[]` (newest `received_at` first; `machineId` narrows).
   - `getSyncCursor(stream: SyncStream): SyncCursor` / `setSyncCursor(stream: SyncStream, cursor: SyncCursor): void`. Stored in `app_settings` under key `sync_cursor:<stream>` as JSON. Default `{ seq: -1, rowid: 0 }` for every stream. For `events` only `seq` is used, and it holds the last shipped `agent_events.id`.
-  - `listMachines()` also unions `machine_snapshots` (`MAX(received_at)`). For id `local` with no label it returns `process.env.LOCAL_MACHINE_LABEL?.trim() || null`.
-- Produces (in `src/types/index.ts`): `type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage"`, `type SnapshotKind = "grok_sessions" | "antigravity" | "grok_live" | "antigravity_live"`, `interface SyncCursor { seq: number; rowid: number }`, `interface StoredSnapshot { machine_id: string; label: string | null; kind: SnapshotKind; generated_at: number; received_at: number; payload: unknown }` (payload parsed).
+  - Table `machine_sync(machine_id TEXT PRIMARY KEY, label TEXT, last_sync_at INTEGER NOT NULL)` and `touchMachineSync(machine: MachineCtx, now: number): void` (upsert).
+  - `listMachines()` also unions `machine_snapshots` (`MAX(received_at)`) and `machine_sync` (`last_sync_at`). It prefers the `machine_sync` label, and each row gains `last_sync_at: number | null` (add it to `MachineSummary`). For id `local` with no label it returns `process.env.LOCAL_MACHINE_LABEL?.trim() || null`.
+  - `SYNC_INTERVAL_PRESETS = [1, 5, 10, 15, 30, 60] as const` and `DEFAULT_SYNC_INTERVAL_MINUTES = 10`.
+  - `getSyncIntervalMinutes(key: "sync_interval_minutes" | "collector_interval_minutes"): number` / `setSyncIntervalMinutes(key, minutes: number): void`. The first key is the hub's setting and the second is a collector's last value received. Values outside the presets read back as 10, and setting one throws `RangeError`.
+- Produces (in `src/types/index.ts`): `type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage"`, `type SnapshotKind = "grok_sessions" | "antigravity"`, `interface SyncCursor { seq: number; rowid: number }`, `interface StoredSnapshot { machine_id: string; label: string | null; kind: SnapshotKind; generated_at: number; received_at: number; payload: unknown }` (payload parsed).
 
 - [ ] **Step 1: Write failing tests** in `sync-db.test.ts`. Use a temp `LLM_DATA_DIR`, following the pattern in `src/app/api/__tests__/ingest-route.test.ts`.
   - `stamps a new sync_seq on insert and on every update path`: `createSession`, then `updateSession`, `createAgent`, `updateAgent`, `completeSessionAgents`, `archiveStaleAgents` (with an old `ended_at`), `upsertTokenUsage` twice. After each write, the touched row's `sync_seq` is strictly greater than before, and all values are distinct.
@@ -59,6 +69,7 @@
   - `stores the latest snapshot per machine and kind`: two `upsertMachineSnapshot` calls for `("auriga-macmini","grok_sessions")` leave one row with the second payload. `listMachineSnapshots("grok_sessions","auriga-macmini")[0].payload` deep-equals it.
   - `round-trips cursors with defaults`: `getSyncCursor("agents")` → `{ seq: -1, rowid: 0 }`; after `setSyncCursor("agents",{seq:7,rowid:3})` it returns that value.
   - `labels local and lists snapshot-only machines`: with `LOCAL_MACHINE_LABEL="Henry's Mac mini"` and one local session, `listMachines()` contains `{id:"local", label:"Henry's Mac mini"}`. A machine with only a snapshot is listed.
+  - `sync interval defaults to 10 and accepts only presets`: `getSyncIntervalMinutes("sync_interval_minutes") === 10`; after `set…(…, 30)` it reads 30; `set…(…, 7)` throws `RangeError`; a raw stored `"7"` reads as 10.
 - [ ] **Step 2: Run** `npx vitest run src/lib/__tests__/sync-db.test.ts`. Expected: FAIL (missing exports/columns).
 - [ ] **Step 3: Implement** the migrations, triggers, table and functions above in `src/lib/db.ts`, and the types in `src/types/index.ts`.
 - [ ] **Step 4: Run** `npx vitest run src/lib/__tests__/sync-db.test.ts && npm test`. Expected: all PASS, with no existing test changed.
@@ -73,7 +84,7 @@
 - Test: `src/lib/sync/__tests__/apply.test.ts`
 
 **Interfaces:**
-- Consumes: Task 1 (`upsertMachineSnapshot`, `SyncStream`, `SnapshotKind`); `upsertTokenUsage`, `createEvent`, `maybeRollupRange` from `src/lib/db.ts`; `broadcastEvent` from `src/lib/ws.ts`.
+- Consumes: Task 1 (`upsertMachineSnapshot`, `touchMachineSync`, `SyncStream`, `SnapshotKind`); `upsertTokenUsage`, `createEvent`, `maybeRollupRange` from `src/lib/db.ts`; `broadcastEvent` from `src/lib/ws.ts`.
 - Produces (`src/lib/sync/types.ts`):
   - `SyncSessionRow` = sessions columns `id, status, project, cwd, entrypoint, provider, started_at, ended_at, updated_at, metadata`.
   - `SyncAgentRow` = agents columns `id, session_id, parent_agent_id, type, subagent_type, description, status, current_tool, started_at, ended_at, metadata, created_at`.
@@ -84,6 +95,7 @@
   - `SyncBatch { machine_id: string; label?: string | null; sessions?: SyncSessionRow[]; agents?: SyncAgentRow[]; events?: SyncEventRow[]; token_usage?: SyncTokenRow[]; daily_usage?: SyncDailyRow[]; snapshots?: SyncSnapshot[] }`.
   - `SyncRejection { stream: SyncStream | "snapshots"; key: string; reason: string }`.
   - `SyncResult { machine_id: string; accepted: Record<SyncStream | "snapshots", number>; duplicates: number; rejected: SyncRejection[] }`.
+  - `SyncResponse = SyncResult & { config: { sync_interval_minutes: number } }` (what the route returns, Task 3).
   - `validateSyncRow(stream, row): string | null` (reason or null), and `SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024`.
 - Produces (`src/lib/sync/apply.ts`): `applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResult`.
 
@@ -95,6 +107,7 @@ Behaviour `applySyncBatch` must have (the tests pin it):
 - A row that fails `validateSyncRow`, or whose insert throws a constraint error, is skipped and appended to `rejected` with the reason. The rest of the batch still commits (wrap each row's write in a SAVEPOINT).
 - Snapshots: reject kinds not in `SnapshotKind`, or a serialized payload over `SNAPSHOT_MAX_BYTES`. Otherwise call `upsertMachineSnapshot`.
 - After commit, call `maybeRollupRange(minStartedAt, Date.now())` over the synced sessions' `started_at`, so the hub's per-machine rollup refreshes.
+- Every call, including one with an empty batch, ends with `touchMachineSync(machine, Date.now())`.
 
 - [ ] **Step 1: Write failing tests** in `apply.test.ts` (temp DB). Here `m = { id: "auriga-macmini", label: "Auriga Mac mini" }`:
   - `stores rows under the collector's machine id`: a batch with 1 session, 1 agent, 2 events, 1 token row and 1 daily row. Then `getSession(id,"auriga-macmini")` is non-null with `machine_label === "Auriga Mac mini"`, `getSessionTokenUsage(id,"auriga-macmini")` has 1 row, and `result.accepted` = `{sessions:1,agents:1,events:2,token_usage:1,daily_usage:1,snapshots:0}`.
@@ -104,6 +117,7 @@ Behaviour `applySyncBatch` must have (the tests pin it):
   - `does not touch local rows`: a local session with the same id is unchanged after the sync.
   - `stores snapshots and refuses oversized ones`: a `grok_sessions` snapshot is stored, and a payload of 4 MiB + 1 byte is rejected with the reason `"snapshot too large"`.
   - `broadcasts only newly inserted events`: spy `broadcastEvent`. It is called 2× on the first apply and 0× on the replay.
+  - `an empty batch still records the sync`: `applySyncBatch(m, { machine_id: m.id })` → `listMachines()` shows `auriga-macmini` with a `last_sync_at` set and the label "Auriga Mac mini".
 - [ ] **Step 2: Run** `npx vitest run src/lib/sync/__tests__/apply.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement** `types.ts` and `apply.ts` as specified.
 - [ ] **Step 4: Run** that test file, then `npm test`. Expected: PASS.
@@ -117,11 +131,16 @@ Behaviour `applySyncBatch` must have (the tests pin it):
 - Create: `src/lib/ingest-auth.ts` (move `tokensMatch` and the 503/401 bearer check out of `src/app/api/ingest/v1/route.ts`)
 - Modify: `src/app/api/ingest/v1/route.ts` (use the shared helper; behaviour unchanged)
 - Create: `src/app/api/ingest/v1/sync/route.ts`
+- Create: `src/app/api/sync/settings/route.ts` (hub interval; same shape as `src/app/api/monitor/retention/route.ts`)
 - Test: `src/app/api/__tests__/sync-route.test.ts`
 
 **Interfaces:**
-- Consumes: Task 2 `applySyncBatch`, `SyncBatch`, `SyncResult`; `normalizeMachineId`, `normalizeMachineLabel`, `MAX_BATCH_SIZE`.
-- Produces: `checkIngestAuth(req: NextRequest): NextResponse | null`, which returns the 503 `INGEST_DISABLED` / 401 `UNAUTHORIZED` response or null. Also the route `POST /api/ingest/v1/sync` → `ApiResponse<SyncResult>`.
+- Consumes: Task 2 `applySyncBatch`, `SyncBatch`, `SyncResponse`; Task 1 `getSyncIntervalMinutes`/`setSyncIntervalMinutes`/`SYNC_INTERVAL_PRESETS`; `normalizeMachineId`, `normalizeMachineLabel`, `MAX_BATCH_SIZE`.
+- Produces:
+  - `checkIngestAuth(req: NextRequest): NextResponse | null`, which returns the 503 `INGEST_DISABLED` / 401 `UNAUTHORIZED` response or null.
+  - `POST /api/ingest/v1/sync` → `ApiResponse<SyncResponse>` (config = `getSyncIntervalMinutes("sync_interval_minutes")`).
+  - `GET /api/sync/settings` → `ApiResponse<{ sync_interval_minutes: number; presets: number[] }>`.
+  - `PUT /api/sync/settings` with `{ sync_interval_minutes }` → the same shape. A non-preset value is `400 INVALID_INPUT`. Unauthenticated, like the retention route; the tailnet is the boundary.
 
 - [ ] **Step 1: Write failing tests**:
   - `503 when INGEST_TOKEN unset`, `401 on a wrong token` (same codes as `/api/ingest/v1`).
@@ -129,6 +148,7 @@ Behaviour `applySyncBatch` must have (the tests pin it):
   - `400 BATCH_TOO_LARGE` when any stream has 501 rows.
   - `400 INVALID_INPUT` when the body is not JSON, or a stream is present but not an array.
   - `200 with SyncResult` for a valid batch. `GET /api/machines` afterwards lists `auriga-macmini` with its label.
+  - `returns the hub's sync interval`: `data.config.sync_interval_minutes === 10`. After `PUT /api/sync/settings {sync_interval_minutes: 30}` the next sync returns 30, and `PUT … 7` gives 400.
   - `existing ingest-route tests still pass` (no edits to `ingest-route.test.ts`).
 - [ ] **Step 2: Run** `npx vitest run src/app/api/__tests__/sync-route.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement** the helper, the refactor and the route. Validate the request shape fully before calling `applySyncBatch`. Per-row problems are the apply step's job.
@@ -209,30 +229,28 @@ Pure refactor. Existing outputs must not change. It lets the hub run the same co
 
 **Files:**
 - Create: `src/lib/sync/snapshots.ts`
-- Modify: `src/lib/analytics/session-analysis.ts`, `src/lib/analytics/grok-sessions.ts` (exports only if needed), `src/lib/analytics/antigravity-session-source.ts`, `src/lib/analytics/provider-activity.ts`, `src/lib/monitor/current.ts`
+- Modify: `src/lib/analytics/session-analysis.ts`, `src/lib/analytics/grok-sessions.ts` (exports only if needed), `src/lib/analytics/antigravity-session-source.ts`, `src/lib/analytics/provider-activity.ts`
 - Test: `src/lib/sync/__tests__/snapshots.test.ts`, plus additions to `src/lib/analytics/__tests__/session-analysis.test.ts`
 
 **Interfaces:**
-- Consumes: Task 1 `listMachineSnapshots`; Task 5 `loadGrokSessions`, `readGrokSessionSourceFrom`, `readGrokActivityFrom`, `readAntigravitySessionSourceFrom`; `readAntigravityAnalytics`, `readInvocations`, `readGrokLive`, `readAntigravityLive`.
+- Consumes: Task 1 `listMachineSnapshots`; Task 5 `loadGrokSessions`, `readGrokSessionSourceFrom`, `readGrokActivityFrom`, `readAntigravitySessionSourceFrom`; `readAntigravityAnalytics`, `readInvocations`.
 - Produces (`snapshots.ts`):
-  - `buildSnapshots(now = Date.now()): SyncSnapshot[]`. It builds `grok_sessions` (payload `GrokSessionInput[]`), `antigravity` (payload `{ analytics, invocations }`), `grok_live` and `antigravity_live` (payload `FrontierSource`). Every reader is wrapped in try/catch, and a failed or missing source is simply omitted.
-  - `class SnapshotTracker { due(s: SyncSnapshot, now: number): boolean; acked(s: SyncSnapshot, now: number): void }`. A snapshot is due when the SHA-256 of `JSON.stringify(payload)` differs from the last acked one for that kind, or 5 min have passed since its last ack. Stored in memory.
+  - `buildSnapshots(now = Date.now()): SyncSnapshot[]`. It builds `grok_sessions` (payload `GrokSessionInput[]`) and `antigravity` (payload `{ analytics, invocations }`). Every reader is wrapped in try/catch, and a failed or missing source is simply omitted. Live feeds (`readGrokLive`/`readAntigravityLive`) are **not** snapshotted.
+  - `class SnapshotTracker { due(s: SyncSnapshot, now: number): boolean; acked(s: SyncSnapshot, now: number): void }`. A snapshot is due when the SHA-256 of `JSON.stringify(payload)` differs from the last acked one for that kind, or 60 min have passed since its last ack. Stored in memory.
   - `remoteGrokInputs(machine?: string): GrokSessionInput[]` and `remoteAntigravity(machine?: string): Array<{ machine: string; analytics; invocations }>`, read from `listMachineSnapshots`.
-  - `remoteLiveCalls(kind: "grok_live" | "antigravity_live", machine?: string, now = Date.now()): Array<{ machine: string; source: FrontierSource }>`, which ignores snapshots received more than 2 min ago.
   - `mergeSessionSources(a: SessionSource, b: SessionSource): SessionSource` and `mergeActivityRows(a: ProviderActivityRow, b: ProviderActivityRow): ProviderActivityRow`. Numbers are summed with `null + null = null` and `null + x = x`. `days`/`models`/`tools` merge by their natural key (date / model / tool name), and records are concatenated.
 - Hub merge rules (machine filter `m`):
   - Session analysis, Grok: inputs = (`m` unset or `local` → local `loadGrokSessions()`) + (`m` unset → all remote; `m` remote → that machine's), computed once with `readGrokSessionSourceFrom`. Remove the `continue` that skips Grok/Antigravity for non-local machines in `session-analysis.ts`.
   - Session analysis, Antigravity: compute `readAntigravitySessionSourceFrom` per machine in scope and fold with `mergeSessionSources`.
   - Usage comparison (`provider-activity.ts`, which stays hub-wide with no machine param): Grok = `readGrokActivityFrom(local + all remote inputs)`; Antigravity = `antigravityActivity` per machine, folded with `mergeActivityRows`.
-  - Monitor (`current.ts`): Grok/Antigravity feeds append remote live calls in scope. Ids are prefixed `${machine}:`, and each event's `machine_id` is set to the remote machine.
+  - Monitor's Grok/Antigravity live feeds stay hub-local (unchanged).
 
 - [ ] **Step 1: Write failing tests**:
   - `buildSnapshots omits missing sources`: with empty temp `GROK_SESSIONS_DIR`/`ANTIGRAVITY_USAGE_DIR` it returns `[]` and doesn't throw.
-  - `SnapshotTracker sends on change or after 5 minutes`: same payload → due false until `now + 300_000`; a changed payload → due true immediately.
+  - `SnapshotTracker sends on change or after an hour`: same payload → due false until `now + 3_600_000`; a changed payload → due true immediately.
   - `session analysis shows a remote machine's Grok data` (in `session-analysis.test.ts`): store a `grok_sessions` snapshot for `auriga-macmini` built from the fixture via `loadGrokSessions("auriga-macmini")`. Then `sessionAnalysis(["grok"], {..., machine:"auriga-macmini"}, 0)` has records whose `machine === "auriga-macmini"` and the same totals as the fixture. `machine:"local"` excludes them. No machine gives local + remote.
   - `Antigravity merges per machine`: two machines' snapshots → `activity` totals equal the sum, with no duplicate model rows.
   - `usage comparison sums remote Grok`: `getProviderActivity` Grok row = local + remote.
-  - `monitor feed tags remote live calls`: a `grok_live` snapshot received now shows up with `machine_id === "auriga-macmini"`, and one received 3 min ago does not.
 - [ ] **Step 2: Run** `npx vitest run src/lib/sync/__tests__/snapshots.test.ts src/lib/analytics`. Expected: FAIL.
 - [ ] **Step 3: Implement** as specified.
 - [ ] **Step 4: Run** `npm test`. Expected: PASS.
@@ -240,41 +258,54 @@ Pure refactor. Existing outputs must not change. It lets the hub run the same co
 
 ---
 
-### Task 7: Forwarder loop, status, startup wiring and docs
+### Task 7: Scheduled forwarder, Sync now, Settings cards, startup wiring and docs
 
 **Files:**
-- Create: `src/lib/sync/forwarder.ts`
-- Modify: `src/instrumentation.ts` (start it), `src/lib/monitor-ingest.ts` and `src/lib/providers/codex-ingest.ts` (call `nudgeForwarder()` after inserts), `src/app/api/hub-info/route.ts`, `src/components/settings/HubInfo.tsx`, `src/types/index.ts` (`HubInfo.collector`)
+- Create: `src/lib/sync/forwarder.ts`, `src/app/api/sync/run/route.ts`, `src/components/settings/CollectorSync.tsx`
+- Modify: `src/instrumentation.ts` (start it), `src/app/api/hub-info/route.ts`, `src/components/settings/HubInfo.tsx` (render `CollectorSync`), the Settings page that renders `HubInfo`, `src/types/index.ts` (`HubInfo.collector`)
 - Modify docs: `docs/guide.md` (new "Collector mode" subsection under "Multi-machine hub", plus `/api/ingest/v1/sync` in the API reference), `CLAUDE.md` (API Routes list + Architecture line), `.env.local` example lines in the guide
 - Test: `src/lib/sync/__tests__/forwarder.test.ts`
 
 **Interfaces:**
-- Consumes: Task 4 `readOutboxPage`/`commitOutboxPage`/`isCollectorMode`; Task 6 `buildSnapshots`/`SnapshotTracker`.
+- Consumes: Task 1 `getSyncIntervalMinutes`/`setSyncIntervalMinutes`; Task 3 `SyncResponse`, `GET/PUT /api/sync/settings`; Task 4 `readOutboxPage`/`commitOutboxPage`/`isCollectorMode`; Task 6 `buildSnapshots`/`SnapshotTracker`.
 - Produces:
-  - `startForwarder(opts?: { fetchImpl?: typeof fetch; now?: () => number; sleep?: (ms: number) => Promise<void> }): void` (no-op unless `isCollectorMode()`; idempotent).
-  - `nudgeForwarder(): void`.
-  - `runForwarderOnce(fetchImpl, now): Promise<"sent" | "idle" | "backoff" | "halted">`.
+  - `startForwarder(opts?: { fetchImpl?: typeof fetch; now?: () => number; setTimer?: (fn: () => void, ms: number) => unknown; clearTimer?: (t: unknown) => void }): void` (no-op unless `isCollectorMode()`; idempotent).
+  - `runSync(reason: "startup" | "schedule" | "manual" | "retry"): Promise<"sent" | "idle" | "backoff" | "halted">`. It drains pages until `more` is false or a request fails, and concurrent calls share one in-flight run.
+  - `syncNow(): Promise<CollectorStatus>` (manual run, which also clears `halted` so a fixed token can be retried).
   - `getCollectorStatus(): CollectorStatus | null`.
-  - `interface CollectorStatus { hub_url: string; machine_id: string; state: "ok" | "backoff" | "halted"; last_success_at: number | null; last_error: string | null; rejected_total: number; pending: boolean }`.
+  - `interface CollectorStatus { hub_url: string; machine_id: string; state: "ok" | "syncing" | "backoff" | "halted"; interval_minutes: number; last_success_at: number | null; next_sync_at: number | null; last_error: string | null; rejected_total: number }`.
   - `/api/hub-info` returns `{ hub_url, collector: CollectorStatus | null }`.
+  - `POST /api/sync/run` → `ApiResponse<CollectorStatus>`. In non-collector mode it returns `409 NOT_A_COLLECTOR`.
+  - `CollectorSync.tsx`:
+    - When `collector` is set, it shows the state, last sync and next sync (local time), the interval with the caption "set on the hub", any last error, the rejected count, and a **Sync now** button (`POST /api/sync/run`).
+    - When `collector` is null (hub or single machine), it shows a **Collector sync** card: an interval `<select>` with the presets (`GET/PUT /api/sync/settings`) and each non-local machine's label and last sync time from `/api/machines`.
+    - Tailwind styling follows the existing settings cards.
 
 Behaviour:
-- One cycle: `readOutboxPage()` plus the due snapshots, then a POST to `${HUB_URL}/api/ingest/v1/sync` with `{ machine_id: MACHINE_ID, label: MACHINE_LABEL, ...batch, snapshots }`, header `Authorization: Bearer ${INGEST_TOKEN}`, and a 15 s timeout. Skip the POST when the batch and snapshots are empty.
-- On 2xx: `commitOutboxPage(page)` and `tracker.acked(...)` for each snapshot sent. Log each `rejected` row (stream, key, reason) and add it to `rejected_total`. If `page.more`, loop immediately; otherwise wait 5 s or for a nudge.
-- 401/403 → `halted` with `last_error = "hub rejected the ingest token"`, and no retries until restart. Network/5xx/503/400 → `backoff` (2 s doubling to 5 min, ±20 % jitter), with cursors untouched.
+- Schedule: run on startup, then every `interval_minutes` after each run finishes. `interval_minutes` = `getSyncIntervalMinutes("collector_interval_minutes")`.
+- One request carries `readOutboxPage()` plus the due snapshots. It is a POST to `${HUB_URL}/api/ingest/v1/sync` with `{ machine_id: MACHINE_ID, label: MACHINE_LABEL, ...batch, snapshots }`, header `Authorization: Bearer ${INGEST_TOKEN}`, and a 15 s timeout. A run always sends at least one request, an empty batch when nothing is pending, so the collector learns the hub's interval and the hub sees it as alive.
+- On 2xx:
+  - `commitOutboxPage(page)` and `tracker.acked(...)` for each snapshot sent.
+  - Log each `rejected` row (stream, key, reason) and add it to `rejected_total`.
+  - If `config.sync_interval_minutes` differs from the stored value, `setSyncIntervalMinutes("collector_interval_minutes", v)` and reschedule.
+  - If `page.more`, send the next page immediately within the same run.
+- 401/403 → `halted` with `last_error = "hub rejected the ingest token"`. No scheduled retries until `syncNow()` or a restart.
+- Network/5xx/503/400 → `backoff`. Retry after 30 s, doubling, capped at `interval_minutes`, ±20 % jitter. Cursors stay untouched.
 - Every log line goes through a redactor that removes the token string.
 
 - [ ] **Step 1: Write failing tests** (fake `fetchImpl`, temp DB, env set in `beforeEach`):
-  - `ships a page and advances cursors only on 2xx`: on 503 the cursors are unchanged and the state is `backoff`; the next call returns 200 and the cursors advance.
-  - `halts on 401 and reports it`: `getCollectorStatus().state === "halted"` and `last_error` contains `"ingest token"`.
+  - `advances cursors only on 2xx`: `runSync("manual")` against a 503 leaves the cursors unchanged, with state `backoff`. The next run against a 200 advances them.
+  - `drains a backlog in one run`: 1,200 local token rows → one `runSync` makes 3 POSTs.
+  - `schedules the next run at the interval`: with a fake timer, after startup the next timer is set for 10 × 60_000 ms. When the response carries `config.sync_interval_minutes: 30`, the stored value becomes 30 and the next timer is 1_800_000 ms.
+  - `syncs with an empty batch to learn the interval`: with nothing pending, exactly one POST is made, with empty streams.
+  - `halts on 401 until Sync now`: after a 401 the state is `halted`, `last_error` contains `"ingest token"`, and no timer is scheduled. `syncNow()` against a 200 returns state `ok`.
   - `sends the bearer token and never logs it`: the request header equals `Bearer <token>`, and a spy on `console.*` captures no string containing the token across the success, 401 and network-error paths.
-  - `drains a backlog in consecutive cycles`: 1,200 local token rows → 3 POSTs, with no wait between them.
-  - `does nothing outside collector mode`: with `HUB_URL` unset, `startForwarder` makes no fetch and `getCollectorStatus()` is `null`.
-  - `backoff stays within bounds`: delays for 10 consecutive failures are within [1.6 s, 6 min] and non-decreasing before jitter.
+  - `backoff starts at 30 s and is capped at the interval`: for 10 consecutive failures with a 10-min interval, every delay is within [24 s, 12 min], and the un-jittered sequence is 30, 60, 120, 240, 480 s, then 600 s.
+  - `does nothing outside collector mode`: with `HUB_URL` unset, `startForwarder` makes no fetch, `getCollectorStatus()` is `null`, and `POST /api/sync/run` returns 409.
 - [ ] **Step 2: Run** `npx vitest run src/lib/sync/__tests__/forwarder.test.ts`. Expected: FAIL.
 - [ ] **Step 3: Implement** the forwarder, wiring, status UI line(s) and docs.
 - [ ] **Step 4: Run** `npm test && npx tsc --noEmit && npm run lint && npm run build`. Expected: all PASS / build succeeds.
-- [ ] **Step 5: Commit** `feat(sync): collector forwarder, status and docs`.
+- [ ] **Step 5: Commit** `feat(sync): scheduled collector forwarder, Sync now and settings`.
 
 ---
 
@@ -296,11 +327,12 @@ Done by the orchestrator plus one Codex agent per Mac mini through Herdr. **Toke
   3. Run `python3 integrations/antigravity/collector.py doctor`, then `history`. Then install a LaunchAgent `com.llmusage.antigravity-collector`, with `KeepAlive` and logs under `~/Library/Logs`, running `collector.py watch --interval 30`.
   4. Report "ready for token" with `hc send` and wait.
 - [ ] **Step 5 (orchestrator): Token hand-off.** Pipe the hub's `INGEST_TOKEN=` line from `hc exec --on henrys-mac-mini` straight into `hc exec --on auriga-macmini -i` appending to `~/src/llm-usage-tracker/.env.local`, and into the MacBook's `.env.local`. Never print it. Verify with `grep -c` on each.
-- [ ] **Step 6 (Codex `auriga-deploy`, continued):** `docker compose -f docker-compose.yml -f docker-compose.local-watchers.yml -f docker-compose.grok-live.yml -f docker-compose.antigravity.yml up -d --build`. Then merge `hooks_local` into `~/.claude/settings.json` and run `bash hooks/test-hook.sh`. Verify that `/api/hub-info` reports `collector.state === "ok"` and that `curl -s 'http://henrys-mac-mini:3789/api/monitor/sessions?machine=auriga-macmini'` returns sessions. Report.
+- [ ] **Step 6 (Codex `auriga-deploy`, continued):** `docker compose -f docker-compose.yml -f docker-compose.local-watchers.yml -f docker-compose.grok-live.yml -f docker-compose.antigravity.yml up -d --build`. Then merge `hooks_local` into `~/.claude/settings.json` and run `bash hooks/test-hook.sh`. Verify that `/api/hub-info` reports `collector.state === "ok"` with `interval_minutes: 10`, and that `curl -s 'http://henrys-mac-mini:3789/api/monitor/sessions?machine=auriga-macmini'` returns sessions. Report.
 - [ ] **Step 7 (orchestrator, MacBook):** add `HUB_URL=http://henrys-mac-mini:3789`, `MACHINE_ID=henrymacbook-pro` and `MACHINE_LABEL=Henry's MacBook Pro` to `.env.local`. Check out the branch and rebuild with the exact compose files the running container uses: `docker-compose.yml`, `docker-compose.local-watchers.yml`, `.docker-data/runtime-preserved.compose.json`, `docker-compose.antigravity.yml`, `docker-compose.grok-live.yml`. Watch `/api/hub-info` until `pending` is false.
 - [ ] **Step 8 (orchestrator): Acceptance** at `http://henrys-mac-mini:3789`:
   - The machine filter lists three named machines.
   - For a 7-day range, each machine's Session analysis totals match that machine's own `:3789` UI. **All** equals their sum.
-  - A Claude Code tool call on Auriga appears in hub Monitor within ~10 s.
-  - Run `docker stop llm-usage-tracker` on the hub for 60 s, make activity on the MacBook, then start the hub again. That activity arrives and the counts aren't duplicated.
+  - A Claude Code tool call on Auriga, followed by `POST /api/sync/run` there, appears in hub Monitor right away.
+  - Changing the interval in hub Settings to 15 shows `interval_minutes: 15` in each collector's `/api/hub-info` after its next sync. Set it back to 10.
+  - Run `docker stop llm-usage-tracker` on the hub for 60 s, make activity on the MacBook, start the hub, then press Sync now on the MacBook. That activity arrives and the counts aren't duplicated.
   - Record the evidence in the PR.

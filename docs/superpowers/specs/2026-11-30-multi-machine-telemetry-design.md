@@ -37,10 +37,18 @@ Both minis are reachable over SSH and as Herdr machines (`henrys-mac-mini`, `aur
    run — its raw rows plus its `daily_usage` history. On a fresh collector (Auriga) that
    is the watchers' default 90-day backfill from transcript and rollout files. Older
    files the collector never ingested are out of scope.
-3. **Near-live**: Monitor events (hook and Codex tool activity) show on the hub within
-   ~10 s of the collector recording them. Token totals and Grok/Antigravity snapshots
-   arrive within ~1 min of the collector seeing them (the Claude watcher polls every
-   ~15 s, the Antigravity collector every ~30 s).
+3. **Scheduled, light on the tailnet** (Henry, 2026-11-30: "every 5 seconds … might
+   require some monitoring … a scheduled sync of every 10 mins … or give the option to
+   adjust the time in settings"):
+   - Each collector syncs **every 10 minutes by default**. The interval can be changed
+     in the **hub's Settings** to 1, 5, 10, 15, 30 or 60 minutes.
+   - The hub returns the interval in every sync response, so each collector picks up
+     a change at its next sync.
+   - A sync sends only what changed since the last one, and drains any backlog in
+     back-to-back pages within that one run.
+   - A collector also syncs once at startup, and immediately when **Sync now** is
+     pressed in its own Settings.
+   - Remote activity therefore appears on the hub up to one interval late.
 4. **Durable and idempotent**: a hub or tailnet outage loses nothing that is still in
    the collector's DB when it reconnects; resending is safe and never double-counts.
    A collector's opt-in retention purge never deletes rows the forwarder hasn't shipped
@@ -137,9 +145,12 @@ same readers its own Analytics uses (`src/lib/analytics/grok-sessions.ts`,
 `src/lib/providers/antigravity-analytics.ts` and the Antigravity session source), already
 normalized and content-free. One snapshot per `(machine_id, kind)`; the hub keeps only
 the latest (new table `machine_snapshots(machine_id, kind, generated_at, payload,
-received_at)`). Kinds: `grok_sessions`, `antigravity_analytics`, plus whatever else the
-Antigravity session source and live view read (builder enumerates). Re-sent when the
-source changes, or at least every 5 min.
+received_at)`). Kinds: `grok_sessions` and `antigravity` (analytics plus invocations).
+A snapshot goes with a sync when its content changed, or at least once an hour.
+
+Grok and Antigravity *live* call feeds (the Monitor's rolling 5-minute window) are not
+forwarded. With a scheduled sync they would always be stale. Remote Claude Code and
+Codex events do reach the hub's Monitor, as synced rows.
 
 On the hub, every consumer that today hard-codes Grok/Antigravity as hub-local
 (`session-analysis.ts` skips them for any non-`local` machine; `antigravity-session-source.ts`
@@ -163,7 +174,7 @@ validation style as `/api/ingest/v1`:
 
 Whole request in one transaction; validated in full before any write; per-stream caps
 of 500 rows; payload size cap for snapshots. Response reports accepted/duplicate counts
-per stream. `machine_id = 'local'` is rejected (that id belongs to the hub's host).
+per stream, plus `config: { sync_interval_minutes }` from the hub's Settings. `machine_id = 'local'` is rejected (that id belongs to the hub's host).
 After commit, the hub broadcasts new events on the existing SSE stream so Monitor shows
 remote activity live, and updates `last_seen_at`/label for the machine.
 
@@ -171,8 +182,10 @@ remote activity live, and updates `last_seen_at`/label for the machine.
 
 ### 5. Reliability and visibility
 
-- Loop: every 5 s, plus a nudge ~250 ms after local inserts. Backoff with jitter
-  (2 s → 5 min) on network/5xx/503. On 401/403 stop and surface "hub rejected the token".
+- Schedule: every `sync_interval_minutes` (default 10). Persist the last value the
+  hub sent, so a restart keeps it. On network/5xx/503, retry with backoff from 30 s,
+  doubling, capped at the interval, ±20 % jitter. On 401/403 stop and surface "hub
+  rejected the token".
 - Bad rows: the hub validates per row and accepts the valid ones, returning each
   rejected row's stream, key and reason. The forwarder advances past them (a row the
   hub can't represent would never be accepted, and holding the cursor would block
@@ -182,8 +195,10 @@ remote activity live, and updates `last_seen_at`/label for the machine.
 - Retention guard: a collector's retention purge only deletes rows below the
   forwarder's shipped cursors.
 - Token only ever in the `Authorization` header; never logged.
-- Collector status (hub URL, per-stream lag, last success, last error) shown in Settings
-  via `/api/hub-info`. The hub's Settings/machine list shows each machine's last seen.
+- Collector Settings: status (hub URL, last sync, next sync, last error, rejected
+  rows), the interval in effect ("set on the hub"), and a **Sync now** button.
+- Hub Settings: a **Collector sync** card with the interval picker, and each machine's
+  last sync time.
 
 ### 6. Hub's own host
 
@@ -215,9 +230,10 @@ Order matters: the hub must accept sync before collectors forward.
    `.env.local`; rebuild with the exact overlays it runs today; watch backfill drain.
 6. **Acceptance** from the MacBook browser at `http://henrys-mac-mini:3789`: machine
    filter shows three named machines; All totals ≈ sum of the three; per-machine numbers
-   match each collector's own UI for the same range; a live Claude Code tool call on
-   Auriga appears in hub Monitor within ~10 s; stopping the hub container for a minute
-   and restarting loses nothing.
+   match each collector's own UI for the same range; a Claude Code tool call on Auriga
+   followed by **Sync now** there appears in hub Monitor right away; changing the
+   interval on the hub is reflected in each collector's Settings after its next sync;
+   stopping the hub container for a minute and restarting loses nothing.
 
 ## Decided by Henry
 
@@ -240,7 +256,11 @@ Order matters: the hub must accept sync before collectors forward.
 - Hub keeps `local` as its own id, with a display label.
 - Backfill covers what each collector's DB holds (raw rows + `daily_usage`), not
   files it never ingested.
-- ~10 s latency target applies to Monitor events; tokens and snapshots ~1 min.
+- The sync interval is set once on the hub and pushed to collectors in the sync
+  response, rather than set separately on each machine. Presets are 1/5/10/15/30/60
+  minutes.
+- A **Sync now** button on each collector.
+- Remote Grok/Antigravity live feeds are not forwarded; their analytics are.
 - Rows the hub rejects are skipped but logged and counted, never silently dropped;
   retention never purges unshipped rows.
 
