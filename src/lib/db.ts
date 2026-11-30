@@ -206,6 +206,7 @@ function migrateSyncStorage(d: Database.Database): void {
       if (!hasColumn(d, table, "sync_seq")) {
         d.exec(`ALTER TABLE ${table} ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0`);
       }
+      d.exec(`CREATE INDEX IF NOT EXISTS idx_${table}_sync ON ${table}(machine_id, sync_seq)`);
       d.exec(`
         CREATE TRIGGER IF NOT EXISTS ${table}_sync_ins AFTER INSERT ON ${table}
         BEGIN
@@ -964,6 +965,16 @@ export function setSyncIntervalMinutes(key: SyncIntervalKey, minutes: number): v
     throw new RangeError("Sync interval must be one of the supported presets");
   }
   setSetting(key, String(minutes));
+}
+
+export type LiveMonitorKey = "live_monitor_enabled" | "collector_live_monitor_enabled";
+
+export function getLiveMonitorEnabled(key: LiveMonitorKey): boolean {
+  return getSetting(key) !== "0";
+}
+
+export function setLiveMonitorEnabled(key: LiveMonitorKey, enabled: boolean): void {
+  setSetting(key, enabled ? "1" : "0");
 }
 
 // --- Cleanup ---

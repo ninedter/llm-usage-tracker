@@ -35,7 +35,7 @@ export interface SyncResult {
   duplicates: number;
   rejected: SyncRejection[];
 }
-export type SyncResponse = SyncResult & { config: { sync_interval_minutes: number } };
+export type SyncResponse = SyncResult & { config: { sync_interval_minutes: number; live_monitor_enabled?: boolean } };
 export const SNAPSHOT_MAX_BYTES = 4 * 1024 * 1024;
 
 const textFields: Record<SyncStream, string[]> = {

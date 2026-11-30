@@ -1,9 +1,11 @@
-import { getSyncIntervalMinutes, setSyncIntervalMinutes, SYNC_INTERVAL_PRESETS } from "@/lib/db";
-import { commitOutboxPage, isCollectorMode, readOutboxPage } from "@/lib/sync/outbox";
+import { getLiveMonitorEnabled, getSyncIntervalMinutes, setLiveMonitorEnabled, setSyncIntervalMinutes, SYNC_INTERVAL_PRESETS } from "@/lib/db";
+import { commitOutboxPage, isCollectorMode, MONITOR_STREAMS, readOutboxPage, type OutboxPage } from "@/lib/sync/outbox";
 import { buildSnapshots, SnapshotTracker } from "@/lib/sync/snapshots";
+import { buildMonitorLive, MonitorLiveTracker, readLocalChangeMarker, sameMarker, type LocalChangeMarker } from "@/lib/sync/live-change";
 import { MAX_BATCH_SIZE } from "@/lib/machine";
-import type { SyncResponse } from "@/lib/sync/types";
-import type { CollectorStatus } from "@/types";
+import type { MonitorLivePayload } from "@/lib/sync/monitor-live";
+import type { SyncResponse, SyncSnapshot } from "@/lib/sync/types";
+import type { CollectorStatus, SyncCursor, SyncStream } from "@/types";
 export type { CollectorStatus } from "@/types";
 
 interface ForwarderOptions {
@@ -17,11 +19,19 @@ type SendResult = "sent" | "idle" | "backoff" | "halted";
 
 interface ForwarderState {
   tracker: SnapshotTracker;
+  liveTracker: MonitorLiveTracker;
   started: boolean;
   options: ForwarderOptions;
   status: CollectorStatus | null;
   timer: unknown;
+  liveTimer: unknown;
+  liveTicks: number;
+  lastMarker: LocalChangeMarker | null;
+  liveBacklog: boolean;
+  fullWarnings: string[];
+  liveWarnings: string[];
   inFlight: Promise<SendResult> | null;
+  inFlightKind: "full" | "live" | null;
   failures: number;
   pageLimit: number;
 }
@@ -29,8 +39,10 @@ interface ForwarderState {
 const forwarderKey = Symbol.for("llm-usage-tracker.sync-forwarder");
 const globals = globalThis as typeof globalThis & Record<symbol, ForwarderState | undefined>;
 const state = globals[forwarderKey] ??= {
-  tracker: new SnapshotTracker(), started: false, options: {}, status: null,
-  timer: undefined, inFlight: null, failures: 0, pageLimit: MAX_BATCH_SIZE,
+  tracker: new SnapshotTracker(), liveTracker: new MonitorLiveTracker(), started: false, options: {}, status: null,
+  timer: undefined, liveTimer: undefined, liveTicks: 0, lastMarker: null,
+  liveBacklog: false, fullWarnings: [], liveWarnings: [],
+  inFlight: null, inFlightKind: null, failures: 0, pageLimit: MAX_BATCH_SIZE,
 };
 
 function now(): number { return (state.options.now ?? Date.now)(); }
@@ -54,11 +66,17 @@ function currentStatus(): CollectorStatus {
       state: process.env.INGEST_TOKEN ? "ok" : "halted",
       interval_minutes: getSyncIntervalMinutes("collector_interval_minutes"),
       last_success_at: null, next_sync_at: null,
+      live_enabled: getLiveMonitorEnabled("collector_live_monitor_enabled"),
+      last_live_at: null, live_requests_total: 0,
       last_error: process.env.INGEST_TOKEN ? null : "INGEST_TOKEN is not set",
       rejected_total: 0, snapshot_warnings: [],
     };
   }
   return state.status;
+}
+
+function updateWarnings(): void {
+  currentStatus().snapshot_warnings = [...new Set([...state.fullWarnings, ...state.liveWarnings])];
 }
 
 function cancelTimer(): void {
@@ -79,10 +97,26 @@ function schedule(ms: number): void {
   }, ms);
 }
 
+function armLiveTimer(): void {
+  const current = currentStatus();
+  if (state.liveTimer !== undefined || !state.started || !current.live_enabled || current.state === "halted" || current.state === "backoff") return;
+  state.liveTimer = setTimer(() => {
+    state.liveTimer = undefined;
+    void runLiveTick();
+    armLiveTimer();
+  }, 2000);
+}
+
+function cancelLiveTimer(): void {
+  if (state.liveTimer !== undefined) clearTimer(state.liveTimer);
+  state.liveTimer = undefined;
+}
+
 function backoff(error: unknown): "backoff" {
   const current = currentStatus();
   current.state = "backoff";
   current.last_error = redact(error);
+  cancelLiveTimer();
   log("sync failed:", error);
   const base = Math.min(30_000 * 2 ** Math.min(state.failures, 20), current.interval_minutes * 60_000);
   state.failures++;
@@ -95,7 +129,64 @@ function validResponse(value: unknown): value is SyncResponse {
   const data = value as Partial<SyncResponse>;
   return Array.isArray(data.rejected) && data.rejected.every(row =>
     row && typeof row.stream === "string" && typeof row.key === "string" && typeof row.reason === "string") && !!data.config &&
-    SYNC_INTERVAL_PRESETS.some(minutes => minutes === data.config?.sync_interval_minutes);
+    SYNC_INTERVAL_PRESETS.some(minutes => minutes === data.config?.sync_interval_minutes) &&
+    (data.config.live_monitor_enabled === undefined || typeof data.config.live_monitor_enabled === "boolean");
+}
+
+function applyConfig(data: SyncResponse): void {
+  const current = currentStatus();
+  if (data.config.sync_interval_minutes !== current.interval_minutes) {
+    setSyncIntervalMinutes("collector_interval_minutes", data.config.sync_interval_minutes);
+    current.interval_minutes = data.config.sync_interval_minutes;
+  }
+  if (data.config.live_monitor_enabled !== undefined) {
+    setLiveMonitorEnabled("collector_live_monitor_enabled", data.config.live_monitor_enabled);
+    current.live_enabled = data.config.live_monitor_enabled;
+    if (!current.live_enabled) cancelLiveTimer();
+  }
+}
+
+async function postPage(page: OutboxPage, snapshots: SyncSnapshot[]): Promise<"ok" | "retry" | "backoff" | "halted"> {
+  const current = currentStatus();
+  current.live_requests_total += state.inFlightKind === "live" ? 1 : 0;
+  let response: Response;
+  try {
+    response = await (state.options.fetchImpl ?? fetch)(`${process.env.HUB_URL!.replace(/\/+$/, "")}/api/ingest/v1/sync`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.INGEST_TOKEN}` },
+      body: JSON.stringify({ machine_id: process.env.MACHINE_ID, label: process.env.MACHINE_LABEL, ...page.batch, snapshots }),
+      signal: AbortSignal.timeout(15_000),
+    });
+  } catch (error) { return backoff(error); }
+  if (response.status === 401 || response.status === 403) {
+    current.state = "halted";
+    current.last_error = "hub rejected the ingest token";
+    cancelTimer();
+    cancelLiveTimer();
+    log(current.last_error);
+    return "halted";
+  }
+  if (response.status === 413) {
+    if (state.pageLimit === 1) return backoff("hub rejected a one-row sync page as too large");
+    state.pageLimit = Math.max(1, Math.floor(state.pageLimit / 2));
+    return "retry";
+  }
+  if (!response.ok) return backoff(`hub returned HTTP ${response.status}`);
+  let data: unknown;
+  try {
+    const json: unknown = await response.json();
+    data = json && typeof json === "object" && "success" in json && json.success === true && "data" in json ? json.data : null;
+  } catch (error) { return backoff(error); }
+  if (!validResponse(data)) return backoff("hub returned an invalid sync response");
+  commitOutboxPage(page);
+  state.pageLimit = MAX_BATCH_SIZE;
+  for (const rejected of data.rejected) {
+    current.rejected_total++;
+    log("rejected", rejected.stream, rejected.key, rejected.reason);
+  }
+  applyConfig(data);
+  state.failures = 0;
+  return "ok";
 }
 
 async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
@@ -112,64 +203,75 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
   let sentRows = false;
   state.pageLimit = MAX_BATCH_SIZE;
   const built = buildSnapshots(now());
-  current.snapshot_warnings = built.warnings;
+  state.fullWarnings = built.warnings;
+  updateWarnings();
   for (;;) {
     const page = readOutboxPage(state.pageLimit);
     const requestTime = now();
     const snapshots = built.snapshots.filter(snapshot => state.tracker.due(snapshot, requestTime));
     sentRows ||= Object.values(page.batch).some(rows => rows.length > 0) || snapshots.length > 0;
-    let response: Response;
-    try {
-      response = await (state.options.fetchImpl ?? fetch)(`${process.env.HUB_URL!.replace(/\/+$/, "")}/api/ingest/v1/sync`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.INGEST_TOKEN}` },
-        body: JSON.stringify({ machine_id: process.env.MACHINE_ID, label: process.env.MACHINE_LABEL, ...page.batch, snapshots }),
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch (error) {
-      return backoff(error);
-    }
-    if (response.status === 401 || response.status === 403) {
-      current.state = "halted";
-      current.last_error = "hub rejected the ingest token";
-      cancelTimer();
-      log(current.last_error);
-      return "halted";
-    }
-    if (response.status === 413) {
-      if (state.pageLimit === 1) return backoff("hub rejected a one-row sync page as too large");
-      state.pageLimit = Math.max(1, Math.floor(state.pageLimit / 2));
-      continue;
-    }
-    if (!response.ok) return backoff(`hub returned HTTP ${response.status}`);
-
-    let data: unknown;
-    try {
-      const json: unknown = await response.json();
-      data = json && typeof json === "object" && "success" in json && json.success === true && "data" in json ? json.data : null;
-    } catch (error) {
-      return backoff(error);
-    }
-    if (!validResponse(data)) return backoff("hub returned an invalid sync response");
-
-    commitOutboxPage(page);
-    state.pageLimit = MAX_BATCH_SIZE;
+    const result = await postPage(page, snapshots);
+    if (result === "retry") continue;
+    if (result !== "ok") return result;
     for (const snapshot of snapshots) state.tracker.acked(snapshot, now());
-    for (const rejected of data.rejected) {
-      current.rejected_total++;
-      log("rejected", rejected.stream, rejected.key, rejected.reason);
-    }
-    if (data.config.sync_interval_minutes !== current.interval_minutes) {
-      setSyncIntervalMinutes("collector_interval_minutes", data.config.sync_interval_minutes);
-      current.interval_minutes = data.config.sync_interval_minutes;
-    }
     current.last_success_at = now();
     state.failures = 0;
     if (!page.more) break;
   }
   current.state = "ok";
+  state.liveBacklog = false;
   schedule(current.interval_minutes * 60_000);
+  armLiveTimer();
   return sentRows ? "sent" : "idle";
+}
+
+async function sendLive(marker: LocalChangeMarker, snapshot: SyncSnapshot | null): Promise<SendResult> {
+  const current = currentStatus();
+  let cursorOverride: Partial<Record<SyncStream, SyncCursor>> = {};
+  for (;;) {
+    const page = readOutboxPage(state.pageLimit, MONITOR_STREAMS, cursorOverride);
+    const snapshots = snapshot ? [snapshot] : [];
+    if (!Object.values(page.batch).some(rows => rows.length > 0) && snapshots.length === 0) {
+      // Filtered rows are traversed in memory; only an acknowledged page commits them.
+      if (!page.more || Object.keys(page.next).length === 0) break;
+      cursorOverride = { ...cursorOverride, ...page.next };
+      continue;
+    }
+    const result = await postPage({ ...page, next: { ...cursorOverride, ...page.next } }, snapshots);
+    if (result === "retry") {
+      state.liveBacklog = true;
+      return "idle";
+    }
+    if (result !== "ok") return result;
+    if (snapshots.length) state.liveTracker.acked(snapshot!.payload as MonitorLivePayload, now());
+    current.last_live_at = now();
+    state.liveBacklog = page.more;
+    if (!page.more) state.lastMarker = marker;
+    return "sent";
+  }
+  state.liveBacklog = false;
+  state.lastMarker = marker;
+  return "idle";
+}
+
+export function runLiveTick(): Promise<"sent" | "idle" | "skipped" | "failed"> {
+  const current = state.started && isCollectorMode() ? currentStatus() : null;
+  if (!current || !current.live_enabled || current.state === "halted" || current.state === "backoff" || state.inFlight) return Promise.resolve("skipped");
+  const marker = readLocalChangeMarker();
+  const build = ++state.liveTicks % 2 === 0 ? buildMonitorLive(now()) : null;
+  if (build) {
+    state.liveWarnings = build.warning ? build.warning.split("; ") : [];
+    updateWarnings();
+  }
+  const snapshot = build?.snapshot && state.liveTracker.due(build.snapshot.payload as MonitorLivePayload, now()) ? build.snapshot : null;
+  if (sameMarker(state.lastMarker, marker) && !snapshot && !state.liveBacklog) return Promise.resolve("idle");
+  state.inFlightKind = "live";
+  const run = sendLive(marker, snapshot).catch(backoff)
+    .finally(() => { state.inFlight = null; state.inFlightKind = null; });
+  state.inFlight = run;
+  return run.then(result =>
+    result === "backoff" || result === "halted" ? "failed" as const :
+    result === "idle" && state.liveBacklog ? "skipped" as const : result);
 }
 
 /** Start one collector loop per server process. */
@@ -179,15 +281,18 @@ export function startForwarder(opts: ForwarderOptions = {}): void {
   state.started = true;
   currentStatus();
   void runSync("startup");
+  armLiveTimer();
 }
 
 /** Concurrent callers share one network run. */
 export function runSync(_reason: "startup" | "schedule" | "manual" | "retry"): Promise<"sent" | "idle" | "backoff" | "halted"> {
   void _reason;
   if (!isCollectorMode()) return Promise.resolve("idle");
+  if (state.inFlightKind === "live" && state.inFlight) return state.inFlight.then(() => runSync(_reason));
   if (state.inFlight) return state.inFlight;
   if (currentStatus().state === "halted") return Promise.resolve("halted");
-  state.inFlight = send().catch(backoff).finally(() => { state.inFlight = null; });
+  state.inFlightKind = "full";
+  state.inFlight = send().catch(backoff).finally(() => { state.inFlight = null; state.inFlightKind = null; });
   return state.inFlight;
 }
 
@@ -198,7 +303,6 @@ export async function syncNow(): Promise<CollectorStatus> {
     current.state = "ok";
     current.last_error = null;
   }
-  cancelTimer();
   await runSync("manual");
   return { ...currentStatus() };
 }

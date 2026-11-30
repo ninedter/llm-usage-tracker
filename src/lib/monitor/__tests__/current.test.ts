@@ -3,7 +3,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { NextRequest } from "next/server";
 import { beforeAll, describe, expect, it, vi } from "vitest";
-import { createSession, createEvent, getAnalyticsOverview, getSessionAnalytics } from "@/lib/db";
+import { createSession, createEvent, getAnalyticsOverview, getSessionAnalytics, getDb, upsertMachineSnapshot } from "@/lib/db";
 import { GET } from "@/app/api/monitor/current/route";
 import { GET as legacyEvents } from "@/app/api/monitor/events/route";
 import { GET as historicalStats } from "@/app/api/monitor/stats/route";
@@ -44,7 +44,7 @@ describe("four-provider current monitor", () => {
   });
   it("honors individual filters, machine scope, source failure and invalid provider", async () => {
     expect((await GET(request("current?provider=grok")).json()).data.feeds).toHaveLength(1);
-    expect((await GET(request("current?machine=edge&provider=antigravity")).json()).data.feeds[0]).toMatchObject({state:"local-only", events:[]});
+    expect((await GET(request("current?machine=edge&provider=antigravity")).json()).data.feeds[0]).toMatchObject({state:"missing", events:[]});
     adapters.grok.mockImplementationOnce(() => {throw new Error("private failure");});
     const result = await GET(request("current")).json();
     expect(result.data.feeds[2]).toMatchObject({state:"error",events:[]});
@@ -52,6 +52,34 @@ describe("four-provider current monitor", () => {
     expect(JSON.stringify(result)).not.toContain("private failure");
     expect(GET(request("current?provider=other")).status).toBe(400);
     expect(GET(request("current?machine=bad%2Fid")).status).toBe(400);
+  });
+  it("shows remote pending calls with machine-specific ids and merges all-machine events", async () => {
+    const liveAt = Date.now();
+    upsertMachineSnapshot({ id: "edge" }, "monitor_live", now, JSON.stringify({
+      grok: { state: "ready", calls: [
+        { id: "1", sessionId: "abc", kind: "started", at: liveAt, model: "grok" },
+        ...Array.from({ length: 149 }, (_, i) => ({ id: String(i + 2), sessionId: "abc", kind: "completed", at: liveAt - i - 1, model: "grok" })),
+      ] },
+      antigravity: null,
+    }));
+    const remote = (await GET(request("current?machine=edge&provider=grok")).json()).data.feeds[0];
+    expect(remote.agents[0]).toMatchObject({ machine_id: "edge", id: "grok:edge:abc", status: "working" });
+    expect(remote.events[0]).toMatchObject({ id: "grok:edge:1", session_id: "grok:edge:abc", agent_id: "grok:edge:abc" });
+    expect(remote.sessions[0]).toMatchObject({ machine_id: "edge", session_id: "grok:edge:abc", event_count: 150 });
+    expect(remote.eventCount).toBe(150);
+    expect(remote.events).toHaveLength(100);
+    const merged = (await GET(request("current?provider=grok")).json()).data.feeds[0];
+    expect(merged.agents.map((agent: {id: string}) => agent.id)).toEqual(["grok:abc", "grok:edge:abc"]);
+    expect(merged.sessions).toHaveLength(2);
+    expect(merged.eventCount).toBe(151);
+    expect(merged.lastSeenAt).toBe(liveAt);
+    expect(merged.events.map((event: {timestamp: number}) => event.timestamp))
+      .toEqual([...merged.events.map((event: {timestamp: number}) => event.timestamp)].sort((a, b) => b - a));
+    expect(merged.events).toHaveLength(100);
+    getDb().prepare("UPDATE machine_snapshots SET received_at = ? WHERE machine_id = ? AND kind = ?")
+      .run(Date.now() - 300_001, "edge", "monitor_live");
+    const stale = (await GET(request("current?machine=edge&provider=grok")).json()).data.feeds[0];
+    expect(stale).toMatchObject({ state: "missing", events: [], agents: [] });
   });
   it("counts a Grok session once across historical providers when it also fired the Claude hook", () => {
     const overview = getAnalyticsOverview(now - 1000, now + 1000, "anthropic");

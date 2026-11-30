@@ -40,6 +40,94 @@ function event(sourceId: string | null, machineId = "local") {
 }
 
 describe("collector outbox", () => {
+  it("reads only the Monitor streams when asked, and leaves other cursors alone", () => {
+    session("s");
+    agent("a");
+    event("e");
+    db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', 'model', 1)").run();
+    db.getDb().prepare("INSERT INTO daily_usage (date, model) VALUES ('2026-11-30', 'model')").run();
+
+    const prepare = vi.spyOn(db.getDb(), "prepare");
+    const page = outbox.readOutboxPage(500, outbox.MONITOR_STREAMS);
+    const queries = prepare.mock.calls.map(([sql]) => String(sql)).join("\n");
+    prepare.mockRestore();
+    expect(queries).not.toMatch(/FROM token_usage\b/i);
+    expect(queries).not.toMatch(/FROM daily_usage\b/i);
+    expect(page.batch.sessions).toHaveLength(1);
+    expect(page.batch.agents).toHaveLength(1);
+    expect(page.batch.events).toHaveLength(1);
+    expect(page.batch.token_usage).toEqual([]);
+    expect(page.batch.daily_usage).toEqual([]);
+    expect(Object.keys(page.next).sort()).toEqual(["agents", "events", "sessions"]);
+    outbox.commitOutboxPage(page);
+    expect(db.getSyncCursor("token_usage")).toEqual({ seq: -1, rowid: 0 });
+    expect(db.getSyncCursor("daily_usage")).toEqual({ seq: -1, rowid: 0 });
+
+    const full = outbox.readOutboxPage(500);
+    expect(full.batch.token_usage).toHaveLength(1);
+    expect(full.batch.daily_usage).toHaveLength(1);
+    expect(full.batch.sessions).toEqual([]);
+    expect(full.batch.agents).toEqual([]);
+    expect(full.batch.events).toEqual([]);
+  });
+
+  it("ignores unselected streams when deciding whether more rows remain", () => {
+    db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', 'model', 1)").run();
+    expect(outbox.readOutboxPage(1, outbox.MONITOR_STREAMS).more).toBe(false);
+  });
+
+  it("uses a temporary cursor override without changing durable or default reads", () => {
+    session("first");
+    session("second");
+    const first = outbox.readOutboxPage(1, outbox.MONITOR_STREAMS);
+    const advanced = outbox.readOutboxPage(1, outbox.MONITOR_STREAMS, first.next);
+    expect(first.batch.sessions?.map(row => row.id)).toEqual(["first"]);
+    expect(advanced.batch.sessions?.map(row => row.id)).toEqual(["second"]);
+    expect(db.getSyncCursor("sessions")).toEqual({ seq: -1, rowid: 0 });
+    expect(outbox.readOutboxPage(1, outbox.MONITOR_STREAMS).batch.sessions?.map(row => row.id)).toEqual(["first"]);
+  });
+
+  it("indexes the keyset columns", () => {
+    const names = db.getDb().prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as { name: string }[];
+    expect(names.map(row => row.name)).toEqual(expect.arrayContaining([
+      "idx_sessions_sync", "idx_agents_sync", "idx_token_usage_sync", "idx_daily_usage_sync",
+    ]));
+  });
+
+  it("seeks through the sync index for every keyed stream", () => {
+    for (const table of ["sessions", "agents", "token_usage", "daily_usage"]) {
+      const plan = db.getDb().prepare(`
+        EXPLAIN QUERY PLAN SELECT rowid FROM ${table}
+        WHERE machine_id = ? AND sync_seq >= ? AND (sync_seq > ? OR rowid > ?)
+        ORDER BY sync_seq, rowid LIMIT ?
+      `).all("local", 0, 0, 0, 500) as { detail: string }[];
+      expect(plan.map(row => row.detail).join("\n")).toContain(`idx_${table}_sync`);
+      expect(plan.map(row => row.detail).join("\n")).toContain("sync_seq>?");
+    }
+  });
+
+  it("keeps the Grok hook-session exclusion for a Monitor-only page", () => {
+    const grokDir = join(dir, "grok", "project", "grok-hook");
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(join(grokDir, "events.jsonl"), "{}\n");
+    for (const id of ["grok-hook", "claude"]) {
+      db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES (?, 'anthropic', 1, 1)").run(id);
+      db.getDb().prepare("INSERT INTO agents (id, session_id, started_at, created_at) VALUES (?, ?, 1, 1)").run(`${id}-agent`, id);
+      db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES (?, ?, ?, 'tool_call', 1, 1)").run(`${id}-agent`, id, `${id}-event`);
+    }
+
+    const seen = { sessions: [] as string[], agents: [] as string[], events: [] as string[] };
+    for (let i = 0; i < 3; i++) {
+      const page = outbox.readOutboxPage(1, outbox.MONITOR_STREAMS);
+      seen.sessions.push(...(page.batch.sessions ?? []).map(row => row.id));
+      seen.agents.push(...(page.batch.agents ?? []).map(row => row.id));
+      seen.events.push(...(page.batch.events ?? []).map(row => row.source_id));
+      outbox.commitOutboxPage(page);
+    }
+    expect(seen).toEqual({ sessions: ["claude"], agents: ["claude-agent"], events: ["claude-event"] });
+    expect(outbox.readOutboxPage(1, outbox.MONITOR_STREAMS).more).toBe(false);
+  });
+
   it("skips Grok hook copies across pages while advancing every cursor", () => {
     const grokDir = join(dir, "grok", "project", "grok-hook");
     mkdirSync(grokDir, { recursive: true });

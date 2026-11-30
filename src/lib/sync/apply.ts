@@ -2,9 +2,10 @@ import { createEvent, getDb, touchMachineSync, upsertMachineSnapshot, upsertToke
 import type { MachineCtx } from "@/lib/machine";
 import { broadcastEvent } from "@/lib/ws";
 import type { AgentEvent, SnapshotKind, SyncStream } from "@/types";
+import { parseMonitorLive } from "./monitor-live";
 import { SNAPSHOT_MAX_BYTES, validateSyncRow, type SyncAgentRow, type SyncBatch, type SyncResult, type SyncSnapshot } from "./types";
 
-export const snapshotKinds: SnapshotKind[] = ["grok_sessions", "antigravity", "grok_usage", "antigravity_usage"];
+export const snapshotKinds: SnapshotKind[] = ["grok_sessions", "antigravity", "grok_usage", "antigravity_usage", "monitor_live"];
 const roundNullableTimestamp = (value: number | null): number | null => value === null ? null : Math.round(value);
 
 function rowKey(row: unknown, fields: string[]): string {
@@ -129,6 +130,7 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
       let reason: string | null = null;
       if (!snapshotKinds.includes(snapshot.kind)) reason = "invalid snapshot kind";
       else if (!Number.isSafeInteger(snapshot.generated_at)) reason = "invalid generated_at";
+      else if (snapshot.kind === "monitor_live" && parseMonitorLive(snapshot.payload) === null) reason = "invalid monitor_live payload";
       else {
         try { payloadJson = JSON.stringify(snapshot.payload); }
         catch { reason = "invalid snapshot payload"; }

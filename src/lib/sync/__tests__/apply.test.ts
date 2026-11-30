@@ -155,6 +155,26 @@ describe("applySyncBatch", () => {
     expect(result.rejected).toContainEqual({ stream: "snapshots", key: "antigravity", reason: "snapshot too large" });
   });
 
+  it("stores a valid monitor_live snapshot", () => {
+    const payload = { grok: { state: "ready", calls: [
+      { id: "c1", sessionId: "s1", model: "grok", kind: "started", at: now },
+    ] }, antigravity: null };
+    const result = applySyncBatch({ id: "edge" }, {
+      machine_id: "edge", snapshots: [{ kind: "monitor_live", generated_at: now, payload }],
+    });
+    expect(result.accepted.snapshots).toBe(1);
+    expect(result.rejected).toEqual([]);
+    expect(db.listMachineSnapshots("monitor_live", "edge")[0].payload).toEqual(payload);
+  });
+
+  it("rejects an invalid monitor_live payload without storing it", () => {
+    const result = applySyncBatch({ id: "edge" }, {
+      machine_id: "edge", snapshots: [{ kind: "monitor_live", generated_at: now, payload: { grok: null } }],
+    });
+    expect(result.rejected).toEqual([{ stream: "snapshots", key: "monitor_live", reason: "invalid monitor_live payload" }]);
+    expect(db.listMachineSnapshots("monitor_live", "edge")).toEqual([]);
+  });
+
   it("rejects an unserializable snapshot without losing a valid one", () => {
     const cyclic: { self?: unknown } = {};
     cyclic.self = cyclic;

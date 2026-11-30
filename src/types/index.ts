@@ -300,7 +300,7 @@ export interface MachineSummary {
 }
 
 export type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage";
-export type SnapshotKind = "grok_sessions" | "antigravity" | "grok_usage" | "antigravity_usage";
+export type SnapshotKind = "grok_sessions" | "antigravity" | "grok_usage" | "antigravity_usage" | "monitor_live";
 export interface CollectorStatus {
   hub_url: string;
   machine_id: string;
@@ -308,6 +308,9 @@ export interface CollectorStatus {
   interval_minutes: number;
   last_success_at: number | null;
   next_sync_at: number | null;
+  live_enabled: boolean;
+  last_live_at: number | null;
+  live_requests_total: number;
   last_error: string | null;
   rejected_total: number;
   snapshot_warnings: string[];

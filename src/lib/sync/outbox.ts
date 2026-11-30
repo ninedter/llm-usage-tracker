@@ -10,6 +10,9 @@ export interface OutboxPage {
   more: boolean;
 }
 
+export const ALL_SYNC_STREAMS: readonly SyncStream[] = ["sessions", "agents", "events", "token_usage", "daily_usage"];
+export const MONITOR_STREAMS: readonly SyncStream[] = ["sessions", "agents", "events"];
+
 type Keyed<T> = T & { _rowid: number; _seq: number };
 
 const columns = {
@@ -19,12 +22,11 @@ const columns = {
   daily_usage: "date, model, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost, session_count, tool_calls, tool_failures",
 } as const;
 
-function readKeyed<T>(stream: keyof typeof columns, limit: number): Keyed<T>[] {
-  const cursor = getSyncCursor(stream);
+function readKeyed<T>(stream: keyof typeof columns, limit: number, cursor: SyncCursor): Keyed<T>[] {
   return getDb().prepare(`
     SELECT rowid AS _rowid, sync_seq AS _seq, ${columns[stream]}
     FROM ${stream}
-    WHERE machine_id = ? AND (sync_seq > ? OR (sync_seq = ? AND rowid > ?))
+    WHERE machine_id = ? AND sync_seq >= ? AND (sync_seq > ? OR rowid > ?)
     ORDER BY sync_seq, rowid LIMIT ?
   `).all(LOCAL_MACHINE_ID, cursor.seq, cursor.seq, cursor.rowid, limit) as Keyed<T>[];
 }
@@ -64,12 +66,16 @@ function agentClosure(rows: Keyed<SyncAgentRow>[], parentCache: Map<string, Keye
 }
 
 /** Read independent keyset pages; parent agents are repeated where needed. */
-export function readOutboxPage(limit = MAX_BATCH_SIZE): OutboxPage {
+export function readOutboxPage(
+  limit = MAX_BATCH_SIZE,
+  streams: readonly SyncStream[] = ALL_SYNC_STREAMS,
+  cursorOverride: Partial<Record<SyncStream, SyncCursor>> = {},
+): OutboxPage {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH_SIZE) {
     throw new RangeError(`Outbox page limit must be between 1 and ${MAX_BATCH_SIZE}`);
   }
 
-  const grokIds = grokHookSessionIds();
+  const grokIds = streams.some(stream => stream !== "daily_usage") ? grokHookSessionIds() : [];
   const excluded = new Set<string>();
   if (grokIds.length) {
     const rows = getDb().prepare("SELECT id FROM sessions WHERE machine_id = ? AND provider = 'anthropic' AND id IN (SELECT value FROM json_each(?))")
@@ -77,8 +83,9 @@ export function readOutboxPage(limit = MAX_BATCH_SIZE): OutboxPage {
     for (const row of rows) excluded.add(row.id);
   }
 
-  const sessions = readKeyed<SyncSessionRow>("sessions", limit);
-  const agentCandidates = readKeyed<SyncAgentRow>("agents", limit);
+  const cursor = (stream: SyncStream) => cursorOverride[stream] ?? getSyncCursor(stream);
+  const sessions = streams.includes("sessions") ? readKeyed<SyncSessionRow>("sessions", limit, cursor("sessions")) : [];
+  const agentCandidates = streams.includes("agents") ? readKeyed<SyncAgentRow>("agents", limit, cursor("agents")) : [];
   const parentCache = new Map<string, Keyed<SyncAgentRow> | null>();
   let consumedAgents = agentCandidates;
   let agents = agentClosure(consumedAgents.filter(row => !excluded.has(row.session_id)), parentCache, excluded);
@@ -90,15 +97,14 @@ export function readOutboxPage(limit = MAX_BATCH_SIZE): OutboxPage {
     throw new RangeError("Outbox page limit cannot fit an agent with its parents");
   }
 
-  const eventsCursor = getSyncCursor("events");
-  const events = getDb().prepare(`
+  const events = streams.includes("events") ? getDb().prepare(`
     SELECT id AS _id, agent_id, session_id, provider,
            COALESCE(source_id, 'row:' || id) AS source_id,
            event_type, tool_name, summary, content, files_affected, timestamp
     FROM agent_events WHERE machine_id = ? AND id > ? ORDER BY id LIMIT ?
-  `).all(LOCAL_MACHINE_ID, eventsCursor.seq, limit) as (SyncEventRow & { _id: number })[];
-  const tokens = readKeyed<SyncTokenRow>("token_usage", limit);
-  const daily = readKeyed<SyncDailyRow>("daily_usage", limit);
+  `).all(LOCAL_MACHINE_ID, cursor("events").seq, limit) as (SyncEventRow & { _id: number })[] : [];
+  const tokens = streams.includes("token_usage") ? readKeyed<SyncTokenRow>("token_usage", limit, cursor("token_usage")) : [];
+  const daily = streams.includes("daily_usage") ? readKeyed<SyncDailyRow>("daily_usage", limit, cursor("daily_usage")) : [];
   const next: OutboxPage["next"] = {};
   const sessionCursor = lastCursor(sessions);
   const agentCursor = lastCursor(consumedAgents);

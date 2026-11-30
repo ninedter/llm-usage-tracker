@@ -1,5 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getSyncIntervalMinutes } from "@/lib/db";
+import { getLiveMonitorEnabled, getSyncIntervalMinutes } from "@/lib/db";
 import { checkIngestAuth } from "@/lib/ingest-auth";
 import { LOCAL_MACHINE_ID, MAX_BATCH_SIZE, normalizeMachineId, normalizeMachineLabel } from "@/lib/machine";
 import { applySyncBatch, snapshotKinds } from "@/lib/sync/apply";
@@ -75,7 +75,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<S
     const result = applySyncBatch(machine, payload as unknown as SyncBatch);
     return NextResponse.json({ success: true, data: {
       ...result,
-      config: { sync_interval_minutes: getSyncIntervalMinutes("sync_interval_minutes") },
+      config: {
+        sync_interval_minutes: getSyncIntervalMinutes("sync_interval_minutes"),
+        live_monitor_enabled: getLiveMonitorEnabled("live_monitor_enabled"),
+      },
     } });
   } catch (error) {
     return fail(500, "SYNC_ERROR", error instanceof Error ? error.message : "Failed to sync batch");

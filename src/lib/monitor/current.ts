@@ -1,5 +1,6 @@
-import { getDb, listAgents, listRecentEvents, listSessions } from "@/lib/db";
+import { getDb, listAgents, listMachineSnapshots, listRecentEvents, listSessions } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import { ageRemoteSource, parseMonitorLive } from "@/lib/sync/monitor-live";
 import type { DbProvider } from "@/types";
 import { readAntigravityLive } from "./antigravity-live";
 import { grokHookScope } from "./grok-hook-scope";
@@ -40,16 +41,17 @@ function callEventType(provider: LocalProvider, call: FrontierCall): MonitorEven
   return call.kind;
 }
 
-export function localFeed(provider: LocalProvider, source: FrontierSource): MonitorFeed {
+export function localFeed(provider: LocalProvider, source: FrontierSource, machineId: string = LOCAL_MACHINE_ID): MonitorFeed {
   const feed = emptyFeed(provider, source.state);
   const groups = new Map<string, FrontierCall[]>();
+  const prefix = machineId === LOCAL_MACHINE_ID ? `${provider}:` : `${provider}:${machineId}:`;
   for (const call of source.calls) {
-    const id = `${provider}:${call.sessionId}`;
+    const id = `${prefix}${call.sessionId}`;
     const group = groups.get(id);
     if (group) group.push(call);
     else groups.set(id, [call]);
     feed.events.push({
-      id: `${provider}:${call.id}`, provider, machine_id: LOCAL_MACHINE_ID, session_id: id, agent_id: id,
+      id: `${prefix}${call.id}`, provider, machine_id: machineId, session_id: id, agent_id: id,
       event_type: callEventType(provider, call), tool_name: call.tool ?? null, summary: call.model,
       timestamp: call.at, created_at: call.at, source_id: null, content: null, files_affected: null,
     });
@@ -64,10 +66,10 @@ export function localFeed(provider: LocalProvider, source: FrontierSource): Moni
     const latest = pending[0];
     const label = latest.model ?? (provider === "grok" ? "Grok Build" : "Antigravity invocation");
     const startedAt = Math.min(...pending.map(call => call.startedAt ?? call.at));
-    feed.agents.push({ id, session_id: id, provider, machine_id: LOCAL_MACHINE_ID, type: "main",
+    feed.agents.push({ id, session_id: id, provider, machine_id: machineId, type: "main",
       status: "working", description: label, started_at: startedAt, created_at: startedAt, ended_at: null,
       current_tool: null, parent_agent_id: null, subagent_type: null, metadata: null });
-    feed.sessions.push({ session_id: id, provider, machine_id: LOCAL_MACHINE_ID, machine_label: null,
+    feed.sessions.push({ session_id: id, provider, machine_id: machineId, machine_label: null,
       project: label, entrypoint: provider === "grok" ? "Grok Build" : "Antigravity",
       first_started: startedAt, last_activity: Math.max(...group.map(call => call.at)),
       status: "active", agent_count: 1, working_count: 1, subagent_count: 0, event_count: group.length, total_cost: 0 });
@@ -79,8 +81,31 @@ export function localFeed(provider: LocalProvider, source: FrontierSource): Moni
 export function readMonitorFeed(provider: MonitorProvider, machine?: string, now = Date.now()): MonitorFeed {
   try {
     if (provider === "anthropic" || provider === "openai") return databaseFeed(provider, machine);
-    if (machine && machine !== LOCAL_MACHINE_ID) return emptyFeed(provider, "local-only");
-    return localFeed(provider, provider === "grok" ? readGrokLive(now) : readAntigravityLive(now));
+    const local = () => localFeed(provider, provider === "grok" ? readGrokLive(now) : readAntigravityLive(now));
+    if (machine === LOCAL_MACHINE_ID) return local();
+    const remoteRows = listMachineSnapshots("monitor_live", machine).filter(row => row.machine_id !== LOCAL_MACHINE_ID);
+    const remoteFeeds = remoteRows.map(row => {
+      const payload = parseMonitorLive(row.payload);
+      const source = payload?.[provider];
+      return source ? localFeed(provider, ageRemoteSource(source, row.received_at, now), row.machine_id)
+        : emptyFeed(provider, "missing");
+    });
+    if (machine !== undefined) return remoteFeeds[0] ?? emptyFeed(provider, "missing");
+    let localResult: MonitorFeed;
+    try { localResult = local(); }
+    catch { localResult = emptyFeed(provider, "error"); }
+    const feeds = [localResult, ...remoteFeeds];
+    return {
+      provider,
+      state: feeds.some(feed => feed.state === "ready") ? "ready"
+        : feeds.some(feed => feed.state === "error") ? "error" : "missing",
+      lastSeenAt: feeds.reduce<number | null>((max, feed) =>
+        feed.lastSeenAt === null ? max : Math.max(max ?? feed.lastSeenAt, feed.lastSeenAt), null),
+      agents: feeds.flatMap(feed => feed.agents),
+      sessions: feeds.flatMap(feed => feed.sessions),
+      events: feeds.flatMap(feed => feed.events).sort((a, b) => b.timestamp - a.timestamp).slice(0, LIVE_FEED_LIMIT),
+      eventCount: feeds.reduce((sum, feed) => sum + feed.eventCount, 0),
+    };
   } catch {
     return emptyFeed(provider, "error");
   }
