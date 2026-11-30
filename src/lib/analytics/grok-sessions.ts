@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { readBoundedSnapshot } from "@/lib/providers/antigravity-analytics";
+import { remoteGrokInputs } from "@/lib/sync/snapshots";
 import type { ActivityRange, ProviderActivityRow } from "./provider-activity";
 import {
   compareSessionRecords,
@@ -550,13 +551,13 @@ export function readGrokActivityFrom(inputs: GrokSessionInput[], range: Activity
  * - tools: per-tool calls and outcomes;
  * - insights and models: days and models.
  *
- * The store lives on the hub host, so another machine gets an empty source.
+ * Local files and stored collector snapshots share one bounded compute pass.
  */
 export function readGrokSessionSource(query: SessionQuery): SessionSource {
   const source = emptySessionSource("grok");
-  if (query.machine && query.machine !== LOCAL_MACHINE_ID) return source;
-  const inputs = loadGrokSessions();
-  return inputs === null ? source : readGrokSessionSourceFrom(inputs, query);
+  const local = !query.machine || query.machine === LOCAL_MACHINE_ID ? attempt(loadGrokSessions) : null;
+  const remote = query.machine === LOCAL_MACHINE_ID ? [] : remoteGrokInputs(query.machine);
+  return local !== null || remote.length ? readGrokSessionSourceFrom([...(local ?? []), ...remote], query) : source;
 }
 
 export function readGrokSessionSourceFrom(inputs: GrokSessionInput[], query: SessionQuery): SessionSource {

@@ -1,7 +1,8 @@
 import { getAnalyticsDb } from "@/lib/db";
 import { readAntigravityAnalytics, type AntigravityAnalytics } from "@/lib/providers/antigravity-analytics";
 import type { DbProvider } from "@/types";
-import { readGrokActivity } from "./grok-sessions";
+import { loadGrokSessions, readGrokActivityFrom } from "./grok-sessions";
+import { mergeActivityRows, remoteAntigravity, remoteGrokInputs } from "@/lib/sync/snapshots";
 
 /**
  * Hub-wide provider comparison: one row per frontier provider, with every
@@ -246,7 +247,7 @@ function addDays(day: string, days: number): string {
  * and the CLI's latest-session cost estimate is not a period cost. Those
  * stay null.
  */
-export function antigravityActivity(range: ActivityRange, analytics: AntigravityAnalytics | null): ProviderActivityRow {
+export function antigravityActivity(range: ActivityRange, analytics: AntigravityAnalytics | null, combinedModels?: Map<string, number>): ProviderActivityRow {
   const row = emptyActivityRow();
   const cli = analytics?.cli;
   if (!cli) return row;
@@ -257,6 +258,7 @@ export function antigravityActivity(range: ActivityRange, analytics: Antigravity
     row.inputTokens = cli.totals.inputTokens;
     row.outputTokens = cli.totals.outputTokens;
     row.topModel = topByTokens(cli.byModel.map((m) => ({ model: m.model, tokens: m.inputTokens + m.outputTokens })));
+    for (const model of cli.byModel) combinedModels?.set(model.model, (combinedModels.get(model.model) ?? 0) + model.inputTokens + model.outputTokens);
     return row;
   }
 
@@ -285,6 +287,7 @@ export function antigravityActivity(range: ActivityRange, analytics: Antigravity
     for (const m of bucket.models) models.set(m.model, (models.get(m.model) ?? 0) + m.inputTokens + m.outputTokens);
   }
   row.topModel = topByTokens([...models].map(([model, tokens]) => ({ model, tokens })));
+  for (const [model, tokens] of models) combinedModels?.set(model, (combinedModels.get(model) ?? 0) + tokens);
   return row;
 }
 
@@ -299,7 +302,12 @@ export interface ProviderActivitySources {
 const defaultSources: ProviderActivitySources = {
   db: dbProviderActivity,
   antigravity: readAntigravityAnalytics,
-  grok: readGrokActivity,
+  grok: range => {
+    let local: ReturnType<typeof loadGrokSessions> = null;
+    try { local = loadGrokSessions(); } catch { /* Remote snapshots can still be read. */ }
+    const remote = remoteGrokInputs();
+    return local === null && remote.length === 0 ? emptyActivityRow() : readGrokActivityFrom([...(local ?? []), ...remote], range);
+  },
 };
 
 function settle(provider: ActivityProvider, read: () => ProviderActivityRow): ProviderActivityRow {
@@ -326,7 +334,19 @@ export function getProviderActivity(
         case "openai":
           return sources.db(range, provider);
         case "antigravity":
-          return antigravityActivity(range, sources.antigravity());
+          if (sources !== defaultSources) return antigravityActivity(range, sources.antigravity());
+          {
+            let local: AntigravityAnalytics | null = null;
+            try { local = sources.antigravity(); } catch { /* Remote snapshots can still be read. */ }
+            const remote = remoteAntigravity();
+            const combinedModels = new Map<string, number>();
+            const merged = [local, ...remote.map(row => row.analytics)]
+              .filter((analytics): analytics is AntigravityAnalytics => analytics !== null)
+              .map(analytics => antigravityActivity(range, analytics, combinedModels))
+              .reduce(mergeActivityRows, emptyActivityRow());
+            merged.topModel = topByTokens([...combinedModels].map(([model, tokens]) => ({ model, tokens })));
+            return merged;
+          }
         case "grok":
           // Grok Build's local session store (see grok-sessions.ts).
           return sources.grok(range);

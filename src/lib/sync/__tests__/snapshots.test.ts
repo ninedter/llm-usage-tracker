@@ -1,0 +1,70 @@
+import { afterEach, beforeEach, expect, it } from "vitest";
+import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { buildSnapshots, SnapshotTracker, mergeActivityRows, mergeSessionSources } from "../snapshots";
+import { emptySessionSource } from "@/lib/analytics/session-types";
+import { emptyActivityRow } from "@/lib/analytics/provider-activity";
+import { writeGrokSessionSourceFixture } from "@/lib/__tests__/fixtures/grok-session-source-fixture";
+
+let root: string;
+beforeEach(() => {
+  root = mkdtempSync(join(tmpdir(), "sync-snapshots-"));
+  mkdirSync(join(root, "grok"));
+  mkdirSync(join(root, "antigravity"));
+  process.env.GROK_SESSIONS_DIR = join(root, "grok");
+  process.env.ANTIGRAVITY_USAGE_DIR = join(root, "antigravity");
+});
+afterEach(() => {
+  delete process.env.GROK_SESSIONS_DIR;
+  delete process.env.ANTIGRAVITY_USAGE_DIR;
+  rmSync(root, { recursive: true, force: true });
+});
+
+it("buildSnapshots omits missing sources", () => {
+  expect(buildSnapshots(123)).toEqual([]);
+});
+
+it("buildSnapshots ships sanitized Grok inputs and the available Antigravity reader", () => {
+  writeGrokSessionSourceFixture(join(root, "grok"), (day, hour) => new Date(2026, 10, day, hour).getTime());
+  writeFileSync(join(root, "antigravity", "invocations.json"), JSON.stringify({ version: 1, calls: [] }));
+  const snapshots = buildSnapshots(123);
+  expect(snapshots.map(snapshot => snapshot.kind)).toEqual(["grok_sessions", "antigravity"]);
+  expect(snapshots.every(snapshot => snapshot.generated_at === 123)).toBe(true);
+  expect(snapshots[0].payload).toEqual(expect.arrayContaining([expect.objectContaining({ machine: "local", key: expect.any(String) })]));
+  expect(snapshots[1].payload).toEqual({ analytics: null, invocations: [] });
+  expect(JSON.stringify(snapshots)).not.toContain("SECRET SUMMARY");
+  expect(JSON.stringify(snapshots)).not.toContain("SECRET-SESSION-ID");
+});
+
+it("SnapshotTracker sends on change or after an hour", () => {
+  const tracker = new SnapshotTracker();
+  const same = { kind: "grok_sessions" as const, generated_at: 1, payload: [{ machine: "local" }] };
+  expect(tracker.due(same, 0)).toBe(true);
+  tracker.acked(same, 0);
+  expect(tracker.due({ ...same, generated_at: 2 }, 3_599_999)).toBe(false);
+  expect(tracker.due(same, 3_600_000)).toBe(true);
+  expect(tracker.due({ ...same, payload: [] }, 1)).toBe(true);
+});
+
+it("merges session keys and nullable numeric metrics", () => {
+  const a = emptySessionSource("antigravity");
+  const b = emptySessionSource("antigravity");
+  a.activity = { ...emptyActivityRow(), inputTokens: 10 };
+  b.activity = { ...emptyActivityRow(), inputTokens: 20, outputTokens: 5 };
+  a.days = [{ date: "2026-11-29", input: 10, output: null, sessions: null }];
+  b.days = [{ date: "2026-11-29", input: 20, output: 5, sessions: null }];
+  a.models = [{ model: "gemini", input: 10, output: null, calls: 1, medianMs: null, p95Ms: null }];
+  b.models = [{ model: "gemini", input: 20, output: 5, calls: 2, medianMs: null, p95Ms: null }];
+  a.records = [{ key: "a", at: 1, kind: "model_call", label: "gemini", input: null, output: null, durationMs: null, tools: null, status: null }];
+  b.records = [{ key: "b", at: 2, kind: "model_call", label: "gemini", input: null, output: null, durationMs: null, tools: null, status: null }];
+  a.recordCount = b.recordCount = 1;
+  const merged = mergeSessionSources(a, b);
+  expect(merged.activity.inputTokens).toBe(30);
+  expect(merged.activity.outputTokens).toBe(5);
+  expect(merged.days).toEqual([{ date: "2026-11-29", input: 30, output: 5, sessions: null }]);
+  expect(merged.models).toEqual([{ model: "gemini", input: 30, output: 5, calls: 3, medianMs: null, p95Ms: null }]);
+  expect(merged.recordCount).toBe(2);
+  expect(merged.records.map(r => r.key)).toEqual(["a", "b"]);
+  expect(mergeActivityRows(emptyActivityRow(), emptyActivityRow())).toEqual(emptyActivityRow());
+});

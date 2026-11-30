@@ -3,6 +3,7 @@ import { readAntigravityAnalytics, type AntigravityAnalytics } from "@/lib/provi
 import { readInvocations, type AntigravityInvocation } from "@/lib/providers/antigravity-invocations";
 import { invocationTiming } from "@/lib/usage/antigravity";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import { mergeSessionSources, remoteAntigravity } from "@/lib/sync/snapshots";
 import { antigravityActivity } from "./provider-activity";
 import {
   compareSessionRecords,
@@ -23,8 +24,7 @@ import {
  * - invocations.json (hooks/antigravity-invocation.py): the latest 100 timed
  *   model calls.
  *
- * Everything lives on the hub host, so it belongs to the local machine; a
- * query for another machine gets an empty source.
+ * Local files and stored collector snapshots are scoped by machine.
  *
  * Range semantics, all on [from, to):
  * - A daily bucket counts when its whole local day is inside the range (its
@@ -178,12 +178,19 @@ function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | n
 }
 
 export function readAntigravitySessionSource(query: SessionQuery): SessionSource {
-  const source = emptySessionSource("antigravity");
-  if (query.machine && query.machine !== LOCAL_MACHINE_ID) return source; // host-local data only
-  const analytics = attempt(readAntigravityAnalytics);
   const needsCalls = query.tab === "insights" || query.tab === "models" || query.tab === "sessions";
-  const calls = needsCalls ? attempt(readInvocations) : null;
-  return readAntigravitySessionSourceFrom(analytics, calls, query, LOCAL_MACHINE_ID);
+  const sources: SessionSource[] = [];
+  if (!query.machine || query.machine === LOCAL_MACHINE_ID) {
+    const analytics = attempt(readAntigravityAnalytics);
+    const calls = needsCalls ? attempt(readInvocations) : null;
+    if (analytics !== null || calls !== null) sources.push(readAntigravitySessionSourceFrom(analytics, calls, query, LOCAL_MACHINE_ID));
+  }
+  if (query.machine !== LOCAL_MACHINE_ID) {
+    for (const remote of remoteAntigravity(query.machine)) {
+      sources.push(readAntigravitySessionSourceFrom(remote.analytics, needsCalls ? remote.invocations : null, query, remote.machine));
+    }
+  }
+  return sources.reduce(mergeSessionSources, emptySessionSource("antigravity"));
 }
 
 /** Compute a session source from already loaded, sanitized snapshots. */
@@ -209,7 +216,8 @@ export function readAntigravitySessionSourceFrom(
   if (wantsRecords) {
     const records = sessionRecords(query, analytics, inRangeCalls, machine).sort((a, b) => compareSessionRecords(a, b, query.sort, query.order));
     source.recordCount = records.length;
-    source.records = records.slice(0, Math.max(0, query.limit));
+    source.records = records.slice(0, Math.max(0, query.limit)).map(record =>
+      machine === LOCAL_MACHINE_ID ? record : { ...record, key: `${machine}:${record.key}` });
   }
   return source;
 }
