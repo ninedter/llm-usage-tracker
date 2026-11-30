@@ -2,7 +2,8 @@ import { afterEach, beforeEach, expect, it } from "vitest";
 import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { buildSnapshots, SnapshotTracker, mergeActivityRows, mergeSessionSources } from "../snapshots";
+import { buildSnapshots, fitSnapshot, SnapshotTracker, mergeActivityRows, mergeSessionSources } from "../snapshots";
+import { SNAPSHOT_MAX_BYTES } from "../types";
 import { emptySessionSource } from "@/lib/analytics/session-types";
 import { emptyActivityRow } from "@/lib/analytics/provider-activity";
 import { writeGrokSessionSourceFixture } from "@/lib/__tests__/fixtures/grok-session-source-fixture";
@@ -23,15 +24,15 @@ afterEach(() => {
 
 it("buildSnapshots omits a missing source and sends an available empty Grok store", () => {
   rmSync(join(root, "grok"), { recursive: true });
-  expect(buildSnapshots(123)).toEqual([]);
+  expect(buildSnapshots(123)).toEqual({ snapshots: [], warnings: [] });
   mkdirSync(join(root, "grok"));
-  expect(buildSnapshots(124)).toEqual([{ kind: "grok_sessions", generated_at: 124, payload: [] }]);
+  expect(buildSnapshots(124)).toEqual({ snapshots: [{ kind: "grok_sessions", generated_at: 124, payload: [] }], warnings: [] });
 });
 
 it("buildSnapshots ships sanitized Grok inputs and the available Antigravity reader", () => {
   writeGrokSessionSourceFixture(join(root, "grok"), (day, hour) => new Date(2026, 10, day, hour).getTime());
   writeFileSync(join(root, "antigravity", "invocations.json"), JSON.stringify({ version: 1, calls: [] }));
-  const snapshots = buildSnapshots(123);
+  const { snapshots } = buildSnapshots(123);
   expect(snapshots.map(snapshot => snapshot.kind)).toEqual(["grok_sessions", "antigravity"]);
   expect(snapshots.every(snapshot => snapshot.generated_at === 123)).toBe(true);
   expect(snapshots[0].payload).toEqual(expect.arrayContaining([expect.objectContaining({ machine: "local", key: expect.any(String) })]));
@@ -53,13 +54,24 @@ it("SnapshotTracker sends on change or after an hour", () => {
 it("sends a non-empty-to-empty Grok transition", () => {
   writeGrokSessionSourceFixture(join(root, "grok"), (day, hour) => new Date(2026, 10, day, hour).getTime());
   const tracker = new SnapshotTracker();
-  const initial = buildSnapshots(1)[0];
+  const initial = buildSnapshots(1).snapshots[0];
   tracker.acked(initial, 1);
   rmSync(join(root, "grok"), { recursive: true });
   mkdirSync(join(root, "grok"));
-  const cleared = buildSnapshots(2)[0];
+  const cleared = buildSnapshots(2).snapshots[0];
   expect(cleared.payload).toEqual([]);
   expect(tracker.due(cleared, 2)).toBe(true);
+});
+
+it("accepts an exact 4 MiB payload and warns when it is one byte over", () => {
+  const exact = "x".repeat(SNAPSHOT_MAX_BYTES - 2);
+  expect(fitSnapshot("grok_sessions", exact, 1).snapshot?.payload).toBe(exact);
+  expect(fitSnapshot("grok_sessions", exact + "x", 1)).toEqual({ snapshot: null, warning: "grok_sessions snapshot exceeds 4 MiB" });
+});
+
+it("reports an unreadable source", () => {
+  writeFileSync(join(root, "antigravity", "analytics.json"), "{invalid");
+  expect(buildSnapshots(123).warnings).toContain("antigravity analytics snapshot is unreadable");
 });
 
 it("merges session keys and nullable numeric metrics", () => {

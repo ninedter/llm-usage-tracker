@@ -61,6 +61,27 @@ function session() {
 }
 
 describe("POST /api/ingest/v1/sync", () => {
+  it("rejects oversized content-length and actual bodies before parsing", async () => {
+    const short = request("{invalid");
+    short.headers.set("content-length", String(64 * 1024 * 1024 + 1));
+    const declared = await sync.POST(short);
+    expect(declared.status).toBe(413);
+    expect((await declared.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    const actual = await sync.POST(request("x".repeat(64 * 1024 * 1024 + 1)));
+    expect(actual.status).toBe(413);
+    expect((await actual.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+  });
+
+  it.each([
+    [[{ kind: "grok_sessions" }, { kind: "grok_sessions" }]],
+    [[{ kind: "unsupported" }]],
+    [[{ kind: "grok_sessions" }, { kind: "antigravity" }, { kind: "grok_sessions" }]],
+  ])("rejects duplicate, unsupported or excessive snapshots", async snapshots => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", snapshots });
+    expect(status).toBe(400);
+    expect(json.error.code).toBe("INVALID_INPUT");
+  });
   it("returns 503 INGEST_DISABLED when INGEST_TOKEN is unset", async () => {
     delete process.env.INGEST_TOKEN;
     const { status, json } = await post({ machine_id: "auriga-macmini" });

@@ -1,5 +1,6 @@
 import { getDb, getSyncCursor, setSyncCursor } from "@/lib/db";
 import { LOCAL_MACHINE_ID, MAX_BATCH_SIZE } from "@/lib/machine";
+import { grokHookSessionIds } from "@/lib/monitor/grok-live";
 import type { SyncCursor, SyncStream } from "@/types";
 import type { SyncAgentRow, SyncBatch, SyncDailyRow, SyncEventRow, SyncSessionRow, SyncTokenRow } from "@/lib/sync/types";
 
@@ -40,7 +41,7 @@ function lastCursor<T>(rows: Keyed<T>[]): SyncCursor | undefined {
   return last ? { seq: last._seq, rowid: last._rowid } : undefined;
 }
 
-function agentClosure(rows: Keyed<SyncAgentRow>[], parentCache: Map<string, Keyed<SyncAgentRow> | null>): Keyed<SyncAgentRow>[] {
+function agentClosure(rows: Keyed<SyncAgentRow>[], parentCache: Map<string, Keyed<SyncAgentRow> | null>, excluded: Set<string>): Keyed<SyncAgentRow>[] {
   const closed = [...rows];
   const ids = new Set(closed.map(row => row.id));
   for (let i = 0; i < closed.length; i++) {
@@ -54,7 +55,7 @@ function agentClosure(rows: Keyed<SyncAgentRow>[], parentCache: Map<string, Keye
       `).get(LOCAL_MACHINE_ID, parentId) as Keyed<SyncAgentRow> | undefined ?? null;
       parentCache.set(parentId, parent);
     }
-    if (parent) {
+    if (parent && !excluded.has(parent.session_id)) {
       closed.push(parent);
       ids.add(parent.id);
     }
@@ -68,16 +69,24 @@ export function readOutboxPage(limit = MAX_BATCH_SIZE): OutboxPage {
     throw new RangeError(`Outbox page limit must be between 1 and ${MAX_BATCH_SIZE}`);
   }
 
+  const grokIds = grokHookSessionIds();
+  const excluded = new Set<string>();
+  if (grokIds.length) {
+    const rows = getDb().prepare("SELECT id FROM sessions WHERE machine_id = ? AND provider = 'anthropic' AND id IN (SELECT value FROM json_each(?))")
+      .all(LOCAL_MACHINE_ID, JSON.stringify(grokIds)) as { id: string }[];
+    for (const row of rows) excluded.add(row.id);
+  }
+
   const sessions = readKeyed<SyncSessionRow>("sessions", limit);
   const agentCandidates = readKeyed<SyncAgentRow>("agents", limit);
   const parentCache = new Map<string, Keyed<SyncAgentRow> | null>();
-  let keptAgents = agentCandidates;
-  let agents = agentClosure(keptAgents, parentCache);
-  while (agents.length > limit && keptAgents.length > 0) {
-    keptAgents = keptAgents.slice(0, -1);
-    agents = agentClosure(keptAgents, parentCache);
+  let consumedAgents = agentCandidates;
+  let agents = agentClosure(consumedAgents.filter(row => !excluded.has(row.session_id)), parentCache, excluded);
+  while (agents.length > limit && consumedAgents.length > 0) {
+    consumedAgents = consumedAgents.slice(0, -1);
+    agents = agentClosure(consumedAgents.filter(row => !excluded.has(row.session_id)), parentCache, excluded);
   }
-  if (agentCandidates.length > 0 && keptAgents.length === 0) {
+  if (agentCandidates.length > 0 && consumedAgents.length === 0) {
     throw new RangeError("Outbox page limit cannot fit an agent with its parents");
   }
 
@@ -92,7 +101,7 @@ export function readOutboxPage(limit = MAX_BATCH_SIZE): OutboxPage {
   const daily = readKeyed<SyncDailyRow>("daily_usage", limit);
   const next: OutboxPage["next"] = {};
   const sessionCursor = lastCursor(sessions);
-  const agentCursor = lastCursor(keptAgents);
+  const agentCursor = lastCursor(consumedAgents);
   const tokenCursor = lastCursor(tokens);
   const dailyCursor = lastCursor(daily);
   if (sessionCursor) next.sessions = sessionCursor;
@@ -103,18 +112,18 @@ export function readOutboxPage(limit = MAX_BATCH_SIZE): OutboxPage {
 
   return {
     batch: {
-      sessions: sessions.map(wire),
+      sessions: sessions.filter(row => !excluded.has(row.id)).map(wire),
       agents: agents.map(wire),
-      events: events.map(row => {
+      events: events.filter(row => !excluded.has(row.session_id)).map(row => {
         const data: Partial<typeof row> = { ...row };
         delete data._id;
         return data as SyncEventRow;
       }),
-      token_usage: tokens.map(wire),
+      token_usage: tokens.filter(row => !excluded.has(row.session_id)).map(wire),
       daily_usage: daily.map(wire),
     },
     next,
-    more: sessions.length === limit || agentCandidates.length === limit || keptAgents.length < agentCandidates.length ||
+    more: sessions.length === limit || agentCandidates.length === limit || consumedAgents.length < agentCandidates.length ||
       events.length === limit || tokens.length === limit || daily.length === limit,
   };
 }

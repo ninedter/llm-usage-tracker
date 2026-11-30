@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdtempSync, rmSync } from "fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
 
@@ -12,6 +12,7 @@ beforeEach(async () => {
   process.env.LLM_DATA_DIR = dir;
   delete process.env.HUB_URL;
   delete process.env.MACHINE_ID;
+  process.env.GROK_SESSIONS_DIR = join(dir, "grok");
   vi.resetModules();
   db = await import("@/lib/db");
   outbox = await import("@/lib/sync/outbox");
@@ -22,6 +23,7 @@ afterEach(() => {
   delete process.env.LLM_DATA_DIR;
   delete process.env.HUB_URL;
   delete process.env.MACHINE_ID;
+  delete process.env.GROK_SESSIONS_DIR;
   rmSync(dir, { recursive: true, force: true });
 });
 
@@ -38,6 +40,29 @@ function event(sourceId: string | null, machineId = "local") {
 }
 
 describe("collector outbox", () => {
+  it("skips Grok hook copies across pages while advancing every cursor", () => {
+    const grokDir = join(dir, "grok", "project", "grok-hook");
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(join(grokDir, "events.jsonl"), "{}\n");
+    db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES (?, 'anthropic', 1, 1)").run("grok-hook");
+    db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES (?, 'anthropic', 1, 1)").run("claude");
+    for (const id of ["grok-hook", "claude"]) {
+      db.getDb().prepare("INSERT INTO agents (id, session_id, started_at, created_at) VALUES (?, ?, 1, 1)").run(`${id}-agent`, id);
+      db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES (?, ?, ?, 'tool_call', 1, 1)").run(`${id}-agent`, id, `${id}-event`);
+      db.getDb().prepare("INSERT INTO token_usage (session_id, model, provider, updated_at) VALUES (?, 'model', 'anthropic', 1)").run(id);
+    }
+    const seen = { sessions: [] as string[], agents: [] as string[], events: [] as string[], tokens: [] as string[] };
+    for (let i = 0; i < 3; i++) {
+      const page = outbox.readOutboxPage(1);
+      seen.sessions.push(...(page.batch.sessions ?? []).map(row => row.id));
+      seen.agents.push(...(page.batch.agents ?? []).map(row => row.id));
+      seen.events.push(...(page.batch.events ?? []).map(row => row.source_id));
+      seen.tokens.push(...(page.batch.token_usage ?? []).map(row => row.session_id));
+      outbox.commitOutboxPage(page);
+    }
+    expect(seen).toEqual({ sessions: ["claude"], agents: ["claude-agent"], events: ["claude-event"], tokens: ["claude"] });
+    expect(outbox.readOutboxPage(1).more).toBe(false);
+  });
   it("pages a 1,200-row sync_seq=0 backfill in three pages", () => {
     session("s");
     const insert = db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', ?, 1)");

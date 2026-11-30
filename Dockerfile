@@ -22,6 +22,7 @@ ENV NODE_ENV=production \
     HOSTNAME=0.0.0.0 \
     PORT=3000 \
     LLM_DATA_DIR=/data \
+    TZ=Asia/Phnom_Penh \
     CODEX_HOME=/codex \
     CLAUDE_PROJECTS_DIR=/claude-projects \
     GROK_BOT_CACHE_DIR=/grok-cache

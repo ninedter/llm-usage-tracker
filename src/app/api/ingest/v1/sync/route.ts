@@ -7,6 +7,7 @@ import type { SyncBatch, SyncResponse } from "@/lib/sync/types";
 import type { ApiResponse } from "@/types";
 
 const streams = ["sessions", "agents", "events", "token_usage", "daily_usage", "snapshots"] as const;
+const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 
 function fail(status: number, code: string, message: string): NextResponse<ApiResponse<SyncResponse>> {
   return NextResponse.json({ success: false, error: { code, message } }, { status });
@@ -17,9 +18,28 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<S
   const authFailure = checkIngestAuth(req);
   if (authFailure) return authFailure;
 
+  const declared = req.headers.get("content-length");
+  if (declared !== null && Number(declared) > MAX_REQUEST_BYTES) {
+    return fail(413, "PAYLOAD_TOO_LARGE", "Sync body exceeds 64 MiB");
+  }
+
   let body: unknown;
   try {
-    body = await req.json();
+    const reader = req.body?.getReader();
+    if (!reader) return fail(400, "INVALID_INPUT", "Body must be JSON");
+    const chunks: Uint8Array[] = [];
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      bytes += value.byteLength;
+      if (bytes > MAX_REQUEST_BYTES) {
+        void reader.cancel().catch(() => {});
+        return fail(413, "PAYLOAD_TOO_LARGE", "Sync body exceeds 64 MiB");
+      }
+      chunks.push(value);
+    }
+    body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
   } catch {
     return fail(400, "INVALID_INPUT", "Body must be JSON");
   }
@@ -40,6 +60,13 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<S
     }
     if (payload[stream].length > MAX_BATCH_SIZE) {
       return fail(400, "BATCH_TOO_LARGE", `${stream} must contain at most ${MAX_BATCH_SIZE} entries`);
+    }
+  }
+  if (Array.isArray(payload.snapshots)) {
+    if (payload.snapshots.length > 2) return fail(400, "INVALID_INPUT", "snapshots must contain at most 2 entries");
+    const kinds = payload.snapshots.map(row => row && typeof row === "object" && !Array.isArray(row) ? row.kind : null);
+    if (kinds.some(kind => kind !== "grok_sessions" && kind !== "antigravity") || new Set(kinds).size !== kinds.length) {
+      return fail(400, "INVALID_INPUT", "snapshots must have unique supported kinds");
     }
   }
 

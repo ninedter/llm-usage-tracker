@@ -175,16 +175,16 @@ docker compose up -d --build
 
 | Env var | Default | Purpose |
 |---------|---------|---------|
-| `INGEST_TOKEN` | *(unset)* | Shared bearer token for `/api/ingest/v1`. **Unset means every ingest is refused with 503** — a hub on a tailnet must never accept anonymous writes. |
-| `NEXT_PUBLIC_HUB_URL` | `http://henrys-mac-mini:3789` | Where edge machines post. Env-only: no hostname is hardcoded in the app. |
-| `TZ` | `Asia/Phnom_Penh` | Set this in `.env.local` to the collector host’s IANA timezone (for example, `Asia/Taipei`) so Docker groups session activity and Antigravity’s daily snapshots on the same calendar. |
+| `INGEST_TOKEN` | *(unset)* | Shared bearer token for `/api/ingest/v1` and `/api/ingest/v1/sync`. **Unset means every ingest is refused with 503** — a hub on a tailnet must never accept anonymous writes. |
+| `NEXT_PUBLIC_HUB_URL` | `http://henrys-mac-mini:3789` | Hub URL displayed in Settings. Set it in `.env.local` to override the app default at runtime. |
+| `TZ` | `Asia/Phnom_Penh` (image default) | Set this in `.env.local` to the collector host’s IANA timezone (for example, `Asia/Taipei`) so Docker groups session activity and Antigravity’s daily snapshots on the same calendar. Compose passes `.env.local` through `env_file`; its values override the image default. |
 | `CLAUDE_USAGE_WINDOW` | `auto` | Set `weekly` for a weekly/model-only Claude display. Session metrics remain available in the API. Read from `.env.local` in Docker. |
 | `CLAUDE_CODE_USER_AGENT` | `claude-code/2.0.32` | `User-Agent` sent with the Claude Code OAuth usage request. Override if Anthropic starts rejecting the default. |
 | `CLAUDE_WEB_USER_AGENT` | recent desktop Chrome UA | `User-Agent` sent with claude.ai session-key requests (usage, prepaid balance). Override if claude.ai starts rejecting it. |
 
 The two `*_USER_AGENT` variables are optional and read at request time. Docker loads them from `.env.local` via `env_file`.
 
-The UI and administrative APIs have no general login or authorization layer. Keep the hub on a controlled local network or behind an authenticated access proxy; the ingest bearer token protects only `/api/ingest/v1`. Runtime `.env.local`, encrypted credentials, databases and private deployment overrides are excluded from Git and Docker build context.
+The UI and administrative APIs have no general login or authorization layer. Keep the hub on a controlled local network or behind an authenticated access proxy; the ingest bearer token protects `/api/ingest/v1` and `/api/ingest/v1/sync`. Runtime `.env.local`, encrypted credentials, databases and private deployment overrides are excluded from Git and Docker build context.
 
 Auth v1 is a shared bearer token over plain HTTP on the tailnet — Tailscale provides the transport security. No mTLS, and SQLite stays the single-writer store; a multi-replica VPS deployment would need Postgres instead.
 
@@ -420,7 +420,7 @@ llm-usage-tracker/
 │   └── types/
 ├── docs/screenshots/            # README images
 ├── Dockerfile                   # multi-stage; standalone output; HEALTHCHECK /api/live
-├── docker-compose.yml           # :3789, named volume, TZ/INGEST_TOKEN/NEXT_PUBLIC_HUB_URL passthrough
+├── docker-compose.yml           # :3789, named volume, .env.local runtime passthrough
 ├── docker-compose.local-watchers.yml # overlay: also watch this host's ~/.codex + ~/.claude/projects
 └── package.json                 # scripts + deps
 ```

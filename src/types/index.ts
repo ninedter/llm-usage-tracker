@@ -299,6 +299,17 @@ export interface MachineSummary {
 
 export type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage";
 export type SnapshotKind = "grok_sessions" | "antigravity";
+export interface CollectorStatus {
+  hub_url: string;
+  machine_id: string;
+  state: "ok" | "syncing" | "backoff" | "halted";
+  interval_minutes: number;
+  last_success_at: number | null;
+  next_sync_at: number | null;
+  last_error: string | null;
+  rejected_total: number;
+  snapshot_warnings: string[];
+}
 
 export interface SyncCursor {
   seq: number;
@@ -317,7 +328,7 @@ export interface StoredSnapshot {
 // GET /api/hub-info — runtime config the browser can't read from the bundle.
 export interface HubInfo {
   hub_url: string;
-  collector: import("@/lib/sync/forwarder").CollectorStatus | null;
+  collector: CollectorStatus | null;
 }
 
 // Result of one POST /api/ingest/v1 batch.

@@ -1,18 +1,10 @@
 import { getSyncIntervalMinutes, setSyncIntervalMinutes, SYNC_INTERVAL_PRESETS } from "@/lib/db";
 import { commitOutboxPage, isCollectorMode, readOutboxPage } from "@/lib/sync/outbox";
 import { buildSnapshots, SnapshotTracker } from "@/lib/sync/snapshots";
+import { MAX_BATCH_SIZE } from "@/lib/machine";
 import type { SyncResponse } from "@/lib/sync/types";
-
-export interface CollectorStatus {
-  hub_url: string;
-  machine_id: string;
-  state: "ok" | "syncing" | "backoff" | "halted";
-  interval_minutes: number;
-  last_success_at: number | null;
-  next_sync_at: number | null;
-  last_error: string | null;
-  rejected_total: number;
-}
+import type { CollectorStatus } from "@/types";
+export type { CollectorStatus } from "@/types";
 
 interface ForwarderOptions {
   fetchImpl?: typeof fetch;
@@ -51,7 +43,7 @@ function currentStatus(): CollectorStatus {
       interval_minutes: getSyncIntervalMinutes("collector_interval_minutes"),
       last_success_at: null, next_sync_at: null,
       last_error: process.env.INGEST_TOKEN ? null : "INGEST_TOKEN is not set",
-      rejected_total: 0,
+      rejected_total: 0, snapshot_warnings: [],
     };
   }
   return status;
@@ -106,10 +98,13 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
   current.last_error = null;
   cancelTimer();
   let sentRows = false;
+  let pageLimit = MAX_BATCH_SIZE;
+  const built = buildSnapshots(now());
+  current.snapshot_warnings = built.warnings;
   for (;;) {
-    const page = readOutboxPage();
+    const page = readOutboxPage(pageLimit);
     const requestTime = now();
-    const snapshots = buildSnapshots(requestTime).filter(snapshot => tracker.due(snapshot, requestTime));
+    const snapshots = built.snapshots.filter(snapshot => tracker.due(snapshot, requestTime));
     sentRows ||= Object.values(page.batch).some(rows => rows.length > 0) || snapshots.length > 0;
     let response: Response;
     try {
@@ -129,6 +124,11 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
       log(current.last_error);
       return "halted";
     }
+    if (response.status === 413) {
+      if (pageLimit === 1) return backoff("hub rejected a one-row sync page as too large");
+      pageLimit = Math.max(1, Math.floor(pageLimit / 2));
+      continue;
+    }
     if (!response.ok) return backoff(`hub returned HTTP ${response.status}`);
 
     let data: unknown;
@@ -141,6 +141,7 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
     if (!validResponse(data)) return backoff("hub returned an invalid sync response");
 
     commitOutboxPage(page);
+    pageLimit = MAX_BATCH_SIZE;
     for (const snapshot of snapshots) tracker.acked(snapshot, now());
     for (const rejected of data.rejected) {
       current.rejected_total++;

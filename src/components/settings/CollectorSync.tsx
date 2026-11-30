@@ -73,6 +73,7 @@ export function CollectorSync({ collector, onRefresh }: { collector: CollectorSt
         <dt>Rejected rows</dt><dd>{collector.rejected_total}</dd>
       </dl>
       {collector.last_error && <p role="alert" className="mt-3 text-xs text-amber-600 dark:text-amber-400">{collector.last_error}</p>}
+      {collector.snapshot_warnings.length > 0 && <div role="alert" className="mt-3 text-xs text-amber-600 dark:text-amber-400"><p>Snapshot warnings</p><ul className="list-disc pl-4">{collector.snapshot_warnings.map(warning => <li key={warning}>{warning}</li>)}</ul></div>}
       {actionError && <p role="alert" className="mt-3 text-xs text-amber-600 dark:text-amber-400">{actionError}</p>}
       <button type="button" disabled={busy} onClick={syncNow} className="mt-4 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-50">
         {busy ? "Syncing…" : "Sync now"}

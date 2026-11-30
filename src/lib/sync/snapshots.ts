@@ -10,26 +10,35 @@ import { SNAPSHOT_MAX_BYTES, type SyncSnapshot } from "./types";
 
 const HOUR_MS = 3_600_000;
 
-function attempt<T>(read: () => T): T | null {
-  try { return read(); } catch { return null; }
+function attempt<T>(read: () => T, label: string, warnings: string[]): T | null {
+  try { return read(); } catch { warnings.push(`${label} snapshot is unreadable`); return null; }
 }
 
-/** Collect only sanitized file-reader output; absent or failed sources send nothing. */
-export function buildSnapshots(now = Date.now()): SyncSnapshot[] {
+export function fitSnapshot(kind: SnapshotKind, payload: unknown, now: number): { snapshot: SyncSnapshot | null; warning: string | null } {
+  try {
+    const serialized = JSON.stringify(payload);
+    if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") <= SNAPSHOT_MAX_BYTES) {
+      return { snapshot: { kind, generated_at: now, payload }, warning: null };
+    }
+    return { snapshot: null, warning: serialized === undefined ? `${kind} snapshot is unreadable` : `${kind} snapshot exceeds 4 MiB` };
+  } catch { return { snapshot: null, warning: `${kind} snapshot is unreadable` }; }
+}
+
+/** Collect only sanitized file-reader output; absent sources send nothing. */
+export function buildSnapshots(now = Date.now()): { snapshots: SyncSnapshot[]; warnings: string[] } {
   const snapshots: SyncSnapshot[] = [];
+  const warnings: string[] = [];
   const add = (kind: SnapshotKind, payload: unknown) => {
-    try {
-      if (Buffer.byteLength(JSON.stringify(payload), "utf8") <= SNAPSHOT_MAX_BYTES) {
-        snapshots.push({ kind, generated_at: now, payload });
-      }
-    } catch { /* An unserializable source is omitted. */ }
+    const result = fitSnapshot(kind, payload, now);
+    if (result.snapshot) snapshots.push(result.snapshot);
+    if (result.warning) warnings.push(result.warning);
   };
-  const grok = attempt(loadGrokSessions);
+  const grok = attempt(loadGrokSessions, "grok_sessions", warnings);
   if (grok !== null) add("grok_sessions", grok);
-  const analytics = attempt(readAntigravityAnalytics);
-  const invocations = attempt(readInvocations);
+  const analytics = attempt(readAntigravityAnalytics, "antigravity analytics", warnings);
+  const invocations = attempt(readInvocations, "antigravity invocations", warnings);
   if (analytics !== null || invocations !== null) add("antigravity", { analytics, invocations });
-  return snapshots;
+  return { snapshots, warnings };
 }
 
 /** Acknowledgements are recorded only after a successful hub sync. */

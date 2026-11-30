@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -83,6 +83,49 @@ describe("collector forwarder", () => {
     expect(db.getSyncCursor("token_usage").rowid).toBeGreaterThan(0);
   });
 
+  it("reduces a rejected page after 413 and restores the page size after success", async () => {
+    seedRows(1200);
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 413 })).mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await forwarder.runSync("manual");
+    const lengths = fetchImpl.mock.calls.map(call => JSON.parse(String(call[1]?.body)).token_usage.length);
+    expect(forwarder.getCollectorStatus()?.last_error).toBeNull();
+    expect(lengths).toEqual([500, 250, 500, 450]);
+    expect(db.getSyncCursor("token_usage").rowid).toBeGreaterThan(0);
+  });
+
+  it("backs off after a 413 on the minimum one-row page without advancing cursors", async () => {
+    seedRows(1);
+    const before = db.getSyncCursor("token_usage");
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 413 }));
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await forwarder.runSync("manual");
+    expect(fetchImpl.mock.calls.map(call => JSON.parse(String(call[1]?.body)).token_usage.length)).toEqual(Array(9).fill(1));
+    expect(forwarder.getCollectorStatus()?.state).toBe("backoff");
+    expect(db.getSyncCursor("token_usage")).toEqual(before);
+  });
+
+  it("builds snapshots once per backlog run and refreshes on the next run", async () => {
+    seedRows(600);
+    mkdirSync(process.env.GROK_SESSIONS_DIR!);
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => {
+      if (fetchImpl.mock.calls.length === 1) {
+        rmSync(process.env.GROK_SESSIONS_DIR!, { recursive: true });
+        writeFileSync(process.env.GROK_SESSIONS_DIR!, "unreadable directory");
+      }
+      return ok();
+    });
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await forwarder.runSync("manual");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    const first = fetchImpl.mock.calls.map(call => JSON.parse(String(call[1]?.body)).snapshots);
+    expect(first.map(snapshots => snapshots.length)).toEqual([1, 0]);
+    expect(forwarder.getCollectorStatus()?.snapshot_warnings).toEqual([]);
+    await forwarder.syncNow();
+    expect(fetchImpl).toHaveBeenCalledTimes(3);
+    expect(forwarder.getCollectorStatus()?.snapshot_warnings).toContain("grok_sessions snapshot is unreadable");
+  });
+
   it("shares one in-flight run across concurrent callers", async () => {
     let release!: (response: Response) => void;
     const pending = new Promise<Response>(resolve => { release = resolve; });
@@ -107,6 +150,15 @@ describe("collector forwarder", () => {
     await forwarder.syncNow();
     const bodies = fetchImpl.mock.calls.map(call => JSON.parse(String(call[1]?.body)));
     expect(bodies.map(body => body.snapshots.length)).toEqual([1, 1, 0]);
+  });
+
+  it("exposes unreadable snapshot warnings in collector status", async () => {
+    mkdirSync(process.env.ANTIGRAVITY_USAGE_DIR!);
+    writeFileSync(join(process.env.ANTIGRAVITY_USAGE_DIR!, "analytics.json"), "{invalid");
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await forwarder.runSync("manual");
+    expect(forwarder.getCollectorStatus()?.snapshot_warnings).toContain("antigravity analytics snapshot is unreadable");
   });
 
   it("schedules the next run at the interval and learns a new interval", async () => {
