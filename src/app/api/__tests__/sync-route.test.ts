@@ -1,0 +1,187 @@
+import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
+import { mkdtempSync, rmSync } from "fs";
+import { tmpdir } from "os";
+import { join } from "path";
+import { NextRequest } from "next/server";
+import { MAX_BATCH_SIZE } from "@/lib/machine";
+
+let tmpDir: string;
+let db: typeof import("@/lib/db");
+let sync: typeof import("@/app/api/ingest/v1/sync/route");
+let settings: typeof import("@/app/api/sync/settings/route");
+let machines: typeof import("@/app/api/machines/route");
+const TOKEN = "test-sync-token";
+const streams = ["sessions", "agents", "events", "token_usage", "daily_usage", "snapshots"] as const;
+
+beforeAll(async () => {
+  tmpDir = mkdtempSync(join(tmpdir(), "sync-route-test-"));
+  process.env.LLM_DATA_DIR = tmpDir;
+  process.env.INGEST_TOKEN = TOKEN;
+  db = await import("@/lib/db");
+  sync = await import("@/app/api/ingest/v1/sync/route");
+  settings = await import("@/app/api/sync/settings/route");
+  machines = await import("@/app/api/machines/route");
+});
+
+afterAll(() => {
+  delete process.env.INGEST_TOKEN;
+  rmSync(tmpDir, { recursive: true, force: true });
+});
+
+beforeEach(() => {
+  process.env.INGEST_TOKEN = TOKEN;
+  db.setSyncIntervalMinutes("sync_interval_minutes", 10);
+  const d = db.getDb();
+  for (const table of ["agent_events", "agents", "token_usage", "sessions", "daily_usage", "machine_snapshots", "machine_sync"]) {
+    d.prepare(`DELETE FROM ${table}`).run();
+  }
+});
+
+function request(body: string, token: string | null = TOKEN): NextRequest {
+  return new NextRequest("http://hub.local/api/ingest/v1/sync", {
+    method: "POST",
+    headers: {
+      "content-type": "application/json",
+      ...(token === null ? {} : { authorization: `Bearer ${token}` }),
+    },
+    body,
+  });
+}
+
+async function post(body: unknown, token: string | null = TOKEN) {
+  const res = await sync.POST(request(JSON.stringify(body), token));
+  return { status: res.status, json: await res.json() };
+}
+
+function session() {
+  return {
+    id: "session-1", status: "completed", project: "proj", cwd: "/tmp", entrypoint: "cli",
+    provider: "anthropic", started_at: 1000, ended_at: 2000, updated_at: 2000, metadata: null,
+  };
+}
+
+describe("POST /api/ingest/v1/sync", () => {
+  it("rejects oversized content-length and actual bodies before parsing", async () => {
+    const short = request("{invalid");
+    short.headers.set("content-length", String(64 * 1024 * 1024 + 1));
+    const declared = await sync.POST(short);
+    expect(declared.status).toBe(413);
+    expect((await declared.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+
+    const actual = await sync.POST(request("x".repeat(64 * 1024 * 1024 + 1)));
+    expect(actual.status).toBe(413);
+    expect((await actual.json()).error.code).toBe("PAYLOAD_TOO_LARGE");
+  });
+
+  it.each([
+    [[{ kind: "grok_sessions" }, { kind: "grok_sessions" }]],
+    [[{ kind: "unsupported" }]],
+    [[{ kind: "grok_sessions" }, { kind: "antigravity" }, { kind: "grok_sessions" }]],
+  ])("rejects duplicate, unsupported or excessive snapshots", async snapshots => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", snapshots });
+    expect(status).toBe(400);
+    expect(json.error.code).toBe("INVALID_INPUT");
+  });
+  it("returns 503 INGEST_DISABLED when INGEST_TOKEN is unset", async () => {
+    delete process.env.INGEST_TOKEN;
+    const { status, json } = await post({ machine_id: "auriga-macmini" });
+    expect(status).toBe(503);
+    expect(json.error.code).toBe("INGEST_DISABLED");
+  });
+
+  it("returns 401 UNAUTHORIZED for missing or wrong bearer tokens", async () => {
+    for (const token of [null, "wrong-token"]) {
+      const { status, json } = await post({ machine_id: "auriga-macmini" }, token);
+      expect(status).toBe(401);
+      expect(json.error.code).toBe("UNAUTHORIZED");
+    }
+  });
+
+  it.each([undefined, "bad id/../x", "local"])("returns 400 INVALID_INPUT for machine_id %s", async machine_id => {
+    const { status, json } = await post({ machine_id, sessions: [session()] });
+    expect(status).toBe(400);
+    expect(json.error.code).toBe("INVALID_INPUT");
+    expect((db.getDb().prepare("SELECT COUNT(*) n FROM sessions").get() as { n: number }).n).toBe(0);
+  });
+
+  it.each(streams)("returns 400 BATCH_TOO_LARGE for 501 %s rows", async stream => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", [stream]: Array(MAX_BATCH_SIZE + 1).fill({}) });
+    expect(status).toBe(400);
+    expect(json.error.code).toBe("BATCH_TOO_LARGE");
+    expect((await (await machines.GET()).json()).data).toEqual([]);
+  });
+
+  it("returns 400 INVALID_INPUT when the body is not JSON", async () => {
+    const res = await sync.POST(request("{bad-json"));
+    expect(res.status).toBe(400);
+    expect((await res.json()).error.code).toBe("INVALID_INPUT");
+  });
+
+  it.each(streams)("returns 400 INVALID_INPUT when %s is present but is not an array", async stream => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", [stream]: {} });
+    expect(status).toBe(400);
+    expect(json.error.code).toBe("INVALID_INPUT");
+  });
+
+  it("validates the full request before writing any stream", async () => {
+    const { status } = await post({ machine_id: "auriga-macmini", sessions: [session()], snapshots: {} });
+    expect(status).toBe(400);
+    expect((db.getDb().prepare("SELECT COUNT(*) n FROM sessions").get() as { n: number }).n).toBe(0);
+  });
+
+  it("accepts a valid batch and lists the synced machine with its label", async () => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", label: "Auriga Mac mini", sessions: [session()] });
+    expect(status).toBe(200);
+    expect(json).toEqual({ success: true, data: {
+      machine_id: "auriga-macmini",
+      accepted: { sessions: 1, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0 },
+      duplicates: 0, rejected: [], config: { sync_interval_minutes: 10 },
+    } });
+    const list = await (await machines.GET()).json();
+    expect(list.data).toMatchObject([{ id: "auriga-macmini", label: "Auriga Mac mini" }]);
+  });
+
+  it("accepts and rounds fractional session timestamps through the ingest route", async () => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [{
+      ...session(), ended_at: 1793321264273.7271, updated_at: 1793512625821.4729,
+    }] });
+    expect(status).toBe(200);
+    expect(json.data.rejected).toEqual([]);
+    expect(json.data.accepted.sessions).toBe(1);
+    expect(db.getDb().prepare("SELECT ended_at, updated_at FROM sessions WHERE machine_id = ? AND id = ?").get("auriga-macmini", "session-1"))
+      .toEqual({ ended_at: 1793321264274, updated_at: 1793512625821 });
+  });
+
+  it("lets applySyncBatch reject malformed rows while accepting valid rows", async () => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [session(), { ...session(), id: "invalid", started_at: "wrong" }] });
+    expect(status).toBe(200);
+    expect(json.data.accepted.sessions).toBe(1);
+    expect(json.data.rejected).toMatchObject([{ stream: "sessions", key: "invalid", reason: "invalid started_at" }]);
+  });
+});
+
+describe("/api/sync/settings", () => {
+  it("returns the hub interval and presets, then reflects a valid PUT in the next sync", async () => {
+    const initial = await settings.GET();
+    expect(initial.status).toBe(200);
+    expect((await initial.json()).data).toEqual({ sync_interval_minutes: 10, presets: [1, 5, 10, 15, 30, 60] });
+
+    const put = await settings.PUT(new NextRequest("http://hub.local/api/sync/settings", {
+      method: "PUT", body: JSON.stringify({ sync_interval_minutes: 30 }),
+    }));
+    expect(put.status).toBe(200);
+    expect((await put.json()).data).toEqual({ sync_interval_minutes: 30, presets: [1, 5, 10, 15, 30, 60] });
+
+    const { json } = await post({ machine_id: "auriga-macmini" });
+    expect(json.data.config.sync_interval_minutes).toBe(30);
+  });
+
+  it.each([7, "30", null, undefined])("returns 400 INVALID_INPUT for an unsupported interval %s", async value => {
+    const put = await settings.PUT(new NextRequest("http://hub.local/api/sync/settings", {
+      method: "PUT", body: JSON.stringify({ sync_interval_minutes: value }),
+    }));
+    expect(put.status).toBe(400);
+    expect((await put.json()).error.code).toBe("INVALID_INPUT");
+    expect(db.getSyncIntervalMinutes("sync_interval_minutes")).toBe(10);
+  });
+});

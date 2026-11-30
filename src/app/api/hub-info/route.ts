@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { getHubUrl } from "@/lib/hub";
+import { getCollectorStatus } from "@/lib/sync/forwarder";
 import type { ApiResponse, HubInfo } from "@/types";
 
 export const dynamic = "force-dynamic";
@@ -13,5 +14,5 @@ export const dynamic = "force-dynamic";
  * build time — Settings needs the value the *container* was started with.
  */
 export async function GET(): Promise<NextResponse<ApiResponse<HubInfo>>> {
-  return NextResponse.json({ success: true, data: { hub_url: getHubUrl() } });
+  return NextResponse.json({ success: true, data: { hub_url: getHubUrl(), collector: getCollectorStatus() } });
 }

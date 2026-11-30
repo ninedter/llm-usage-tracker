@@ -125,9 +125,9 @@ describe("machineParam (query-string serialisation)", () => {
   });
 
   it("falls back to the id when a machine reported no label", () => {
-    expect(machineDisplayName({ id: MINI, label: "Mac mini", last_seen_at: NOW })).toBe("Mac mini");
-    expect(machineDisplayName({ id: MINI, label: null, last_seen_at: NOW })).toBe(MINI);
-    expect(machineDisplayName({ id: MINI, label: "  ", last_seen_at: NOW })).toBe(MINI);
+    expect(machineDisplayName({ id: MINI, label: "Mac mini", last_seen_at: NOW, last_sync_at: null })).toBe("Mac mini");
+    expect(machineDisplayName({ id: MINI, label: null, last_seen_at: NOW, last_sync_at: null })).toBe(MINI);
+    expect(machineDisplayName({ id: MINI, label: "  ", last_seen_at: NOW, last_sync_at: null })).toBe(MINI);
   });
 });
 

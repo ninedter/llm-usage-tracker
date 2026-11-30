@@ -20,10 +20,11 @@ it("sorts all sources together before paginating and preserves unknown metrics",
   expect(first.records.map(r=>r.provider)).toEqual(["antigravity","grok"]);
   expect(first.activity.at(-1)?.sessions).toBeNull();
 });
-it("isolates an unavailable source and excludes hub-only stores for a remote machine",()=>{
+it("isolates an unavailable source while retaining machine-scoped provider rows",()=>{
   const fail=(p:SessionProvider,q:SessionQuery)=>{if(p==="grok")throw Error();return reader(p,q)};
   expect(sessionAnalysis(providers,query,0,fail).unavailable).toEqual(["grok"]);
   const remote=sessionAnalysis(providers,{...query,machine:"remote"},0,fail);
-  expect(remote.activity.map(a=>a.provider)).toEqual(["anthropic","openai"]);
-  expect(remote.recordCount).toBe(4);
+  expect(remote.activity.map(a=>a.provider)).toEqual(["anthropic","openai","grok","antigravity"]);
+  expect(remote.unavailable).toEqual(["grok"]);
+  expect(remote.recordCount).toBe(6);
 });

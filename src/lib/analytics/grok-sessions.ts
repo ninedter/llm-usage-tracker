@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { join } from "node:path";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { readBoundedSnapshot } from "@/lib/providers/antigravity-analytics";
+import { remoteGrokInputs } from "@/lib/sync/snapshots";
 import type { ActivityRange, ProviderActivityRow } from "./provider-activity";
 import {
   compareSessionRecords,
@@ -135,7 +136,7 @@ interface ModelUse {
   calls: number | null;
 }
 
-interface Turn {
+export interface Turn {
   at: number;
   /** Fresh input: Grok's inputTokens includes cachedReadTokens, which the hub keeps separate (see codex-rollout.ts). */
   input: number;
@@ -199,7 +200,7 @@ function readTurns(path: string): Turn[] {
   return turns;
 }
 
-interface ToolMarker {
+export interface ToolMarker {
   at: number;
   kind: "call" | "success" | "error" | "other";
   /** A safe tool name, or "other". */
@@ -284,7 +285,7 @@ interface ToolTotals {
   durationCount: number;
 }
 
-interface GrokScan {
+export interface GrokScan {
   activity: ProviderActivityRow;
   /** Sparse, ascending: days with a session start or a completed turn in the range. */
   days: SessionDay[];
@@ -294,12 +295,19 @@ interface GrokScan {
   tools: SessionTool[];
 }
 
-/**
- * One bounded pass over the store for `[from, to)`. Returns null when the
- * store doesn't exist. Throws a sanitized error when the store itself can't
- * be read in full.
- */
-function scanGrok(range: ActivityRange): GrokScan | null {
+/** Digested, structural data only. Null turns/tools mean an unreadable relevant file. */
+export interface GrokSessionInput {
+  machine: string;
+  key: string;
+  startedAt: number | null;
+  lastActivityAt: number | null;
+  headless: boolean;
+  turns: Turn[] | null;
+  tools: ToolMarker[] | null;
+}
+
+/** One bounded filesystem pass. Missing root is distinct from an empty store. */
+export function loadGrokSessions(machine = LOCAL_MACHINE_ID): GrokSessionInput[] | null {
   const root = grokRoot();
   let projects: string[];
   try {
@@ -309,6 +317,41 @@ function scanGrok(range: ActivityRange): GrokScan | null {
     if (missing(e)) return null;
     throw new Error(e instanceof Error && e.message === TOO_MANY ? TOO_MANY : UNREADABLE);
   }
+
+  const inputs: GrokSessionInput[] = [];
+  let budget = MAX_SESSIONS;
+  for (const project of projects) {
+    let names: string[];
+    try {
+      names = subdirectories(join(root, project), budget);
+    } catch (e) {
+      if (missing(e)) continue; // removed while scanning
+      throw new Error(e instanceof Error && e.message === TOO_MANY ? TOO_MANY : UNREADABLE);
+    }
+    budget -= names.length;
+    for (const name of names) {
+      const dir = join(root, project, name);
+      const summary = record(attempt(() => json(join(dir, "summary.json"), MAX_SUMMARY_BYTES)));
+      const usagePath = join(dir, "usage.json");
+      const eventsPath = join(dir, "events.jsonl");
+      const lastActivityAt = latest(
+        time(summary?.updated_at), time(summary?.last_active_at),
+        attempt(() => modified(usagePath)), attempt(() => modified(eventsPath)),
+      );
+      inputs.push({
+        machine, key: `grok:session:${digest(`${project}\0${name}`)}`,
+        startedAt: time(summary?.created_at), lastActivityAt,
+        headless: summary?.session_kind === "headless",
+        turns: attempt(() => readTurns(usagePath)),
+        tools: attempt(() => readToolMarkers(eventsPath)),
+      });
+    }
+  }
+  return inputs;
+}
+
+/** Compute the same range totals from structural inputs, without filesystem access. */
+export function scanGrokInputs(inputs: GrokSessionInput[], range: ActivityRange): GrokScan {
 
   // null once any relevant session makes the metric unknown.
   let sessions: number | null = 0;
@@ -328,123 +371,104 @@ function scanGrok(range: ActivityRange): GrokScan | null {
     if (!bucket) days.set(key, (bucket = { input: 0, output: 0, sessions: 0 }));
     return bucket;
   };
-  let budget = MAX_SESSIONS;
+  for (const sessionInput of inputs) {
+    const created = sessionInput.startedAt;
+    const last = sessionInput.lastActivityAt;
+    if ((last !== null && last < range.from) || (created !== null && created >= range.to)) continue;
 
-  for (const project of projects) {
-    let names: string[];
-    try {
-      names = subdirectories(join(root, project), budget);
-    } catch (e) {
-      if (missing(e)) continue; // removed while scanning
-      throw new Error(e instanceof Error && e.message === TOO_MANY ? TOO_MANY : UNREADABLE);
+    const startsHere = created !== null && inRange(created);
+    if (created === null) sessions = null;
+    else if (startsHere) {
+      if (sessions !== null) sessions++;
+      day(created).sessions++;
     }
-    budget -= names.length;
-    for (const name of names) {
-      const dir = join(root, project, name);
-      const summary = record(attempt(() => json(join(dir, "summary.json"), MAX_SUMMARY_BYTES)));
-      const created = time(summary?.created_at);
-      const usagePath = join(dir, "usage.json");
-      const eventsPath = join(dir, "events.jsonl");
-      const usageModified = attempt(() => modified(usagePath));
-      const eventsModified = attempt(() => modified(eventsPath));
-      // File mtimes bound the last write without reading any content.
-      const last = latest(time(summary?.updated_at), time(summary?.last_active_at), usageModified, eventsModified);
-      if ((last !== null && last < range.from) || (created !== null && created >= range.to)) continue;
+    let firstSeen: number | null = null;
+    const seen = (at: number) => { if (firstSeen === null || at < firstSeen) firstSeen = at; };
 
-      const startsHere = created !== null && inRange(created);
-      if (created === null) sessions = null;
-      else if (startsHere) {
-        if (sessions !== null) sessions++;
-        day(created).sessions++;
+    // Tokens: completed turns that ended in the range.
+    const turns = sessionInput.turns;
+    let sessionIn: number | null = turns ? 0 : null;
+    let sessionOut: number | null = turns ? 0 : null;
+    let turnsInRange = 0;
+    const sessionModels = new Map<string, number>();
+    for (const turn of turns ?? []) {
+      if (!inRange(turn.at)) continue;
+      turnsInRange++;
+      seen(turn.at);
+      sessionIn! += turn.input;
+      sessionOut! += turn.output;
+      const bucket = day(turn.at);
+      bucket.input += turn.input;
+      bucket.output += turn.output;
+      const turnDay = localDay(turn.at);
+      for (const use of turn.models) {
+        const totals = models.get(use.model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0, daily: new Map() };
+        totals.input += use.input;
+        totals.output += use.output;
+        const modelDay = totals.daily.get(turnDay) ?? { input: 0, output: 0 };
+        modelDay.input += use.input;
+        modelDay.output += use.output;
+        totals.daily.set(turnDay, modelDay);
+        totals.cacheRead += use.cacheRead;
+        totals.cacheWrite = totals.cacheWrite === null || use.cacheWrite === null ? null : totals.cacheWrite + use.cacheWrite;
+        totals.calls = totals.calls === null || use.calls === null ? null : totals.calls + use.calls;
+        models.set(use.model, totals);
+        sessionModels.set(use.model, (sessionModels.get(use.model) ?? 0) + use.input + use.output);
       }
-      let firstSeen: number | null = null;
-      const seen = (at: number) => { if (firstSeen === null || at < firstSeen) firstSeen = at; };
-
-      // Tokens: completed turns that ended in the range.
-      const turns = attempt(() => readTurns(usagePath));
-      let sessionIn: number | null = turns ? 0 : null;
-      let sessionOut: number | null = turns ? 0 : null;
-      let turnsInRange = 0;
-      const sessionModels = new Map<string, number>();
-      for (const turn of turns ?? []) {
-        if (!inRange(turn.at)) continue;
-        turnsInRange++;
-        seen(turn.at);
-        sessionIn! += turn.input;
-        sessionOut! += turn.output;
-        const bucket = day(turn.at);
-        bucket.input += turn.input;
-        bucket.output += turn.output;
-        const turnDay = localDay(turn.at);
-        for (const use of turn.models) {
-          const totals = models.get(use.model) ?? { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, calls: 0, daily: new Map() };
-          totals.input += use.input;
-          totals.output += use.output;
-          const modelDay = totals.daily.get(turnDay) ?? { input: 0, output: 0 };
-          modelDay.input += use.input;
-          modelDay.output += use.output;
-          totals.daily.set(turnDay, modelDay);
-          totals.cacheRead += use.cacheRead;
-          totals.cacheWrite = totals.cacheWrite === null || use.cacheWrite === null ? null : totals.cacheWrite + use.cacheWrite;
-          totals.calls = totals.calls === null || use.calls === null ? null : totals.calls + use.calls;
-          models.set(use.model, totals);
-          sessionModels.set(use.model, (sessionModels.get(use.model) ?? 0) + use.input + use.output);
-        }
-      }
-      if (sessionIn === null || sessionOut === null) input = output = null;
-      else if (input !== null && output !== null) {
-        input += sessionIn;
-        output += sessionOut;
-      }
-
-      // Tools: calls started and outcomes recorded in the range.
-      const markers = attempt(() => readToolMarkers(eventsPath));
-      let sessionCalls: number | null = markers ? 0 : null;
-      let markersInRange = 0;
-      for (const marker of markers ?? []) {
-        if (!inRange(marker.at)) continue;
-        markersInRange++;
-        seen(marker.at);
-        const tool = tools.get(marker.name) ?? { calls: 0, success: 0, failed: 0, durationSum: 0, durationCount: 0 };
-        tools.set(marker.name, tool);
-        if (marker.kind === "call") {
-          sessionCalls!++;
-          tool.calls++;
-          continue;
-        }
-        if (marker.durationMs !== null) {
-          tool.durationSum += marker.durationMs;
-          tool.durationCount++;
-        }
-        if (marker.kind === "success") { results++; tool.success++; }
-        else if (marker.kind === "error") { results++; failures++; tool.failed++; }
-      }
-      if (sessionCalls === null) calls = null;
-      else if (calls !== null) calls += sessionCalls;
-
-      if (!startsHere && turnsInRange === 0 && markersInRange === 0) continue;
-      const headless = summary?.session_kind === "headless";
-      const detail = [
-        headless ? "Headless" : null,
-        created === null ? "Start time not recorded" : created < range.from ? "Started before this range" : null,
-        turnsInRange ? `${plural(turnsInRange, "completed turn")} in range` : null,
-      ].filter(Boolean).join(" · ");
-      records.push({
-        key: `grok:session:${digest(`${project}\0${name}`)}`,
-        // Inside the date filter: the start when it is in range, otherwise the
-        // first in-range activity, so older sessions interleave by when they were active.
-        at: startsHere ? created! : firstSeen ?? range.from,
-        kind: headless ? "headless_session" : "session",
-        label: topModel(sessionModels) ?? "Grok session",
-        input: sessionIn,
-        output: sessionOut,
-        durationMs: null,
-        tools: sessionCalls,
-        status: null,
-        machine: LOCAL_MACHINE_ID,
-        detail: detail || undefined,
-      });
     }
+    if (sessionIn === null || sessionOut === null) input = output = null;
+    else if (input !== null && output !== null) {
+      input += sessionIn;
+      output += sessionOut;
+    }
+
+    // Tools: calls started and outcomes recorded in the range.
+    const markers = sessionInput.tools;
+    let sessionCalls: number | null = markers ? 0 : null;
+    let markersInRange = 0;
+    for (const marker of markers ?? []) {
+      if (!inRange(marker.at)) continue;
+      markersInRange++;
+      seen(marker.at);
+      const tool = tools.get(marker.name) ?? { calls: 0, success: 0, failed: 0, durationSum: 0, durationCount: 0 };
+      tools.set(marker.name, tool);
+      if (marker.kind === "call") {
+        sessionCalls!++;
+        tool.calls++;
+        continue;
+      }
+      if (marker.durationMs !== null) {
+        tool.durationSum += marker.durationMs;
+        tool.durationCount++;
+      }
+      if (marker.kind === "success") { results++; tool.success++; }
+      else if (marker.kind === "error") { results++; failures++; tool.failed++; }
+    }
+    if (sessionCalls === null) calls = null;
+    else if (calls !== null) calls += sessionCalls;
+
+    if (!startsHere && turnsInRange === 0 && markersInRange === 0) continue;
+    const headless = sessionInput.headless;
+    const detail = [
+      headless ? "Headless" : null,
+      created === null ? "Start time not recorded" : created < range.from ? "Started before this range" : null,
+      turnsInRange ? `${plural(turnsInRange, "completed turn")} in range` : null,
+    ].filter(Boolean).join(" · ");
+    records.push({
+      key: sessionInput.key,
+      // Inside the date filter: the start when it is in range, otherwise the
+      // first in-range activity, so older sessions interleave by when they were active.
+      at: startsHere ? created! : firstSeen ?? range.from,
+      kind: headless ? "headless_session" : "session",
+      label: topModel(sessionModels) ?? "Grok session",
+      input: sessionIn,
+      output: sessionOut,
+      durationMs: null,
+      tools: sessionCalls,
+      status: null,
+      machine: sessionInput.machine,
+      detail: detail || undefined,
+    });
   }
 
   const tokensKnown = input !== null;
@@ -511,7 +535,12 @@ function scanGrok(range: ActivityRange): GrokScan | null {
  * the store itself can't be read in full.
  */
 export function readGrokActivity(range: ActivityRange): ProviderActivityRow {
-  return scanGrok(range)?.activity ?? emptyRow();
+  const inputs = loadGrokSessions();
+  return inputs === null ? emptyRow() : readGrokActivityFrom(inputs, range);
+}
+
+export function readGrokActivityFrom(inputs: GrokSessionInput[], range: ActivityRange): ProviderActivityRow {
+  return scanGrokInputs(inputs, range).activity;
 }
 
 /**
@@ -522,13 +551,19 @@ export function readGrokActivity(range: ActivityRange): ProviderActivityRow {
  * - tools: per-tool calls and outcomes;
  * - insights and models: days and models.
  *
- * The store lives on the hub host, so another machine gets an empty source.
+ * Local files and stored collector snapshots share one bounded compute pass.
  */
 export function readGrokSessionSource(query: SessionQuery): SessionSource {
   const source = emptySessionSource("grok");
-  if (query.machine && query.machine !== LOCAL_MACHINE_ID) return source;
-  const scan = scanGrok({ from: query.from, to: query.to });
-  if (!scan) return source;
+  const local = !query.machine || query.machine === LOCAL_MACHINE_ID ? attempt(loadGrokSessions) : null;
+  const remote = query.machine === LOCAL_MACHINE_ID ? [] : remoteGrokInputs(query.machine);
+  return local !== null || remote.length ? readGrokSessionSourceFrom([...(local ?? []), ...remote], query) : source;
+}
+
+export function readGrokSessionSourceFrom(inputs: GrokSessionInput[], query: SessionQuery): SessionSource {
+  const source = emptySessionSource("grok");
+  const scoped = query.machine ? inputs.filter((input) => input.machine === query.machine) : inputs;
+  const scan = scanGrokInputs(scoped, { from: query.from, to: query.to });
   source.activity = scan.activity;
   const successful = scan.tools.reduce((sum, tool) => sum + (tool.success ?? 0), 0);
   const failed = scan.tools.reduce((sum, tool) => sum + (tool.failed ?? 0), 0);

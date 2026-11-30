@@ -6,23 +6,15 @@ services:
     restart: unless-stopped
     ports:
       - "3789:3000"
-    environment:
-      # Match the host timezone — SQLite 'localtime' day bucketing must agree
-      # with the user's calendar or sessions land on the wrong day
-      TZ: ${TZ:-Asia/Phnom_Penh}
-      # Shared bearer token for POST /api/ingest/v1. Unset/empty means the hub
-      # refuses every ingest with 503 rather than accepting anonymous writes —
-      # so a hub deployment MUST set this in .env.local:
-      #   echo "INGEST_TOKEN=$(openssl rand -hex 32)" >> .env.local
-      INGEST_TOKEN: ${INGEST_TOKEN:-}
-      # Where edge machines post their batches. Env-only by design: no hostname
-      # is hardcoded in TypeScript. Note that NEXT_PUBLIC_* is inlined at build
-      # time by Next.js, so browser code that reads it needs a rebuild — today
-      # only edge agents and docs consume this value.
-      NEXT_PUBLIC_HUB_URL: ${NEXT_PUBLIC_HUB_URL:-http://henrys-mac-mini:3789}
+    # Set TZ and the shared INGEST_TOKEN in .env.local. The image defaults TZ
+    # to Asia/Phnom_Penh; env_file overrides it for local day bucketing.
+    # An absent token makes both ingest routes refuse writes with 503.
+    # NEXT_PUBLIC_HUB_URL can also be set in .env.local for the hub display;
+    # the server reads it at request time.
     # CLAUDE_USAGE_WINDOW=weekly in .env.local selects the Ultra display.
-    # Provides ENCRYPTION_KEY and INGEST_TOKEN — the standalone server doesn't
-    # load dotenv files, and without a stable key the stored credentials can't
+    # Provides ENCRYPTION_KEY, INGEST_TOKEN and optional runtime overrides.
+    # The standalone server doesn't load dotenv files; without a stable key,
+    # the stored credentials can't
     # be decrypted
     env_file:
       - .env.local

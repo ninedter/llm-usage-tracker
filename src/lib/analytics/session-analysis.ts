@@ -1,4 +1,3 @@
-import { LOCAL_MACHINE_ID } from "../machine";
 import { readDbSessionSource } from "./db-session-source";
 import { readGrokSessionSource } from "./grok-sessions";
 import { readAntigravitySessionSource } from "./antigravity-session-source";
@@ -14,7 +13,6 @@ const readSource: Reader = (provider, query) => {
 export function sessionAnalysis(providers: SessionProvider[], query: SessionQuery, offset: number, reader: Reader = readSource): SessionAnalysisData {
   const data: SessionAnalysisData = { activity: [], days: [], models: [], tools: [], records: [], recordCount: 0, unavailable: [] };
   for (const provider of providers) {
-    if (query.machine && query.machine !== LOCAL_MACHINE_ID && (provider === "grok" || provider === "antigravity")) continue;
     let source: SessionSource;
     try {
       source = reader(provider, { ...query, limit: query.limit + offset });

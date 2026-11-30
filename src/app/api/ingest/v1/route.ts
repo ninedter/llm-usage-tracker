@@ -1,19 +1,11 @@
 import { NextRequest, NextResponse } from "next/server";
-import { timingSafeEqual } from "crypto";
 import { maybeRollupDaily, processMonitorEvent, validateEventInput, type MonitorEventInput } from "@/lib/monitor-ingest";
 import { MAX_BATCH_SIZE, normalizeMachineId, normalizeMachineLabel } from "@/lib/machine";
+import { checkIngestAuth } from "@/lib/ingest-auth";
 import type { ApiResponse, IngestResult } from "@/types";
 
 function fail(status: number, code: string, message: string): NextResponse<ApiResponse<IngestResult>> {
   return NextResponse.json({ success: false, error: { code, message } }, { status });
-}
-
-function tokensMatch(presented: string, expected: string): boolean {
-  const a = Buffer.from(presented);
-  const b = Buffer.from(expected);
-  // timingSafeEqual throws on a length mismatch, and the length itself is not
-  // a secret worth protecting here.
-  return a.length === b.length && timingSafeEqual(a, b);
 }
 
 /**
@@ -25,16 +17,8 @@ function tokensMatch(presented: string, expected: string): boolean {
  * without configuration.
  */
 export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<IngestResult>>> {
-  const expected = process.env.INGEST_TOKEN?.trim();
-  if (!expected) {
-    return fail(503, "INGEST_DISABLED", "Ingest is not configured: set INGEST_TOKEN on the hub");
-  }
-
-  const header = req.headers.get("authorization") || "";
-  const presented = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
-  if (!presented || !tokensMatch(presented, expected)) {
-    return fail(401, "UNAUTHORIZED", "Missing or invalid ingest token");
-  }
+  const authFailure = checkIngestAuth(req);
+  if (authFailure) return authFailure;
 
   let body: unknown;
   try {

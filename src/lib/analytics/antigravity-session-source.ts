@@ -3,6 +3,7 @@ import { readAntigravityAnalytics, type AntigravityAnalytics } from "@/lib/provi
 import { readInvocations, type AntigravityInvocation } from "@/lib/providers/antigravity-invocations";
 import { invocationTiming } from "@/lib/usage/antigravity";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import { mergeSessionSources, remoteAntigravity } from "@/lib/sync/snapshots";
 import { antigravityActivity } from "./provider-activity";
 import {
   compareSessionRecords,
@@ -23,8 +24,7 @@ import {
  * - invocations.json (hooks/antigravity-invocation.py): the latest 100 timed
  *   model calls.
  *
- * Everything lives on the hub host, so it belongs to the local machine; a
- * query for another machine gets an empty source.
+ * Local files and stored collector snapshots are scoped by machine.
  *
  * Range semantics, all on [from, to):
  * - A daily bucket counts when its whole local day is inside the range (its
@@ -146,7 +146,7 @@ function plural(n: number, word: string): string {
 }
 
 /** Timed model calls and recorded conversation days. Distinct kinds, no invented starts or durations. */
-function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | null, calls: AntigravityInvocation[]): SessionRecord[] {
+function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | null, calls: AntigravityInvocation[], machine: string): SessionRecord[] {
   const records: SessionRecord[] = [];
   // Identical calls (same completion, duration and model) get distinct keys by occurrence.
   const seen = new Map<string, number>();
@@ -158,7 +158,7 @@ function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | n
       key: callKey(call, occurrence), at: Date.parse(call.completedAt), kind: "model_call",
       label: call.model ?? "Model call (model not reported)",
       input: null, output: null, durationMs: call.durationMs, tools: null, status: "completed",
-      machine: LOCAL_MACHINE_ID, detail: "Timed between Antigravity's before-call and after-call hooks",
+      machine, detail: "Timed between Antigravity's before-call and after-call hooks",
     });
   }
   for (const bucket of analytics?.history?.daily ?? []) {
@@ -171,32 +171,74 @@ function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | n
       key: `antigravity:conversations:${bucket.date}`, at: dayStart(bucket.date), kind: "conversation_day",
       label: `${plural(bucket.activeConversations, "conversation")} active on ${bucket.date}`,
       input: null, output: null, durationMs: null, tools: null, status: null,
-      machine: LOCAL_MACHINE_ID, detail: steps || undefined,
+      machine, detail: steps || undefined,
     });
   }
   return records;
 }
 
 export function readAntigravitySessionSource(query: SessionQuery): SessionSource {
+  const needsCalls = query.tab === "insights" || query.tab === "models" || query.tab === "sessions";
+  const sources: SessionSource[] = [];
+  const combinedModels = new Map<string, number>();
+  const combinedCalls: AntigravityInvocation[] = [];
+  const include = (analytics: AntigravityAnalytics | null, calls: AntigravityInvocation[] | null, machine: string) => {
+    try {
+      const source = readAntigravitySessionSourceFrom(analytics, calls, query, machine);
+      antigravityActivity({ from: query.from, to: query.to }, analytics, combinedModels);
+      sources.push(source);
+      if (calls) combinedCalls.push(...inPeriod(calls, query));
+    } catch { /* One bad machine must not hide other machines. */ }
+  };
+  if (!query.machine || query.machine === LOCAL_MACHINE_ID) {
+    const analytics = attempt(readAntigravityAnalytics);
+    const calls = needsCalls ? attempt(readInvocations) : null;
+    if (analytics !== null || calls !== null) include(analytics, calls, LOCAL_MACHINE_ID);
+  }
+  if (query.machine !== LOCAL_MACHINE_ID) {
+    for (const remote of remoteAntigravity(query.machine)) {
+      include(remote.analytics, needsCalls ? remote.invocations : null, remote.machine);
+    }
+  }
+  const merged = sources.reduce(mergeSessionSources, emptySessionSource("antigravity"));
+  const top = [...combinedModels].sort(([nameA, tokensA], [nameB, tokensB]) => tokensB - tokensA || nameA.localeCompare(nameB))[0];
+  merged.activity.topModel = top && top[1] > 0 ? top[0] : null;
+  for (const model of merged.models) {
+    const observations = combinedCalls.filter(call => (call.model ?? UNREPORTED_MODEL) === model.model);
+    const timing = invocationTiming(observations);
+    if (timing) {
+      model.medianMs = timing.medianMs;
+      model.p95Ms = timing.p95Ms;
+    }
+  }
+  return merged;
+}
+
+/** Compute a session source from already loaded, sanitized snapshots. */
+export function readAntigravitySessionSourceFrom(
+  analytics: AntigravityAnalytics | null,
+  calls: AntigravityInvocation[] | null,
+  query: SessionQuery,
+  machine: string,
+): SessionSource {
   const source = emptySessionSource("antigravity");
-  if (query.machine && query.machine !== LOCAL_MACHINE_ID) return source; // host-local data only
-  const analytics = attempt(readAntigravityAnalytics);
   // Comparison keeps the CLI-sessions-seen count; here sessions mean dated starts, which Antigravity lacks.
   source.activity = { ...antigravityActivity({ from: query.from, to: query.to }, analytics), sessions: null };
 
   const wantsModels = query.tab === "insights" || query.tab === "models";
   const wantsRecords = query.tab === "sessions";
   if (!wantsModels && !wantsRecords) return source; // tools/files: Antigravity reports neither
-  const calls = inPeriod(attempt(readInvocations), query);
+  const inRangeCalls = inPeriod(calls, query);
 
   if (wantsModels) {
     source.days = sessionDays(query, analytics);
-    source.models = sessionModels(query, analytics, calls);
+    source.models = sessionModels(query, analytics, inRangeCalls);
   }
   if (wantsRecords) {
-    const records = sessionRecords(query, analytics, calls).sort((a, b) => compareSessionRecords(a, b, query.sort, query.order));
+    const records = sessionRecords(query, analytics, inRangeCalls, machine).sort((a, b) => compareSessionRecords(a, b, query.sort, query.order));
     source.recordCount = records.length;
-    source.records = records.slice(0, Math.max(0, query.limit));
+    source.records = records.slice(0, Math.max(0, query.limit)).map(record =>
+      machine === LOCAL_MACHINE_ID ? record : { ...record, key: `${machine}:${record.key}` });
   }
   return source;
 }
