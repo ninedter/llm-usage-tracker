@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { MAX_BATCH_SIZE } from "@/lib/machine";
 
 const liveReaders = vi.hoisted(() => ({
   grok: vi.fn(), antigravity: vi.fn(),
@@ -130,6 +131,30 @@ describe("collector forwarder", () => {
     db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', 'model', 1)").run();
     expect(await forwarder.runLiveTick()).toBe("idle");
     expect(fetchImpl).toHaveBeenCalledTimes(1);
+  });
+
+  it("passes excluded Grok hook pages to deliver a later local event without an empty request", async () => {
+    const grokDir = join(dir, "missing-grok", "project", "grok-hook");
+    mkdirSync(grokDir, { recursive: true });
+    writeFileSync(join(grokDir, "events.jsonl"), "{}\n");
+    db.createSession({ id: "local", status: "active", project: "test", cwd: dir, entrypoint: "cli", started_at: 1, ended_at: null, metadata: null });
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES ('grok-hook', 'anthropic', 1, 1)").run();
+    const insertEvent = db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, source_id, event_type, timestamp, created_at) VALUES ('main', ?, ?, 'tool_call', 2, 2)");
+    db.getDb().transaction(() => {
+      for (let i = 0; i < MAX_BATCH_SIZE; i++) insertEvent.run("grok-hook", `grok-${i}`);
+      insertEvent.run("local", "eligible");
+    })();
+
+    expect(await forwarder.runLiveTick()).toBe("sent");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(body(fetchImpl, 1).events.map((row: { source_id: string }) => row.source_id)).toEqual(["eligible"]);
+    expect(body(fetchImpl, 1).sessions).toEqual([]);
+    expect(forwarder.getCollectorStatus()?.live_requests_total).toBe(1);
   });
 
   it("does not send again after calls merely age out", async () => {

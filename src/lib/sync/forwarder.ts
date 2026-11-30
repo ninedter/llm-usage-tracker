@@ -223,7 +223,13 @@ async function sendLive(marker: LocalChangeMarker, snapshot: SyncSnapshot | null
   for (;;) {
     const page = readOutboxPage(state.pageLimit, MONITOR_STREAMS);
     const snapshots = first && snapshot ? [snapshot] : [];
-    if (!Object.values(page.batch).some(rows => rows.length > 0) && snapshots.length === 0) break;
+    if (!Object.values(page.batch).some(rows => rows.length > 0) && snapshots.length === 0) {
+      // These cursors cover only rows filtered from the wire payload.
+      if (Object.keys(page.next).length === 0) break;
+      commitOutboxPage(page);
+      if (!page.more) break;
+      continue;
+    }
     const result = await postPage(page, snapshots);
     if (result === "retry") continue;
     if (result !== "ok") return sent ? "sent" : result;
