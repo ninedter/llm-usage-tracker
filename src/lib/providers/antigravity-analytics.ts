@@ -1,6 +1,6 @@
-import { closeSync, constants, fstatSync, openSync, readSync } from "node:fs";
+import { closeSync, constants, fstatSync, openSync, readdirSync, readSync } from "node:fs";
 import { homedir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import type { AntigravityHistorySource } from "@/types";
 
 /**
@@ -161,11 +161,23 @@ export function antigravityUsageDirectory(): string {
  */
 export function readBoundedSnapshot(path: string, maxBytes: number, unreadable: string): string | null {
   let fd: number;
+  const flags = constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0);
   try {
-    fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | (constants.O_NOFOLLOW ?? 0));
+    fd = openSync(path, flags);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
-    throw new Error(unreadable);
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new Error(unreadable);
+    // VirtioFS can retain a stale entry after the host atomically replaces the file.
+    try {
+      readdirSync(dirname(path));
+    } catch {
+      // The retry still determines whether the snapshot is missing or unreadable.
+    }
+    try {
+      fd = openSync(path, flags);
+    } catch (retryError) {
+      if ((retryError as NodeJS.ErrnoException).code === "ENOENT") return null;
+      throw new Error(unreadable);
+    }
   }
   try {
     const stat = fstatSync(fd);
