@@ -9,6 +9,7 @@ import {
 import { readAntigravitySessionSourceFrom } from "@/lib/analytics/antigravity-session-source";
 import type { SessionQuery } from "@/lib/analytics/session-types";
 import type { AntigravityAnalytics } from "@/lib/providers/antigravity-analytics";
+import { writeGrokSessionSourceFixture } from "@/lib/__tests__/fixtures/grok-session-source-fixture";
 
 const at = Date.parse("2026-11-20T10:00:00.000Z");
 const range = { from: at - 1000, to: at + 60_000 };
@@ -32,6 +33,17 @@ function fixture() {
   }) + "\n");
 }
 
+function multiSessionFixture(): SessionQuery {
+  const root = mkdtempSync(join(tmpdir(), "grok-reader-split-multi-"));
+  roots.push(root);
+  vi.stubEnv("GROK_SESSIONS_DIR", root);
+  writeGrokSessionSourceFixture(root, (day, hour) => new Date(2026, 10, day, hour).getTime());
+  return {
+    from: new Date(2026, 10, 18).getTime(), to: new Date(2026, 10, 21).getTime(),
+    tab: "sessions", sort: "time", order: "desc", limit: 50,
+  };
+}
+
 afterEach(() => {
   vi.unstubAllEnvs();
   roots.splice(0).forEach((root) => rmSync(root, { recursive: true, force: true }));
@@ -39,11 +51,14 @@ afterEach(() => {
 
 describe("reader load and compute split", () => {
   it("scanGrokInputs over loaded inputs equals the file-based result", () => {
-    fixture();
+    const multiQuery = multiSessionFixture();
     const inputs = loadGrokSessions()!;
-    expect(scanGrokInputs(inputs, range).activity).toEqual(readGrokActivity(range));
-    expect(readGrokActivityFrom(inputs, range)).toEqual(readGrokActivity(range));
-    expect(readGrokSessionSourceFrom(inputs, query)).toEqual(readGrokSessionSource(query));
+    const multiRange = { from: multiQuery.from, to: multiQuery.to };
+    expect(inputs).toHaveLength(3);
+    expect(scanGrokInputs(inputs, multiRange).activity).toEqual(readGrokActivity(multiRange));
+    expect(readGrokActivityFrom(inputs, multiRange)).toEqual(readGrokActivity(multiRange));
+    expect(readGrokSessionSourceFrom(inputs, multiQuery)).toEqual(readGrokSessionSource(multiQuery));
+    expect(readGrokSessionSource(multiQuery).recordCount).toBe(2);
   });
 
   it("inputs survive a JSON round trip", () => {

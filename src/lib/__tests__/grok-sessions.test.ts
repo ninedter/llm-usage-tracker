@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { readGrokActivity, readGrokSessionSource } from "@/lib/analytics/grok-sessions";
 import { emptySessionSource, type SessionQuery } from "@/lib/analytics/session-types";
+import { writeGrokSessionSourceFixture } from "./fixtures/grok-session-source-fixture";
 
 const HOUR = 3_600_000;
 const T = Date.parse("2026-11-20T10:00:00.000Z");
@@ -264,27 +265,7 @@ describe("readGrokSessionSource", () => {
   /** Three sessions: one inside the range, one older with in-range turns, one entirely before the range. */
   function fixture() {
     const root = store();
-    session(root, "SECRET-SESSION-ID", {
-      "summary.json": summary(at(19, 9), { session_kind: "headless" }),
-      "usage.json": usage([turn(1, at(19, 10), 1000, 100, "grok-4.3-heavy", 400), turn(2, at(20, 11), 50, 5, "grok-4.3-fast")]),
-      "events.jsonl": [
-        ev("tool_started", at(19, 10), { tool_name: "read_file" }),
-        ev("tool_completed", at(19, 10) + 1, { tool_name: "read_file", tool_call_id: "a", outcome: "success", duration_ms: 30 }),
-        ev("tool_started", at(19, 11), { tool_name: "run_command" }),
-        ev("tool_completed", at(19, 11) + 1, { tool_name: "run_command", tool_call_id: "b", outcome: "error", duration_ms: 90 }),
-        ev("tool_started", at(19, 12), { tool_name: "read_file" }),
-        ev("tool_completed", at(19, 12) + 1, { tool_name: "read_file", tool_call_id: "c", outcome: "success", duration_ms: 10 }),
-        ev("tool_started", at(19, 13), { tool_name: "/Users/secret/cwd" }), // unsafe name
-      ].join("\n") + "\n",
-    });
-    session(root, "older", {
-      "summary.json": summary(at(10, 9)),
-      "usage.json": usage([turn(1, at(10, 10), 7000, 700), turn(2, at(18, 8), 20, 2, "grok-4.3-heavy")]),
-    });
-    session(root, "before-range", {
-      "summary.json": summary(at(1, 9)),
-      "usage.json": usage([turn(1, at(1, 10), 999, 99)]),
-    });
+    writeGrokSessionSourceFixture(root, at);
     return root;
   }
 
