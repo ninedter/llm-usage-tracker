@@ -179,6 +179,29 @@ describe("collector outbox", () => {
     expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 2, events: 0, token_usage: 0 });
   });
 
+  it("previews exactly the rows the collector retention guard deletes", () => {
+    process.env.HUB_URL = "https://hub.example";
+    process.env.MACHINE_ID = "collector-1";
+    session("s");
+    session("fully-shipped");
+    agent("parent");
+    event("shipped-event");
+    db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', 'shipped-model', 1)").run();
+    outbox.commitOutboxPage(outbox.readOutboxPage());
+
+    agent("child", "parent");
+    event("unshipped-event");
+    db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', 'unshipped-model', 1)").run();
+    session("unshipped-session");
+    const cutoff = Date.now();
+    expect(db.previewPurge(cutoff)).toEqual({ sessions: 1, agents: 0, events: 1, token_usage: 1 });
+    expect(db.deleteBefore(cutoff)).toEqual({ sessions: 1, agents: 0, events: 1, token_usage: 1 });
+    expect(db.previewPurge(cutoff)).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0 });
+
+    outbox.commitOutboxPage(outbox.readOutboxPage());
+    expect(db.previewPurge(cutoff)).toEqual(db.deleteBefore(cutoff));
+  });
+
   it("retention outside collector mode keeps existing behavior", () => {
     session("s");
     agent("a");
