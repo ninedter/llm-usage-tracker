@@ -180,17 +180,38 @@ function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | n
 export function readAntigravitySessionSource(query: SessionQuery): SessionSource {
   const needsCalls = query.tab === "insights" || query.tab === "models" || query.tab === "sessions";
   const sources: SessionSource[] = [];
+  const combinedModels = new Map<string, number>();
+  const combinedCalls: AntigravityInvocation[] = [];
+  const include = (analytics: AntigravityAnalytics | null, calls: AntigravityInvocation[] | null, machine: string) => {
+    try {
+      const source = readAntigravitySessionSourceFrom(analytics, calls, query, machine);
+      antigravityActivity({ from: query.from, to: query.to }, analytics, combinedModels);
+      sources.push(source);
+      if (calls) combinedCalls.push(...inPeriod(calls, query));
+    } catch { /* One bad machine must not hide other machines. */ }
+  };
   if (!query.machine || query.machine === LOCAL_MACHINE_ID) {
     const analytics = attempt(readAntigravityAnalytics);
     const calls = needsCalls ? attempt(readInvocations) : null;
-    if (analytics !== null || calls !== null) sources.push(readAntigravitySessionSourceFrom(analytics, calls, query, LOCAL_MACHINE_ID));
+    if (analytics !== null || calls !== null) include(analytics, calls, LOCAL_MACHINE_ID);
   }
   if (query.machine !== LOCAL_MACHINE_ID) {
     for (const remote of remoteAntigravity(query.machine)) {
-      sources.push(readAntigravitySessionSourceFrom(remote.analytics, needsCalls ? remote.invocations : null, query, remote.machine));
+      include(remote.analytics, needsCalls ? remote.invocations : null, remote.machine);
     }
   }
-  return sources.reduce(mergeSessionSources, emptySessionSource("antigravity"));
+  const merged = sources.reduce(mergeSessionSources, emptySessionSource("antigravity"));
+  const top = [...combinedModels].sort(([nameA, tokensA], [nameB, tokensB]) => tokensB - tokensA || nameA.localeCompare(nameB))[0];
+  merged.activity.topModel = top && top[1] > 0 ? top[0] : null;
+  for (const model of merged.models) {
+    const observations = combinedCalls.filter(call => (call.model ?? UNREPORTED_MODEL) === model.model);
+    const timing = invocationTiming(observations);
+    if (timing) {
+      model.medianMs = timing.medianMs;
+      model.p95Ms = timing.p95Ms;
+    }
+  }
+  return merged;
 }
 
 /** Compute a session source from already loaded, sanitized snapshots. */

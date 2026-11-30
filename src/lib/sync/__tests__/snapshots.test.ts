@@ -21,8 +21,11 @@ afterEach(() => {
   rmSync(root, { recursive: true, force: true });
 });
 
-it("buildSnapshots omits missing sources", () => {
+it("buildSnapshots omits a missing source and sends an available empty Grok store", () => {
+  rmSync(join(root, "grok"), { recursive: true });
   expect(buildSnapshots(123)).toEqual([]);
+  mkdirSync(join(root, "grok"));
+  expect(buildSnapshots(124)).toEqual([{ kind: "grok_sessions", generated_at: 124, payload: [] }]);
 });
 
 it("buildSnapshots ships sanitized Grok inputs and the available Antigravity reader", () => {
@@ -47,6 +50,18 @@ it("SnapshotTracker sends on change or after an hour", () => {
   expect(tracker.due({ ...same, payload: [] }, 1)).toBe(true);
 });
 
+it("sends a non-empty-to-empty Grok transition", () => {
+  writeGrokSessionSourceFixture(join(root, "grok"), (day, hour) => new Date(2026, 10, day, hour).getTime());
+  const tracker = new SnapshotTracker();
+  const initial = buildSnapshots(1)[0];
+  tracker.acked(initial, 1);
+  rmSync(join(root, "grok"), { recursive: true });
+  mkdirSync(join(root, "grok"));
+  const cleared = buildSnapshots(2)[0];
+  expect(cleared.payload).toEqual([]);
+  expect(tracker.due(cleared, 2)).toBe(true);
+});
+
 it("merges session keys and nullable numeric metrics", () => {
   const a = emptySessionSource("antigravity");
   const b = emptySessionSource("antigravity");
@@ -67,4 +82,35 @@ it("merges session keys and nullable numeric metrics", () => {
   expect(merged.recordCount).toBe(2);
   expect(merged.records.map(r => r.key)).toEqual(["a", "b"]);
   expect(mergeActivityRows(emptyActivityRow(), emptyActivityRow())).toEqual(emptyActivityRow());
+});
+
+it("does not add non-additive medians, percent or averages", () => {
+  const first = emptySessionSource("antigravity");
+  const second = emptySessionSource("antigravity");
+  first.activity = { ...emptyActivityRow(), toolSuccessPercent: 50, avgSessionMs: 100 };
+  second.activity = { ...emptyActivityRow(), toolSuccessPercent: 75, avgSessionMs: 100 };
+  first.models = [{ model: "gemini", input: 1, output: 0, calls: 1, medianMs: 100, p95Ms: 100 }];
+  second.models = [{ model: "gemini", input: 1, output: 0, calls: 1, medianMs: 100, p95Ms: 100 }];
+  first.tools = [{ name: "read", calls: 1, success: 1, failed: 0, averageMs: 100 }];
+  second.tools = [{ name: "read", calls: 1, success: 1, failed: 0, averageMs: 100 }];
+  const merged = mergeSessionSources(first, second);
+  expect(merged.models[0]).toMatchObject({ calls: 2, medianMs: null, p95Ms: null });
+  expect(merged.tools[0]).toMatchObject({ calls: 2, averageMs: null });
+  expect(merged.activity).toMatchObject({ toolSuccessPercent: null, avgSessionMs: null });
+  const third = mergeSessionSources(merged, second);
+  expect(third.models[0].medianMs).toBeNull();
+  expect(third.tools[0].averageMs).toBeNull();
+  expect(third.activity.avgSessionMs).toBeNull();
+
+  const measuredA = emptySessionSource("grok");
+  const measuredB = emptySessionSource("grok");
+  measuredA.activity.toolSuccessPercent = 50;
+  measuredA.outcomes = { successful: 1, total: 2 };
+  measuredB.activity.toolSuccessPercent = 75;
+  measuredB.outcomes = { successful: 3, total: 4 };
+  const recomputed = mergeSessionSources(measuredA, measuredB);
+  expect(recomputed.activity.toolSuccessPercent).toBeCloseTo(100 * 4 / 6);
+  const unmeasured = emptySessionSource("grok");
+  unmeasured.activity.toolSuccessPercent = 50;
+  expect(mergeSessionSources(recomputed, unmeasured).activity.toolSuccessPercent).toBeNull();
 });

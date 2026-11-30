@@ -99,3 +99,46 @@ it("usage comparison ranks Antigravity models across machines", () => {
   const row = getProviderActivity({ from: 0, to: Date.parse("2026-12-01T00:00:00Z") }, ["antigravity"]).antigravity;
   expect(row?.topModel).toBe("gemini-3-flash");
 });
+
+it("session analysis ranks Antigravity top model on sessions and tools tabs", () => {
+  const analytics = JSON.parse(readFileSync(join(__dirname, "../../../../integrations/antigravity/fixtures/analytics.v1.json"), "utf8")) as AntigravityAnalytics;
+  const second = structuredClone(analytics);
+  second.cli!.byModel = [{ model: "gemini-3-flash", inputTokens: 300_000, outputTokens: 10_000, sessions: 1 }];
+  second.cli!.totals = { inputTokens: 300_000, outputTokens: 10_000 };
+  db.upsertMachineSnapshot({ id: "auriga-macmini" }, "antigravity", Date.now(), JSON.stringify({ analytics, invocations: [] }));
+  db.upsertMachineSnapshot({ id: "other-mac" }, "antigravity", Date.now(), JSON.stringify({ analytics: second, invocations: [] }));
+  for (const tab of ["sessions", "tools"] as const) {
+    const data = sessionAnalysis(["antigravity"], { ...query, from: 0, to: Date.parse("2026-12-01T00:00:00Z"), tab }, 0);
+    expect(data.activity[0].topModel).toBe("gemini-3-flash");
+  }
+});
+
+it("recomputes Antigravity model latency from calls across machines", () => {
+  const completedAt = "2026-11-29T10:00:00.000Z";
+  db.upsertMachineSnapshot({ id: "auriga-macmini" }, "antigravity", Date.now(), JSON.stringify({ analytics: null, invocations: [{ model: "gemini", completedAt, durationMs: 100 }] }));
+  db.upsertMachineSnapshot({ id: "other-mac" }, "antigravity", Date.now(), JSON.stringify({ analytics: null, invocations: [{ model: "gemini", completedAt, durationMs: 300 }] }));
+  const data = sessionAnalysis(["antigravity"], { ...query, from: 0, to: Date.parse("2026-12-01T00:00:00Z"), tab: "models" }, 0);
+  expect(data.models).toEqual([expect.objectContaining({ model: "gemini", calls: 2, medianMs: 200, p95Ms: 300 })]);
+});
+
+it("keeps healthy Grok and Antigravity machines when another snapshot is malformed", () => {
+  writeGrokSessionSourceFixture(join(root, "grok"), (day, hour) => new Date(2026, 10, day, hour).getTime());
+  const healthy = loadGrokSessions("healthy")!;
+  db.upsertMachineSnapshot({ id: "healthy" }, "grok_sessions", Date.now(), JSON.stringify(healthy));
+  db.upsertMachineSnapshot({ id: "broken" }, "grok_sessions", Date.now(), JSON.stringify([{ ...healthy[0], turns: [{ at: 1, models: null }] }]));
+  const grok = sessionAnalysis(["grok"], { ...query, machine: undefined }, 0);
+  expect(grok.unavailable).toEqual([]);
+  expect(grok.recordCount).toBeGreaterThan(0);
+  expect(grok.records.some(record => record.machine === "healthy")).toBe(true);
+  expect(grok.records.some(record => record.machine === "broken")).toBe(false);
+  expect(getProviderActivity({ from: query.from, to: query.to }, ["grok"]).grok?.inputTokens).toBeGreaterThan(0);
+
+  const analytics = JSON.parse(readFileSync(join(__dirname, "../../../../integrations/antigravity/fixtures/analytics.v1.json"), "utf8")) as AntigravityAnalytics;
+  db.upsertMachineSnapshot({ id: "healthy" }, "antigravity", Date.now(), JSON.stringify({ analytics, invocations: [] }));
+  db.upsertMachineSnapshot({ id: "broken" }, "antigravity", Date.now(), JSON.stringify({ analytics: { cli: { daily: [null] } }, invocations: [] }));
+  const ag = sessionAnalysis(["antigravity"], { ...query, from: 0, to: Date.parse("2026-12-01T00:00:00Z"), tab: "models" }, 0);
+  expect(ag.unavailable).toEqual([]);
+  expect(ag.activity[0].inputTokens).toBe(analytics.cli!.totals.inputTokens);
+  expect(ag.models.some(model => model.model === "gemini-3-pro")).toBe(true);
+  expect(getProviderActivity({ from: 0, to: Date.parse("2026-12-01T00:00:00Z") }, ["antigravity"]).antigravity?.inputTokens).toBe(analytics.cli!.totals.inputTokens);
+});
