@@ -6,6 +6,7 @@ import { join } from "node:path";
 let dir: string;
 let db: typeof import("@/lib/db");
 let forwarder: typeof import("@/lib/sync/forwarder");
+const forwarderKey = Symbol.for("llm-usage-tracker.sync-forwarder");
 
 function ok(interval = 10, rejected: { stream: "events"; key: string; reason: string }[] = []) {
   return new Response(JSON.stringify({ success: true, data: {
@@ -33,6 +34,7 @@ async function settle() {
 }
 
 beforeEach(async () => {
+  delete (globalThis as Record<symbol, unknown>)[forwarderKey];
   dir = mkdtempSync(join(tmpdir(), "sync-forwarder-"));
   process.env.LLM_DATA_DIR = dir;
   process.env.HUB_URL = "http://hub.example:3789";
@@ -48,6 +50,7 @@ beforeEach(async () => {
 });
 
 afterEach(() => {
+  delete (globalThis as Record<symbol, unknown>)[forwarderKey];
   db.getDb().close();
   for (const key of ["LLM_DATA_DIR", "HUB_URL", "MACHINE_ID", "MACHINE_LABEL", "INGEST_TOKEN", "GROK_SESSIONS_DIR", "ANTIGRAVITY_USAGE_DIR"]) delete process.env[key];
   rmSync(dir, { recursive: true, force: true });
@@ -62,6 +65,35 @@ function seedRows(count: number) {
 }
 
 describe("collector forwarder", () => {
+  it("shares one forwarder across module copies", async () => {
+    let release!: (response: Response) => void;
+    const pending = new Promise<Response>(resolve => { release = resolve; });
+    const fetchImpl = vi.fn<typeof fetch>()
+      .mockResolvedValueOnce(new Response(null, { status: 404 }))
+      .mockReturnValueOnce(pending);
+    const timers = fakeTimers();
+    forwarder.startForwarder({ fetchImpl, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
+    await forwarder.runSync("manual");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    vi.resetModules();
+    const secondCopy = await import("@/lib/sync/forwarder");
+    expect(secondCopy.getCollectorStatus()).toMatchObject({
+      state: "backoff", last_error: expect.stringContaining("HTTP 404"),
+    });
+    const duplicateFetch = vi.fn<typeof fetch>();
+    secondCopy.startForwarder({ fetchImpl: duplicateFetch, setTimer: timers.setTimer });
+    expect(duplicateFetch).not.toHaveBeenCalled();
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+
+    const firstRun = forwarder.runSync("manual");
+    const secondRun = secondCopy.syncNow();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    release(new Response(null, { status: 404 }));
+    await Promise.all([firstRun, secondRun]);
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+  });
+
   it("advances cursors only on 2xx", async () => {
     seedRows(1);
     const before = db.getSyncCursor("token_usage");

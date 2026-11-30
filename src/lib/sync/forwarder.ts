@@ -13,17 +13,29 @@ interface ForwarderOptions {
   clearTimer?: (t: unknown) => void;
 }
 
-const tracker = new SnapshotTracker();
-let started = false;
-let options: ForwarderOptions = {};
-let status: CollectorStatus | null = null;
-let timer: unknown;
-let inFlight: Promise<"sent" | "idle" | "backoff" | "halted"> | null = null;
-let failures = 0;
+type SendResult = "sent" | "idle" | "backoff" | "halted";
 
-function now(): number { return (options.now ?? Date.now)(); }
-function setTimer(fn: () => void, ms: number): unknown { return (options.setTimer ?? setTimeout)(fn, ms); }
-function clearTimer(t: unknown): void { (options.clearTimer ?? clearTimeout)(t as ReturnType<typeof setTimeout>); }
+interface ForwarderState {
+  tracker: SnapshotTracker;
+  started: boolean;
+  options: ForwarderOptions;
+  status: CollectorStatus | null;
+  timer: unknown;
+  inFlight: Promise<SendResult> | null;
+  failures: number;
+  pageLimit: number;
+}
+
+const forwarderKey = Symbol.for("llm-usage-tracker.sync-forwarder");
+const globals = globalThis as typeof globalThis & Record<symbol, ForwarderState | undefined>;
+const state = globals[forwarderKey] ??= {
+  tracker: new SnapshotTracker(), started: false, options: {}, status: null,
+  timer: undefined, inFlight: null, failures: 0, pageLimit: MAX_BATCH_SIZE,
+};
+
+function now(): number { return (state.options.now ?? Date.now)(); }
+function setTimer(fn: () => void, ms: number): unknown { return (state.options.setTimer ?? setTimeout)(fn, ms); }
+function clearTimer(t: unknown): void { (state.options.clearTimer ?? clearTimeout)(t as ReturnType<typeof setTimeout>); }
 
 function redact(value: unknown): string {
   const raw = value instanceof Error ? value.message : String(value);
@@ -36,8 +48,8 @@ function log(...parts: unknown[]): void {
 }
 
 function currentStatus(): CollectorStatus {
-  if (!status) {
-    status = {
+  if (!state.status) {
+    state.status = {
       hub_url: process.env.HUB_URL!, machine_id: process.env.MACHINE_ID!,
       state: process.env.INGEST_TOKEN ? "ok" : "halted",
       interval_minutes: getSyncIntervalMinutes("collector_interval_minutes"),
@@ -46,22 +58,22 @@ function currentStatus(): CollectorStatus {
       rejected_total: 0, snapshot_warnings: [],
     };
   }
-  return status;
+  return state.status;
 }
 
 function cancelTimer(): void {
-  if (timer !== undefined) clearTimer(timer);
-  timer = undefined;
-  if (status) status.next_sync_at = null;
+  if (state.timer !== undefined) clearTimer(state.timer);
+  state.timer = undefined;
+  if (state.status) state.status.next_sync_at = null;
 }
 
 function schedule(ms: number): void {
   cancelTimer();
   const current = currentStatus();
-  if (!started || current.state === "halted") return;
+  if (!state.started || current.state === "halted") return;
   current.next_sync_at = now() + ms;
-  timer = setTimer(() => {
-    timer = undefined;
+  state.timer = setTimer(() => {
+    state.timer = undefined;
     current.next_sync_at = null;
     void runSync(current.state === "backoff" ? "retry" : "schedule");
   }, ms);
@@ -72,8 +84,8 @@ function backoff(error: unknown): "backoff" {
   current.state = "backoff";
   current.last_error = redact(error);
   log("sync failed:", error);
-  const base = Math.min(30_000 * 2 ** Math.min(failures, 20), current.interval_minutes * 60_000);
-  failures++;
+  const base = Math.min(30_000 * 2 ** Math.min(state.failures, 20), current.interval_minutes * 60_000);
+  state.failures++;
   schedule(Math.round(base * (0.8 + 0.4 * Math.random())));
   return "backoff";
 }
@@ -98,17 +110,17 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
   current.last_error = null;
   cancelTimer();
   let sentRows = false;
-  let pageLimit = MAX_BATCH_SIZE;
+  state.pageLimit = MAX_BATCH_SIZE;
   const built = buildSnapshots(now());
   current.snapshot_warnings = built.warnings;
   for (;;) {
-    const page = readOutboxPage(pageLimit);
+    const page = readOutboxPage(state.pageLimit);
     const requestTime = now();
-    const snapshots = built.snapshots.filter(snapshot => tracker.due(snapshot, requestTime));
+    const snapshots = built.snapshots.filter(snapshot => state.tracker.due(snapshot, requestTime));
     sentRows ||= Object.values(page.batch).some(rows => rows.length > 0) || snapshots.length > 0;
     let response: Response;
     try {
-      response = await (options.fetchImpl ?? fetch)(`${process.env.HUB_URL!.replace(/\/+$/, "")}/api/ingest/v1/sync`, {
+      response = await (state.options.fetchImpl ?? fetch)(`${process.env.HUB_URL!.replace(/\/+$/, "")}/api/ingest/v1/sync`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: `Bearer ${process.env.INGEST_TOKEN}` },
         body: JSON.stringify({ machine_id: process.env.MACHINE_ID, label: process.env.MACHINE_LABEL, ...page.batch, snapshots }),
@@ -125,8 +137,8 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
       return "halted";
     }
     if (response.status === 413) {
-      if (pageLimit === 1) return backoff("hub rejected a one-row sync page as too large");
-      pageLimit = Math.max(1, Math.floor(pageLimit / 2));
+      if (state.pageLimit === 1) return backoff("hub rejected a one-row sync page as too large");
+      state.pageLimit = Math.max(1, Math.floor(state.pageLimit / 2));
       continue;
     }
     if (!response.ok) return backoff(`hub returned HTTP ${response.status}`);
@@ -141,8 +153,8 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
     if (!validResponse(data)) return backoff("hub returned an invalid sync response");
 
     commitOutboxPage(page);
-    pageLimit = MAX_BATCH_SIZE;
-    for (const snapshot of snapshots) tracker.acked(snapshot, now());
+    state.pageLimit = MAX_BATCH_SIZE;
+    for (const snapshot of snapshots) state.tracker.acked(snapshot, now());
     for (const rejected of data.rejected) {
       current.rejected_total++;
       log("rejected", rejected.stream, rejected.key, rejected.reason);
@@ -152,7 +164,7 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
       current.interval_minutes = data.config.sync_interval_minutes;
     }
     current.last_success_at = now();
-    failures = 0;
+    state.failures = 0;
     if (!page.more) break;
   }
   current.state = "ok";
@@ -162,9 +174,9 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
 
 /** Start one collector loop per server process. */
 export function startForwarder(opts: ForwarderOptions = {}): void {
-  if (!isCollectorMode() || started) return;
-  options = opts;
-  started = true;
+  if (!isCollectorMode() || state.started) return;
+  state.options = opts;
+  state.started = true;
   currentStatus();
   void runSync("startup");
 }
@@ -173,10 +185,10 @@ export function startForwarder(opts: ForwarderOptions = {}): void {
 export function runSync(_reason: "startup" | "schedule" | "manual" | "retry"): Promise<"sent" | "idle" | "backoff" | "halted"> {
   void _reason;
   if (!isCollectorMode()) return Promise.resolve("idle");
-  if (inFlight) return inFlight;
+  if (state.inFlight) return state.inFlight;
   if (currentStatus().state === "halted") return Promise.resolve("halted");
-  inFlight = send().catch(backoff).finally(() => { inFlight = null; });
-  return inFlight;
+  state.inFlight = send().catch(backoff).finally(() => { state.inFlight = null; });
+  return state.inFlight;
 }
 
 export async function syncNow(): Promise<CollectorStatus> {
