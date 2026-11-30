@@ -39,7 +39,7 @@ vi.mock("@/lib/providers/openai-client", () => ({
     }
   },
 }));
-vi.mock("@/lib/providers/grok-client", () => ({ readGrokUsage: () => mocks.grokRead() }));
+vi.mock("@/lib/providers/grok-client", () => ({ readGrokUsageRaw: () => mocks.grokRead() }));
 
 let claudeRoute: typeof import("@/app/api/usage/claude/route");
 let openaiRoute: typeof import("@/app/api/usage/openai/route");
@@ -62,7 +62,7 @@ beforeAll(async () => {
 
 const CLAUDE_DATA = { plan: "max", extraUsage: null };
 const OPENAI_DATA = { plan: "plus", credits: { hasCredits: true, balance: 12.5 } };
-const GROK_DATA = { planName: "Super", weekly: { percentage: 1 }, readAt: "2026-11-01T00:00:00.000Z" };
+const GROK_DATA = { planName: "Super", planLabel: "", weekly: { tokensUsed: 0, tokenLimit: 0, percentage: 1, resetTime: null, level: "safe" }, windowReset: false, isTrial: false, onDemand: null, readAt: "2026-11-01T00:00:00.000Z", stale: true, lastUpdated: "2026-11-01T00:00:00.000Z" };
 
 beforeEach(() => {
   vi.clearAllMocks();
@@ -72,7 +72,7 @@ beforeEach(() => {
   mocks.readCodexAuth.mockReturnValue({ accessToken: "t", accountId: "a" });
   mocks.claudeFetch.mockResolvedValue(CLAUDE_DATA);
   mocks.openaiFetch.mockResolvedValue(OPENAI_DATA);
-  mocks.grokRead.mockReturnValue(GROK_DATA);
+  mocks.grokRead.mockReturnValue({ value: { kind: "present", reading: { readAtMs: Date.parse(GROK_DATA.readAt), usage: { percentUsed: 1, nextResetMs: null, unifiedPlanName: "Super" } } } });
 });
 
 const NO_TOKEN = { token: null, expired: false };

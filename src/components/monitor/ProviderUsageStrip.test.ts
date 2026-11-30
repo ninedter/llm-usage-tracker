@@ -42,6 +42,16 @@ const antigravity = (quotas: AntigravityQuota[], observedAt = "2026-11-29T11:55:
 });
 
 describe("buildProviderStrip", () => {
+  it("carries remote machine labels for Grok and Antigravity", () => {
+    const rows = buildProviderStrip({
+      claude: idle(), openai: idle(),
+      grok: { data: grok({ source: { machineId: "macbook", label: "MacBook" } }), isLoading: false },
+      antigravity: { data: { ...antigravity([quota({})]), source: { machineId: "macbook", label: "MacBook" } }, isLoading: false },
+      now: NOW,
+    });
+    expect(rows[2].sourceLabel).toBe("MacBook");
+    expect(rows[3].sourceLabel).toBe("MacBook");
+  });
   it("always returns Claude, OpenAI, Grok, then Antigravity", () => {
     const rows = buildProviderStrip({ claude: idle(), openai: idle(), grok: idle(), antigravity: idle(), now: NOW });
     expect(rows.map((row) => row.id)).toEqual(["claude", "openai", "grok", "antigravity"]);

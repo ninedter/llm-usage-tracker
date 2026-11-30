@@ -42,6 +42,7 @@ beforeEach(async () => {
   process.env.MACHINE_LABEL = "Test machine";
   process.env.INGEST_TOKEN = "fake-test-token-123";
   process.env.GROK_SESSIONS_DIR = join(dir, "missing-grok");
+  process.env.GROK_BOT_CACHE_DIR = join(dir, "missing-grok-cache");
   process.env.ANTIGRAVITY_USAGE_DIR = join(dir, "missing-antigravity");
   vi.resetModules();
   vi.spyOn(console, "warn").mockImplementation(() => {});
@@ -52,7 +53,7 @@ beforeEach(async () => {
 afterEach(() => {
   delete (globalThis as Record<symbol, unknown>)[forwarderKey];
   db.getDb().close();
-  for (const key of ["LLM_DATA_DIR", "HUB_URL", "MACHINE_ID", "MACHINE_LABEL", "INGEST_TOKEN", "GROK_SESSIONS_DIR", "ANTIGRAVITY_USAGE_DIR"]) delete process.env[key];
+  for (const key of ["LLM_DATA_DIR", "HUB_URL", "MACHINE_ID", "MACHINE_LABEL", "INGEST_TOKEN", "GROK_SESSIONS_DIR", "GROK_BOT_CACHE_DIR", "ANTIGRAVITY_USAGE_DIR"]) delete process.env[key];
   rmSync(dir, { recursive: true, force: true });
   vi.restoreAllMocks();
 });

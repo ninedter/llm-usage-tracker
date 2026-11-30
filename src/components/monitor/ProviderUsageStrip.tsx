@@ -35,6 +35,7 @@ interface Balance {
 
 export interface StripRowData {
   id: ProviderId;
+  sourceLabel?: string;
   /** A real reading. Absent when the row must not draw a meter. */
   balance: Balance | null;
   /** Compact status when there is no meter. */
@@ -80,8 +81,8 @@ export function buildProviderStrip(input: {
   return [
     claudeRow(input.claude, input.now),
     openaiRow(input.openai, input.now),
-    grokRow(input.grok, input.now),
-    antigravityRow(input.antigravity, input.now),
+    { ...grokRow(input.grok, input.now), ...(input.grok.data?.source && input.grok.data.source.machineId !== "local" && { sourceLabel: input.grok.data.source.label ?? input.grok.data.source.machineId }) },
+    { ...antigravityRow(input.antigravity, input.now), ...(input.antigravity.data?.source && input.antigravity.data.source.machineId !== "local" && { sourceLabel: input.antigravity.data.source.label ?? input.antigravity.data.source.machineId }) },
   ];
 }
 
@@ -228,6 +229,7 @@ function StripRow({ row, showCredits }: { row: StripRowData; showCredits: boolea
       <span title={info.displayName} className="min-w-10 max-w-36 shrink truncate text-xs font-medium text-zinc-700 dark:text-zinc-300 sm:max-w-48 sm:text-sm 2xl:w-48 2xl:shrink-0">
         {info.displayName}
       </span>
+      {row.sourceLabel && <span className="max-w-24 shrink truncate text-[10px] text-zinc-400 dark:text-zinc-500" title={`from ${row.sourceLabel}`}>from {row.sourceLabel}</span>}
       {balance ? (
         <>
           <span title={balance.label} className="min-w-4 max-w-16 shrink-0 truncate font-mono text-[10px] text-zinc-500 dark:text-zinc-400 sm:min-w-7 sm:max-w-24 sm:text-xs">

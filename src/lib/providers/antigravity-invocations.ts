@@ -5,6 +5,7 @@ export interface AntigravityInvocation {
   model: string | null;
   completedAt: string;
   durationMs: number;
+  source?: { machineId: string; label: string | null };
 }
 
 export function readInvocations(): AntigravityInvocation[] | null {

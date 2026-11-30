@@ -5,6 +5,8 @@ import type { ProviderActivityRow } from "@/lib/analytics/provider-activity";
 import type { SessionSource, SessionDay, SessionModel, SessionTool } from "@/lib/analytics/session-types";
 import { normalizeAntigravityAnalytics, readAntigravityAnalytics, type AntigravityAnalytics } from "@/lib/providers/antigravity-analytics";
 import { readInvocations, type AntigravityInvocation } from "@/lib/providers/antigravity-invocations";
+import { readGrokUsageRaw } from "@/lib/providers/grok-client";
+import { readAntigravityUsage } from "@/lib/providers/antigravity-client";
 import type { SnapshotKind } from "@/types";
 import { SNAPSHOT_MAX_BYTES, type SyncSnapshot } from "./types";
 
@@ -38,6 +40,10 @@ export function buildSnapshots(now = Date.now()): { snapshots: SyncSnapshot[]; w
   const analytics = attempt(readAntigravityAnalytics, "antigravity analytics", warnings);
   const invocations = attempt(readInvocations, "antigravity invocations", warnings);
   if (analytics !== null || invocations !== null) add("antigravity", { analytics, invocations });
+  const grokUsage = attempt(readGrokUsageRaw, "grok_usage", warnings);
+  if (grokUsage !== null) add("grok_usage", grokUsage);
+  const antigravityUsage = attempt(readAntigravityUsage, "antigravity_usage", warnings);
+  if (antigravityUsage !== null) add("antigravity_usage", antigravityUsage);
   return { snapshots, warnings };
 }
 

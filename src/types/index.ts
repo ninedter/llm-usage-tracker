@@ -119,6 +119,7 @@ export interface OpenAIUsageData {
 }
 
 export interface GrokUsageData {
+  source?: { machineId: string; label: string | null };
   planName: string;
   planLabel: string;
   weekly: UsageWindow | null;
@@ -146,6 +147,7 @@ export interface AntigravityHistorySource {
 }
 
 export interface AntigravityUsageData {
+  source?: { machineId: string; label: string | null };
   quota?: {
     observedAt: string;
     source: string;
@@ -298,7 +300,7 @@ export interface MachineSummary {
 }
 
 export type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage";
-export type SnapshotKind = "grok_sessions" | "antigravity";
+export type SnapshotKind = "grok_sessions" | "antigravity" | "grok_usage" | "antigravity_usage";
 export interface CollectorStatus {
   hub_url: string;
   machine_id: string;

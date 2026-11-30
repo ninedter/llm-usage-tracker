@@ -45,6 +45,7 @@ export interface AntigravityCliDay extends AntigravityTokenCount {
 }
 
 export interface AntigravityAnalytics {
+  source?: { machineId: string; label: string | null };
   schemaVersion: 1;
   generatedAt: string;
   dayBoundary: "host-local";
