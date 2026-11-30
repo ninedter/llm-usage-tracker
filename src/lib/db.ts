@@ -860,7 +860,15 @@ export function listMachineSnapshots(kind: SnapshotKind, machineId?: string): St
     ? prep("SELECT * FROM machine_snapshots WHERE kind = ? ORDER BY received_at DESC").all(kind)
     : prep("SELECT * FROM machine_snapshots WHERE kind = ? AND machine_id = ? ORDER BY received_at DESC").all(kind, machineId)
   ) as (Omit<StoredSnapshot, "payload"> & { payload: string })[];
-  return rows.map(row => ({ ...row, payload: JSON.parse(row.payload) as unknown }));
+  return rows.flatMap(row => {
+    try {
+      return [{ ...row, payload: JSON.parse(row.payload) as unknown }];
+    } catch (error) {
+      // One corrupt stored payload must not hide other machines of this kind.
+      if (error instanceof SyntaxError) return [];
+      throw error;
+    }
+  });
 }
 
 export function touchMachineSync(machine: MachineCtx, now: number): void {

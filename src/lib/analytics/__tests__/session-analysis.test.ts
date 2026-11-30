@@ -142,3 +142,30 @@ it("keeps healthy Grok and Antigravity machines when another snapshot is malform
   expect(ag.models.some(model => model.model === "gemini-3-pro")).toBe(true);
   expect(getProviderActivity({ from: 0, to: Date.parse("2026-12-01T00:00:00Z") }, ["antigravity"]).antigravity?.inputTokens).toBe(analytics.cli!.totals.inputTokens);
 });
+
+it("skips invalid-JSON snapshot rows without hiding healthy machines", () => {
+  const now = Date.now();
+  const invalidRow = db.getDb().prepare(`
+    INSERT INTO machine_snapshots (machine_id, kind, generated_at, received_at, label, payload)
+    VALUES (?, ?, ?, ?, NULL, ?)
+  `);
+  writeGrokSessionSourceFixture(join(root, "grok"), (day, hour) => new Date(2026, 10, day, hour).getTime());
+  const healthyGrok = loadGrokSessions("healthy")!;
+  db.upsertMachineSnapshot({ id: "healthy" }, "grok_sessions", now, JSON.stringify(healthyGrok));
+  invalidRow.run("broken", "grok_sessions", now, now + 1, "{invalid JSON");
+  expect(db.listMachineSnapshots("grok_sessions").map(row => row.machine_id)).toEqual(["healthy"]);
+  const grok = sessionAnalysis(["grok"], query, 0);
+  expect(grok.unavailable).toEqual([]);
+  expect(grok.records.some(record => record.machine === "healthy")).toBe(true);
+  expect(getProviderActivity({ from: query.from, to: query.to }, ["grok"]).grok?.inputTokens).toBeGreaterThan(0);
+
+  const analytics = JSON.parse(readFileSync(join(__dirname, "../../../../integrations/antigravity/fixtures/analytics.v1.json"), "utf8")) as AntigravityAnalytics;
+  db.upsertMachineSnapshot({ id: "healthy" }, "antigravity", now, JSON.stringify({ analytics, invocations: [] }));
+  invalidRow.run("broken", "antigravity", now, now + 1, "{invalid JSON");
+  expect(db.listMachineSnapshots("antigravity").map(row => row.machine_id)).toEqual(["healthy"]);
+  const agQuery = { ...query, from: 0, to: Date.parse("2026-12-01T00:00:00Z"), tab: "models" as const };
+  const ag = sessionAnalysis(["antigravity"], agQuery, 0);
+  expect(ag.unavailable).toEqual([]);
+  expect(ag.activity[0].inputTokens).toBe(analytics.cli!.totals.inputTokens);
+  expect(getProviderActivity({ from: agQuery.from, to: agQuery.to }, ["antigravity"]).antigravity?.inputTokens).toBe(analytics.cli!.totals.inputTokens);
+});
