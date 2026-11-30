@@ -146,7 +146,7 @@ function plural(n: number, word: string): string {
 }
 
 /** Timed model calls and recorded conversation days. Distinct kinds, no invented starts or durations. */
-function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | null, calls: AntigravityInvocation[]): SessionRecord[] {
+function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | null, calls: AntigravityInvocation[], machine: string): SessionRecord[] {
   const records: SessionRecord[] = [];
   // Identical calls (same completion, duration and model) get distinct keys by occurrence.
   const seen = new Map<string, number>();
@@ -158,7 +158,7 @@ function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | n
       key: callKey(call, occurrence), at: Date.parse(call.completedAt), kind: "model_call",
       label: call.model ?? "Model call (model not reported)",
       input: null, output: null, durationMs: call.durationMs, tools: null, status: "completed",
-      machine: LOCAL_MACHINE_ID, detail: "Timed between Antigravity's before-call and after-call hooks",
+      machine, detail: "Timed between Antigravity's before-call and after-call hooks",
     });
   }
   for (const bucket of analytics?.history?.daily ?? []) {
@@ -171,7 +171,7 @@ function sessionRecords(query: SessionQuery, analytics: AntigravityAnalytics | n
       key: `antigravity:conversations:${bucket.date}`, at: dayStart(bucket.date), kind: "conversation_day",
       label: `${plural(bucket.activeConversations, "conversation")} active on ${bucket.date}`,
       input: null, output: null, durationMs: null, tools: null, status: null,
-      machine: LOCAL_MACHINE_ID, detail: steps || undefined,
+      machine, detail: steps || undefined,
     });
   }
   return records;
@@ -181,20 +181,33 @@ export function readAntigravitySessionSource(query: SessionQuery): SessionSource
   const source = emptySessionSource("antigravity");
   if (query.machine && query.machine !== LOCAL_MACHINE_ID) return source; // host-local data only
   const analytics = attempt(readAntigravityAnalytics);
+  const needsCalls = query.tab === "insights" || query.tab === "models" || query.tab === "sessions";
+  const calls = needsCalls ? attempt(readInvocations) : null;
+  return readAntigravitySessionSourceFrom(analytics, calls, query, LOCAL_MACHINE_ID);
+}
+
+/** Compute a session source from already loaded, sanitized snapshots. */
+export function readAntigravitySessionSourceFrom(
+  analytics: AntigravityAnalytics | null,
+  calls: AntigravityInvocation[] | null,
+  query: SessionQuery,
+  machine: string,
+): SessionSource {
+  const source = emptySessionSource("antigravity");
   // Comparison keeps the CLI-sessions-seen count; here sessions mean dated starts, which Antigravity lacks.
   source.activity = { ...antigravityActivity({ from: query.from, to: query.to }, analytics), sessions: null };
 
   const wantsModels = query.tab === "insights" || query.tab === "models";
   const wantsRecords = query.tab === "sessions";
   if (!wantsModels && !wantsRecords) return source; // tools/files: Antigravity reports neither
-  const calls = inPeriod(attempt(readInvocations), query);
+  const inRangeCalls = inPeriod(calls, query);
 
   if (wantsModels) {
     source.days = sessionDays(query, analytics);
-    source.models = sessionModels(query, analytics, calls);
+    source.models = sessionModels(query, analytics, inRangeCalls);
   }
   if (wantsRecords) {
-    const records = sessionRecords(query, analytics, calls).sort((a, b) => compareSessionRecords(a, b, query.sort, query.order));
+    const records = sessionRecords(query, analytics, inRangeCalls, machine).sort((a, b) => compareSessionRecords(a, b, query.sort, query.order));
     source.recordCount = records.length;
     source.records = records.slice(0, Math.max(0, query.limit));
   }
