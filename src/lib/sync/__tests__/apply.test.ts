@@ -73,6 +73,33 @@ describe("applySyncBatch", () => {
     expect(db.getSessionTokenUsage("shared", m.id)).toHaveLength(1);
   });
 
+  it("rejects null entries in every stream and commits valid rows", () => {
+    const bad = <T>(valid: T): T[] => [null as unknown as T, valid];
+    const result = applySyncBatch(m, {
+      machine_id: m.id,
+      sessions: bad(session), agents: bad(agent), events: bad(event("valid-event")),
+      token_usage: bad(token), daily_usage: bad(daily),
+      snapshots: bad({ kind: "grok_sessions" as const, generated_at: now, payload: { count: 1 } }),
+    });
+    expect(result.accepted).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1, daily_usage: 1, snapshots: 1 });
+    expect(result.rejected).toEqual(["sessions", "agents", "events", "token_usage", "daily_usage", "snapshots"].map(stream =>
+      expect.objectContaining({ stream, key: "?", reason: expect.any(String) })
+    ));
+    expect(db.getSession("shared", m.id)).not.toBeNull();
+    expect(db.getSessionTokenUsage("shared", m.id)).toHaveLength(1);
+    expect(db.listMachineSnapshots("grok_sessions", m.id)).toHaveLength(1);
+  });
+
+  it("preserves synced daily totals when a later batch has partial raw rows", () => {
+    const started = new Date();
+    const date = `${started.getFullYear()}-${String(started.getMonth() + 1).padStart(2, "0")}-${String(started.getDate()).padStart(2, "0")}`;
+    const sourceDaily = { ...daily, date, input_tokens: 100, output_tokens: 20 };
+    applySyncBatch(m, { machine_id: m.id, daily_usage: [sourceDaily] });
+    applySyncBatch(m, { machine_id: m.id, sessions: [session], token_usage: [token] });
+    const stored = db.getDb().prepare("SELECT input_tokens, output_tokens FROM daily_usage WHERE machine_id = ? AND date = ? AND model = ? AND project = ?").get(m.id, date, daily.model, daily.project);
+    expect(stored).toEqual({ input_tokens: 100, output_tokens: 20 });
+  });
+
   it("does not touch local rows", () => {
     db.createSession({ ...session, project: "local" }, "anthropic");
     applySyncBatch(m, { machine_id: m.id, sessions: [session] });

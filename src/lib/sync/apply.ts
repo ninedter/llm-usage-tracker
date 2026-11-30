@@ -1,10 +1,16 @@
-import { createEvent, getDb, maybeRollupRange, touchMachineSync, upsertMachineSnapshot, upsertTokenUsage } from "@/lib/db";
+import { createEvent, getDb, touchMachineSync, upsertMachineSnapshot, upsertTokenUsage } from "@/lib/db";
 import type { MachineCtx } from "@/lib/machine";
 import { broadcastEvent } from "@/lib/ws";
 import type { AgentEvent, SnapshotKind, SyncStream } from "@/types";
-import { SNAPSHOT_MAX_BYTES, validateSyncRow, type SyncAgentRow, type SyncBatch, type SyncResult } from "./types";
+import { SNAPSHOT_MAX_BYTES, validateSyncRow, type SyncAgentRow, type SyncBatch, type SyncResult, type SyncSnapshot } from "./types";
 
 const snapshotKinds: SnapshotKind[] = ["grok_sessions", "antigravity"];
+
+function rowKey(row: unknown, fields: string[]): string {
+  if (row === null || typeof row !== "object" || Array.isArray(row)) return "?";
+  const values = fields.map(field => (row as Record<string, unknown>)[field]);
+  return values.every(value => typeof value === "string" && value.length > 0) ? values.join(":") : "?";
+}
 
 function parentsFirst(rows: SyncAgentRow[]): SyncAgentRow[] {
   const byId = new Map<string, SyncAgentRow>();
@@ -38,7 +44,6 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
     rejected: [],
   };
   const insertedEvents: AgentEvent[] = [];
-  let minStartedAt = Infinity;
 
   const sessionInsert = d.prepare(`
     INSERT INTO sessions (machine_id, id, machine_label, status, project, cwd, entrypoint, provider, started_at, ended_at, updated_at, metadata)
@@ -68,11 +73,14 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
       tool_calls = excluded.tool_calls, tool_failures = excluded.tool_failures
   `);
 
-  const applyRow = (stream: SyncStream | "snapshots", key: string, write: () => boolean | void, validation: string | null = null) => {
-    if (validation) {
-      result.rejected.push({ stream, key, reason: validation });
-      return;
-    }
+  const validRows = <T>(stream: SyncStream, rows: T[], keyFields: string[]): T[] => rows.filter(row => {
+    const reason = validateSyncRow(stream, row);
+    if (!reason) return true;
+    result.rejected.push({ stream, key: rowKey(row, keyFields), reason });
+    return false;
+  });
+
+  const applyRow = (stream: SyncStream | "snapshots", key: string, write: () => boolean | void) => {
     try {
       // A nested better-sqlite3 transaction is a SAVEPOINT under the batch transaction.
       if (d.transaction(write)() !== false) result.accepted[stream]++;
@@ -83,51 +91,55 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
   };
 
   d.transaction(() => {
-    for (const row of batch.sessions ?? []) {
+    for (const row of validRows("sessions", batch.sessions ?? [], ["id"])) {
       applyRow("sessions", row.id, () => {
         sessionInsert.run(machine.id, row.id, machine.label ?? null, row.status, row.project, row.cwd, row.entrypoint, row.provider, row.started_at, row.ended_at, row.updated_at, row.metadata);
-        minStartedAt = Math.min(minStartedAt, row.started_at);
-      }, validateSyncRow("sessions", row));
+      });
     }
-    for (const row of parentsFirst(batch.agents ?? [])) {
+    for (const row of parentsFirst(validRows("agents", batch.agents ?? [], ["id"]))) {
       applyRow("agents", row.id, () => {
         agentInsert.run(machine.id, row.id, row.session_id, row.parent_agent_id, row.type, row.subagent_type, row.description, row.status, row.current_tool, row.started_at, row.ended_at, row.metadata, row.created_at);
-      }, validateSyncRow("agents", row));
+      });
     }
-    for (const row of batch.events ?? []) {
+    for (const row of validRows("events", batch.events ?? [], ["source_id"])) {
       applyRow("events", row.source_id, () => {
         const event = createEvent(row, row.provider, row.source_id, machine.id);
         if (event.inserted) insertedEvents.push(event);
         else result.duplicates++;
         return event.inserted;
-      }, validateSyncRow("events", row));
+      });
     }
-    for (const row of batch.token_usage ?? []) {
-      applyRow("token_usage", `${row.session_id}:${row.model}`, () => upsertTokenUsage(row, row.provider, machine.id), validateSyncRow("token_usage", row));
+    for (const row of validRows("token_usage", batch.token_usage ?? [], ["session_id", "model"])) {
+      applyRow("token_usage", `${row.session_id}:${row.model}`, () => upsertTokenUsage(row, row.provider, machine.id));
     }
-    for (const row of batch.daily_usage ?? []) {
+    for (const row of validRows("daily_usage", batch.daily_usage ?? [], ["date", "model", "project"])) {
       applyRow("daily_usage", `${row.date}:${row.model}:${row.project}`, () => {
         dailyInsert.run(machine.id, row.date, row.model, row.project, row.input_tokens, row.output_tokens, row.cache_read_tokens, row.cache_write_tokens, row.cost, row.session_count, row.tool_calls, row.tool_failures);
-      }, validateSyncRow("daily_usage", row));
+      });
     }
     for (const row of batch.snapshots ?? []) {
-      const key = String(row.kind);
+      if (row === null || typeof row !== "object" || Array.isArray(row)) {
+        result.rejected.push({ stream: "snapshots", key: "?", reason: "row must be an object" });
+        continue;
+      }
+      const snapshot = row as SyncSnapshot;
+      const key = rowKey(snapshot, ["kind"]);
       let payloadJson: string | undefined;
       let reason: string | null = null;
-      if (!snapshotKinds.includes(row.kind)) reason = "invalid snapshot kind";
-      else if (!Number.isSafeInteger(row.generated_at)) reason = "invalid generated_at";
+      if (!snapshotKinds.includes(snapshot.kind)) reason = "invalid snapshot kind";
+      else if (!Number.isSafeInteger(snapshot.generated_at)) reason = "invalid generated_at";
       else {
-        try { payloadJson = JSON.stringify(row.payload); }
+        try { payloadJson = JSON.stringify(snapshot.payload); }
         catch { reason = "invalid snapshot payload"; }
         if (payloadJson === undefined) reason = "invalid snapshot payload";
         else if (Buffer.byteLength(payloadJson, "utf8") > SNAPSHOT_MAX_BYTES) reason = "snapshot too large";
       }
-      applyRow("snapshots", key, () => upsertMachineSnapshot(machine, row.kind, row.generated_at, payloadJson!), reason);
+      if (reason) result.rejected.push({ stream: "snapshots", key, reason });
+      else applyRow("snapshots", key, () => upsertMachineSnapshot(machine, snapshot.kind, snapshot.generated_at, payloadJson!));
     }
     touchMachineSync(machine, Date.now());
   })();
 
   for (const event of insertedEvents) broadcastEvent({ type: "event_created", data: event });
-  if (minStartedAt !== Infinity) maybeRollupRange(minStartedAt, Date.now());
   return result;
 }
