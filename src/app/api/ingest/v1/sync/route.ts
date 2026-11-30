@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { getSyncIntervalMinutes } from "@/lib/db";
 import { checkIngestAuth } from "@/lib/ingest-auth";
 import { LOCAL_MACHINE_ID, MAX_BATCH_SIZE, normalizeMachineId, normalizeMachineLabel } from "@/lib/machine";
-import { applySyncBatch } from "@/lib/sync/apply";
+import { applySyncBatch, snapshotKinds } from "@/lib/sync/apply";
 import type { SyncBatch, SyncResponse } from "@/lib/sync/types";
 import type { ApiResponse } from "@/types";
 
@@ -63,9 +63,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<S
     }
   }
   if (Array.isArray(payload.snapshots)) {
-    if (payload.snapshots.length > 2) return fail(400, "INVALID_INPUT", "snapshots must contain at most 2 entries");
+    if (payload.snapshots.length > snapshotKinds.length) return fail(400, "INVALID_INPUT", `snapshots must contain at most ${snapshotKinds.length} entries`);
     const kinds = payload.snapshots.map(row => row && typeof row === "object" && !Array.isArray(row) ? row.kind : null);
-    if (kinds.some(kind => kind !== "grok_sessions" && kind !== "antigravity") || new Set(kinds).size !== kinds.length) {
+    if (kinds.some(kind => typeof kind !== "string" || !snapshotKinds.includes(kind as typeof snapshotKinds[number])) || new Set(kinds).size !== kinds.length) {
       return fail(400, "INVALID_INPUT", "snapshots must have unique supported kinds");
     }
   }

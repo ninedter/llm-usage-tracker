@@ -1,13 +1,14 @@
 import { getCredentials } from "@/lib/credentials";
 import { ClaudeClient, type ClaudeSessionCreds } from "./claude-client";
 import { OpenAIClient } from "./openai-client";
-import { readGrokUsage } from "./grok-client";
+import { readGrokUsageRaw } from "./grok-client";
 import { readAntigravityUsage } from "./antigravity-client";
 import { readInvocations } from "./antigravity-invocations";
 import { invocationTiming } from "@/lib/usage/antigravity";
 import { CLAUDE_OAUTH_EXPIRED_MESSAGE, UpstreamAuthError } from "./errors";
 import { claudeUsageCache, openaiUsageCache } from "./usage-cache";
 import type { AntigravityUsageData, ClaudeUsageData, GrokUsageData, OpenAIUsageData } from "@/types";
+import { selectGrokUsage, selectAntigravityUsage } from "@/lib/sync/remote-usage";
 
 export type UsageErrorCode = "MISSING_CREDENTIALS" | "MISSING_SOURCE" | "AUTH_EXPIRED" | "FETCH_ERROR";
 export type UsageResult<T> =
@@ -91,7 +92,7 @@ export async function getOpenAIUsage(
 
 export async function getGrokUsage(): Promise<UsageResult<GrokUsageData>> {
   try {
-    const data = readGrokUsage();
+    const data = selectGrokUsage(readGrokUsageRaw());
     return data
       ? { ok: true, data }
       : missing("Grok Bot usage cache not found. Open the Grok Bot app while signed in; the tracker reads the usage it saves locally.");
@@ -101,7 +102,7 @@ export async function getGrokUsage(): Promise<UsageResult<GrokUsageData>> {
 }
 
 export async function getAntigravityUsage(): Promise<UsageResult<AntigravityUsageData>> {
-  const warnings = [];
+  const warnings: string[] = [];
   let data: AntigravityUsageData | null = null;
   try {
     data = readAntigravityUsage();
@@ -114,6 +115,7 @@ export async function getAntigravityUsage(): Promise<UsageResult<AntigravityUsag
   } catch {
     warnings.push("The invocation timing snapshot could not be read.");
   }
+  data = selectAntigravityUsage(data ? { ...data, ...(timing && { invocationSummary: timing }) } : null);
   if (!data && !timing) {
     return warnings.length
       ? { ok: false, code: "FETCH_ERROR", status: 502, message: warnings.join(" ") }
@@ -122,7 +124,9 @@ export async function getAntigravityUsage(): Promise<UsageResult<AntigravityUsag
   return { ok: true, data: {
     history: data?.history ?? null, session: data?.session ?? null,
     ...(data?.quota && { quota: data.quota }),
-    warnings: [...(data?.warnings ?? []), ...warnings],
-    ...(timing && { invocationSummary: timing }),
+    warnings: [...(data?.warnings ?? []), ...(!data || !data.source ? warnings : [])],
+    ...(data?.invocationSummary && { invocationSummary: data.invocationSummary }),
+    ...(!data && timing && { invocationSummary: timing }),
+    ...(data?.source && { source: data.source }),
   } };
 }

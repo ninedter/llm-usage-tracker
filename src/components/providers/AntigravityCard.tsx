@@ -43,6 +43,7 @@ export function AntigravityCard() {
       {data && (
         <>
           <CurrentQuota usage={data} tone="card" />
+          {data.source && data.source.machineId !== "local" && <p className="text-xs text-zinc-400 dark:text-zinc-500">from {data.source.label ?? data.source.machineId}</p>}
 
           {session && (session.model || session.contextPercent !== null || tokens.length > 0) && (
             <CreditSection title="Latest CLI session">

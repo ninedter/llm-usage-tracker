@@ -76,11 +76,18 @@ describe("POST /api/ingest/v1/sync", () => {
   it.each([
     [[{ kind: "grok_sessions" }, { kind: "grok_sessions" }]],
     [[{ kind: "unsupported" }]],
-    [[{ kind: "grok_sessions" }, { kind: "antigravity" }, { kind: "grok_sessions" }]],
+    [[{ kind: "grok_sessions" }, { kind: "antigravity" }, { kind: "grok_usage" }, { kind: "antigravity_usage" }, { kind: "grok_sessions" }]],
   ])("rejects duplicate, unsupported or excessive snapshots", async snapshots => {
     const { status, json } = await post({ machine_id: "auriga-macmini", snapshots });
     expect(status).toBe(400);
     expect(json.error.code).toBe("INVALID_INPUT");
+  });
+  it("accepts all four distinct snapshot kinds", async () => {
+    const kinds = ["grok_sessions", "antigravity", "grok_usage", "antigravity_usage"];
+    const { status, json } = await post({ machine_id: "auriga-macmini", snapshots: kinds.map(kind => ({ kind, generated_at: 1, payload: {} })) });
+    expect(status).toBe(200);
+    expect(json.data.accepted.snapshots).toBe(4);
+    expect(json.data.rejected).toEqual([]);
   });
   it("returns 503 INGEST_DISABLED when INGEST_TOKEN is unset", async () => {
     delete process.env.INGEST_TOKEN;

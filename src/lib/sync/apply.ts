@@ -4,7 +4,7 @@ import { broadcastEvent } from "@/lib/ws";
 import type { AgentEvent, SnapshotKind, SyncStream } from "@/types";
 import { SNAPSHOT_MAX_BYTES, validateSyncRow, type SyncAgentRow, type SyncBatch, type SyncResult, type SyncSnapshot } from "./types";
 
-const snapshotKinds: SnapshotKind[] = ["grok_sessions", "antigravity"];
+export const snapshotKinds: SnapshotKind[] = ["grok_sessions", "antigravity", "grok_usage", "antigravity_usage"];
 const roundNullableTimestamp = (value: number | null): number | null => value === null ? null : Math.round(value);
 
 function rowKey(row: unknown, fields: string[]): string {

@@ -15,11 +15,36 @@ beforeEach(() => {
   mkdirSync(join(root, "antigravity"));
   process.env.GROK_SESSIONS_DIR = join(root, "grok");
   process.env.ANTIGRAVITY_USAGE_DIR = join(root, "antigravity");
+  process.env.GROK_BOT_CACHE_DIR = join(root, "grok-cache");
 });
 afterEach(() => {
   delete process.env.GROK_SESSIONS_DIR;
   delete process.env.ANTIGRAVITY_USAGE_DIR;
+  delete process.env.GROK_BOT_CACHE_DIR;
   rmSync(root, { recursive: true, force: true });
+});
+
+it("ships raw-shaped Grok quota and sanitized Antigravity usage, omitting absent sources", () => {
+  rmSync(join(root, "grok"), { recursive: true });
+  expect(buildSnapshots(1).snapshots).toEqual([]);
+  mkdirSync(join(root, "grok-cache"));
+  // The cache filename uses lower-case unpadded RFC4648 base32.
+  const alphabet = "abcdefghijklmnopqrstuvwxyz234567";
+  let bits = 0, value = 0, encoded = "";
+  for (const byte of Buffer.from("account.weekly-usage.cache")) {
+    value = (value << 8) | byte; bits += 8;
+    while (bits >= 5) { bits -= 5; encoded += alphabet[(value >> bits) & 31]; value &= (1 << bits) - 1; }
+  }
+  if (bits) encoded += alphabet[(value << (5 - bits)) & 31];
+  writeFileSync(join(root, "grok-cache", `${encoded}.blob`), JSON.stringify({ value: { kind: "present", reading: {
+    readAtMs: 1_000, usage: { percentUsed: 4.8, nextResetMs: 9_000, secret: "DROP" }, secret: "DROP",
+  } }, secret: "DROP" }));
+  writeFileSync(join(root, "antigravity", "quota.json"), JSON.stringify({ observedAt: "2026-11-30T00:00:00Z", source: "cli-statusline", quotas: [], email: "DROP" }));
+  const snapshots = buildSnapshots(2).snapshots;
+  expect(snapshots.map(s => s.kind)).toEqual(["grok_usage", "antigravity_usage"]);
+  expect(JSON.stringify(snapshots)).not.toContain("DROP");
+  expect(snapshots[0].payload).toMatchObject({ value: { reading: { usage: { percentUsed: 4.8 } } } });
+  expect(snapshots[1].payload).toMatchObject({ quota: { source: "Antigravity account" } });
 });
 
 it("buildSnapshots omits a missing source and sends an available empty Grok store", () => {
