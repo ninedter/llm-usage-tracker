@@ -82,6 +82,9 @@ export function CollectorSync({ collector, onRefresh }: { collector: CollectorSt
         <dt>State</dt><dd className={collector.state === "ok" ? "text-emerald-600 dark:text-emerald-400" : collector.state === "halted" ? "text-amber-600 dark:text-amber-400" : "text-zinc-800 dark:text-zinc-200"}>{collector.state}</dd>
         <dt>Last sync</dt><dd>{localTime(collector.last_success_at)}</dd>
         <dt>Next sync</dt><dd>{localTime(collector.next_sync_at)}</dd>
+        <dt>Live Monitor</dt><dd>{collector.live_enabled ? "on" : "off"}</dd>
+        <dt>Last live update</dt><dd>{localTime(collector.last_live_at)}</dd>
+        <dt>Live requests</dt><dd>{collector.live_requests_total}</dd>
         <dt>Interval</dt><dd>{collector.interval_minutes} minutes <span className="text-zinc-500">(set on the hub)</span></dd>
         <dt>Rejected rows</dt><dd>{collector.rejected_total}</dd>
       </dl>
