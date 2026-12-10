@@ -3,6 +3,9 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { MAX_BATCH_SIZE } from "@/lib/machine";
+import { call, sample, step, turn } from "@/lib/telemetry/__tests__/fixtures/rows";
+import { maskSecrets } from "@/lib/telemetry/redact";
+import type { SyncBatch } from "@/lib/sync/types";
 
 const liveReaders = vi.hoisted(() => ({
   grok: vi.fn(), antigravity: vi.fn(),
@@ -16,12 +19,19 @@ vi.mock("@/lib/monitor/antigravity-live", async importOriginal => ({
 
 let dir: string;
 let db: typeof import("@/lib/db");
+let store: typeof import("@/lib/telemetry/store");
 let forwarder: typeof import("@/lib/sync/forwarder");
 const forwarderKey = Symbol.for("llm-usage-tracker.sync-forwarder");
 
-function ok(interval = 10, rejected: { stream: "events"; key: string; reason: string }[] = [], live?: boolean) {
+const counters = {
+  sessions: 0, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0,
+  model_calls: 0, tool_steps: 0, turns: 0, deletions: 0, quota_samples: 0,
+  model_calls_backfill: 0, tool_steps_backfill: 0, turns_backfill: 0,
+};
+
+function ok(interval = 10, rejected: { stream: "events"; key: string; reason: string }[] = [], live?: boolean, accepted: Record<string, unknown> = counters) {
   return new Response(JSON.stringify({ success: true, data: {
-    machine_id: "test-machine", accepted: {}, duplicates: 0, rejected,
+    machine_id: "test-machine", accepted, duplicates: 0, rejected,
     config: { sync_interval_minutes: interval, ...(live === undefined ? {} : { live_monitor_enabled: live }) },
   } }), { status: 200, headers: { "Content-Type": "application/json" } });
 }
@@ -60,6 +70,7 @@ beforeEach(async () => {
   liveReaders.grok.mockReset().mockReturnValue({ state: "missing", calls: [] });
   liveReaders.antigravity.mockReset().mockReturnValue({ state: "missing", calls: [] });
   db = await import("@/lib/db");
+  store = await import("@/lib/telemetry/store");
   forwarder = await import("@/lib/sync/forwarder");
 });
 
@@ -87,7 +98,236 @@ function body(fetchImpl: ReturnType<typeof vi.fn<typeof fetch>>, index: number) 
   return JSON.parse(String(fetchImpl.mock.calls[index][1]?.body));
 }
 
+async function openHub() {
+  vi.resetModules();
+  process.env.LLM_DATA_DIR = mkdtempSync(join(dir, "hub-"));
+  try {
+    const hubDb = (await import("@/lib/db")).getDb();
+    const hubStore = await import("@/lib/telemetry/store");
+    return { db: hubDb, store: hubStore };
+  } finally {
+    process.env.LLM_DATA_DIR = dir;
+  }
+}
+
+function backfillCursors() {
+  return (["model_calls_backfill", "tool_steps_backfill", "turns_backfill"] as const).map(db.getSyncCursor);
+}
+
+function enqueueDeletion() {
+  store.upsertModelCall(call({ call_id: "removed" }));
+  store.deleteSyncedRows("model_calls", [["anthropic", "removed"]]);
+}
+
 describe("collector forwarder", () => {
+  it("sends a live call between two backfill pages", async () => {
+    db.getDb().prepare(`WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<100000)
+      INSERT INTO model_calls (provider, call_id, session_id, agent_id, model, ended_at, origin, row_hash, updated_at)
+      SELECT 'openai', 'h' || i, 's', 'a', 'm', 1, 'backfill', 'hash', 1 FROM history`).run();
+    store.upsertModelCall(call({ call_id: "first" }));
+    db.setLiveMonitorEnabled("collector_live_monitor_enabled", false);
+    const order: string[] = [];
+    const historyIds = new Set<string>();
+    const positions: number[] = [];
+    const secondPage: SyncBatch[] = [];
+    let concurrent = 0, maxConcurrentPosts = 0, largestWireArray = 0;
+    const fetchImpl: typeof fetch = async (_url, init) => {
+      maxConcurrentPosts = Math.max(maxConcurrentPosts, ++concurrent);
+      const batch: SyncBatch = JSON.parse(String(init?.body));
+      for (const rows of Object.values(batch)) {
+        if (Array.isArray(rows)) largestWireArray = Math.max(largestWireArray, rows.length);
+      }
+      const calls = batch.model_calls ?? [];
+      if (calls.length) {
+        positions.push(db.getSyncCursor("model_calls_backfill").seq);
+        order.push(calls.every(row => row.origin === "backfill") ? "backfill" :
+          calls.every(row => row.origin === "live") ? `live:${calls[0].call_id}` : "mixed");
+      }
+      if (calls.some(row => row.call_id === "second")) secondPage.push(batch);
+      const firstHistory = historyIds.size === 0;
+      for (const row of calls) if (row.origin === "backfill") historyIds.add(row.call_id);
+      await Promise.resolve();
+      if (firstHistory && historyIds.size) {
+        store.upsertModelCall(call({ call_id: "second" }));
+        store.upsertToolStep(step({ call_id: "second" }));
+        store.upsertTurn(turn());
+        enqueueDeletion();
+      }
+      concurrent--;
+      return ok();
+    };
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    expect(await forwarder.runSync("startup")).toBe("sent");
+    expect(order.slice(0, 4)).toEqual(["live:first", "backfill", "live:second", "backfill"]);
+    expect(maxConcurrentPosts).toBe(1);
+    expect(historyIds.size).toBe(100000);
+    expect(largestWireArray).toBeLessThanOrEqual(500);
+    expect(positions[2]).toBeGreaterThan(positions[1]);
+    expect(positions[3]).toBe(positions[2]);
+    expect(secondPage).toMatchObject([{ model_calls: [{ call_id: "second" }], tool_steps: [{ call_id: "second" }],
+      turns: [{ turn_id: "s:t" }], deletions: [{ row_key: '["anthropic","removed"]' }] }]);
+  }, 60_000);
+
+  it("sends new calls, steps and turns on the 2 s timer", async () => {
+    const timers = fakeTimers();
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
+    await forwarder.runSync("startup");
+    mkdirSync(process.env.GROK_SESSIONS_DIR!);
+    store.upsertModelCall(call({ origin: "backfill", call_id: "old" }));
+    store.recordQuotaSample(sample());
+    expect(await forwarder.runLiveTick()).toBe("idle");
+    store.upsertModelCall(call());
+    store.upsertToolStep(step());
+    store.upsertTurn(turn());
+    timers.active().find(job => job.ms === 2000)!.fn();
+    await settle();
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(body(fetchImpl, 1)).toMatchObject({
+      model_calls: [call()], tool_steps: [step()], turns: [turn()], quota_samples: [], token_usage: [], daily_usage: [],
+    });
+    expect((body(fetchImpl, 1) as SyncBatch).snapshots!.every(row => row.kind === "monitor_live")).toBe(true);
+  });
+
+  it("replays a deletion-only live POST after a missing ACK without moving history cursors", async () => {
+    const hub = await openHub();
+    try {
+      const fetchImpl = vi.fn<typeof fetch>().mockImplementationOnce(async () => ok())
+        .mockImplementation(async (_url, init) => {
+          const batch: SyncBatch = JSON.parse(String(init?.body));
+          for (const row of batch.deletions!) {
+            hub.store.applyDeletionTombstone(row.table_name, JSON.parse(row.row_key), row.deleted_at, batch.machine_id);
+          }
+          return fetchImpl.mock.calls.length === 2 ? ok(10, [], undefined, {}) : ok();
+        });
+      forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+      await forwarder.runSync("startup");
+      const history = backfillCursors();
+      const before = db.getSyncCursor("deletions");
+      enqueueDeletion();
+      expect(await forwarder.runLiveTick()).toBe("failed");
+      expect(fetchImpl).toHaveBeenCalledTimes(2);
+      const batch: SyncBatch = body(fetchImpl, 1);
+      expect(Object.entries(batch).filter(([, rows]) => Array.isArray(rows) && rows.length).map(([key]) => key)).toEqual(["deletions"]);
+      expect(batch.deletions).toMatchObject([{ table_name: "model_calls", row_key: '["anthropic","removed"]' }]);
+      expect(db.getSyncCursor("deletions")).toEqual(before);
+      expect(backfillCursors()).toEqual(history);
+      expect(await forwarder.runSync("retry")).toBe("sent");
+      expect(body(fetchImpl, 2).deletions).toEqual(batch.deletions);
+      expect(db.getSyncCursor("deletions").seq).toBeGreaterThan(before.seq);
+      expect(backfillCursors()).toEqual(history);
+      expect(hub.db.prepare("SELECT machine_id, row_key FROM sync_deletions").all()).toEqual([
+        { machine_id: "test-machine", row_key: '["anthropic","removed"]' },
+      ]);
+    } finally {
+      hub.db.close();
+    }
+  });
+
+  it.each(["model_calls", "tool_steps", "turns", "quota_samples", "model_calls_backfill",
+    "tool_steps_backfill", "turns_backfill"] as const)("requires the accepted counter for %s before committing", async stream => {
+    const origin = stream.endsWith("_backfill") ? "backfill" : "live";
+    store.upsertModelCall(call({ origin }));
+    store.upsertToolStep(step({ origin }));
+    store.upsertTurn(turn({ origin }));
+    if (origin === "live") {
+      store.recordQuotaSample(sample());
+      store.upsertModelCall(call({ origin: "backfill", call_id: "later" }));
+    }
+    const oldCounters: Partial<typeof counters> = { ...counters };
+    delete oldCounters[stream];
+    const positions = () => [db.getSyncCursor("model_calls"), db.getSyncCursor("tool_steps"),
+      db.getSyncCursor("turns"), db.getSyncCursor("quota_samples"), ...backfillCursors()];
+    const before = positions();
+    let after413: ReturnType<typeof positions> | undefined;
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValueOnce(new Response(null, { status: 413 }))
+      .mockImplementationOnce(async () => {
+        after413 = positions();
+        return ok(10, [], undefined, oldCounters);
+      }).mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    expect(await forwarder.runSync("startup")).toBe("backoff");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(body(fetchImpl, 1)).toEqual(body(fetchImpl, 0));
+    expect(after413).toEqual(before);
+    expect(positions()).toEqual(before);
+    expect(await forwarder.runSync("retry")).toBe("sent");
+    expect(body(fetchImpl, 2)).toEqual(body(fetchImpl, 0));
+    expect(db.getSyncCursor(stream).seq).toBeGreaterThan(-1);
+    if (origin === "live") expect(body(fetchImpl, 3).model_calls).toEqual([call({ origin: "backfill", call_id: "later" })]);
+  });
+
+  it("sends empty expired previews on reconnect", async () => {
+    const t0 = Date.now();
+    let clock = t0;
+    const times = { started_at: t0, ended_at: t0, updated_at: t0 };
+    const preview = maskSecrets("example password=fixture");
+    store.upsertModelCall(call({ ...times, preview }));
+    store.upsertToolStep(step({ ...times, input_preview: preview, result_preview: preview }));
+    expect(store.listSessionCalls("s")[0].preview).toBe("example [REDACTED]");
+    expect(store.listSessionSteps("s")[0]).toMatchObject({ input_preview: "example [REDACTED]", result_preview: "example [REDACTED]" });
+    const sequences = () => (["model_calls", "tool_steps"] as const).map(table =>
+      db.getDb().prepare(`SELECT sync_seq FROM ${table} WHERE machine_id = 'local'`).pluck().get());
+    const before = sequences();
+    const fetchImpl = vi.fn<typeof fetch>().mockRejectedValueOnce(new Error("offline")).mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, now: () => clock, setTimer: fakeTimers().setTimer });
+    expect(await forwarder.runSync("startup")).toBe("backoff");
+    clock = t0 + 31 * 86_400_000;
+    expect(await forwarder.runSync("retry")).toBe("sent");
+    const batch: SyncBatch = body(fetchImpl, 1);
+    expect(batch.model_calls).toEqual([call(times)]);
+    expect(batch.tool_steps).toEqual([step(times)]);
+    const hub = await openHub();
+    try {
+      hub.store.applyInboundModelCall(batch.model_calls![0], batch.machine_id);
+      hub.store.applyInboundToolStep(batch.tool_steps![0], batch.machine_id);
+      expect(hub.store.listSessionCalls("s", batch.machine_id)).toEqual([call(times)]);
+      expect(hub.store.listSessionSteps("s", batch.machine_id)).toEqual([step(times)]);
+    } finally {
+      hub.db.close();
+    }
+    expect(sequences()).toEqual(before);
+  });
+
+  it("sends quota samples on a full run when Monitor streams are idle", async () => {
+    store.recordQuotaSample(sample());
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => ok());
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    expect(await forwarder.runSync("startup")).toBe("sent");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(body(fetchImpl, 0).quota_samples).toEqual([sample()]);
+  });
+
+  it("commits skipped ranges from both tiers on ACK and defers a trailing excluded range", async () => {
+    const hidden = (n: number) => sample({ observed_at: n, used_percent: n, source: "poll" });
+    const hookDir = join(process.env.GROK_SESSIONS_DIR!, "project", "hook-copy");
+    mkdirSync(hookDir, { recursive: true });
+    writeFileSync(join(hookDir, "events.jsonl"), "{}\n");
+    const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async (_url, init) => {
+      const batch: SyncBatch = JSON.parse(String(init?.body));
+      if (batch.model_calls?.length) store.recordQuotaSample(hidden(2));
+      return ok();
+    });
+    forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
+    await forwarder.runSync("startup");
+    fetchImpl.mockClear();
+    store.recordQuotaSample(hidden(1));
+    const dbConn = db.getDb();
+    dbConn.prepare(`WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<?)
+      INSERT INTO model_calls (provider, call_id, session_id, agent_id, model, ended_at, origin, row_hash, updated_at)
+      SELECT 'anthropic', 'hidden-' || i, 'hook-copy', 'a', 'm', 1, 'backfill', 'hash', 1 FROM history`).run(MAX_BATCH_SIZE);
+    store.upsertModelCall(call({ origin: "backfill" }));
+    expect(await forwarder.runSync("manual")).toBe("sent");
+    expect(fetchImpl).toHaveBeenCalledTimes(1);
+    expect(body(fetchImpl, 0).model_calls).toEqual([call({ origin: "backfill" })]);
+    const quotaPosition = (obs: number) => dbConn.prepare("SELECT sync_seq AS seq, rowid FROM quota_samples WHERE observed_at = ?").get(obs);
+    expect(db.getSyncCursor("quota_samples")).toEqual(quotaPosition(1));
+    expect(db.getSyncCursor("model_calls_backfill")).toEqual(dbConn.prepare("SELECT sync_seq AS seq, rowid FROM model_calls WHERE call_id = 'c'").get());
+    expect(await forwarder.runSync("manual")).toBe("idle");
+    expect(fetchImpl).toHaveBeenCalledTimes(2);
+    expect(db.getSyncCursor("quota_samples")).toEqual(quotaPosition(2));
+  });
+
   it("sends only Monitor streams on a live tick, without touching the schedule", async () => {
     const timers = fakeTimers();
     const fetchImpl = vi.fn<typeof fetch>().mockImplementation(async () => ok());
@@ -502,7 +742,7 @@ describe("collector forwarder", () => {
   });
 
   it("syncs with an empty batch to learn the interval", async () => {
-    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok(15));
+    const fetchImpl = vi.fn<typeof fetch>().mockResolvedValue(ok(15, [], undefined, {}));
     forwarder.startForwarder({ fetchImpl, setTimer: fakeTimers().setTimer });
     await forwarder.runSync("manual");
     expect(fetchImpl).toHaveBeenCalledTimes(1);

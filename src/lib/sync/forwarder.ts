@@ -5,8 +5,11 @@ import { buildMonitorLive, MonitorLiveTracker, readLocalChangeMarker, sameMarker
 import { MAX_BATCH_SIZE } from "@/lib/machine";
 import type { MonitorLivePayload } from "@/lib/sync/monitor-live";
 import type { SyncResponse, SyncSnapshot } from "@/lib/sync/types";
-import type { CollectorStatus, SyncCursor, SyncStream } from "@/types";
+import type { CollectorStatus, SyncStream } from "@/types";
 export type { CollectorStatus } from "@/types";
+
+const NON_BACKFILL_STREAMS: readonly SyncStream[] = [...MONITOR_STREAMS, "token_usage", "daily_usage", "quota_samples"];
+const BACKFILL_STREAMS: readonly SyncStream[] = ["model_calls_backfill", "tool_steps_backfill", "turns_backfill"];
 
 interface ForwarderOptions {
   fetchImpl?: typeof fetch;
@@ -178,6 +181,13 @@ async function postPage(page: OutboxPage, snapshots: SyncSnapshot[]): Promise<"o
     data = json && typeof json === "object" && "success" in json && json.success === true && "data" in json ? json.data : null;
   } catch (error) { return backoff(error); }
   if (!validResponse(data)) return backoff("hub returned an invalid sync response");
+  for (const field of ["model_calls", "tool_steps", "turns", "deletions", "quota_samples"] as const) {
+    if (!page.batch[field]?.length) continue;
+    // A POST selects one tier, so the first row identifies the whole array's logical stream.
+    const stream: SyncStream = field !== "deletions" && field !== "quota_samples" && page.batch[field]?.[0].origin === "backfill"
+      ? `${field}_backfill` : field;
+    if (!Number.isFinite(data.accepted?.[stream])) return backoff(`hub did not acknowledge ${stream}`);
+  }
   commitOutboxPage(page);
   state.pageLimit = MAX_BATCH_SIZE;
   for (const rejected of data.rejected) {
@@ -187,6 +197,20 @@ async function postPage(page: OutboxPage, snapshots: SyncSnapshot[]): Promise<"o
   applyConfig(data);
   state.failures = 0;
   return "ok";
+}
+
+function hasRows(page: OutboxPage): boolean {
+  return Object.values(page.batch).some(rows => rows.length > 0);
+}
+
+function readTier(streams: readonly SyncStream[]): OutboxPage {
+  const next: OutboxPage["next"] = {};
+  for (;;) {
+    const page = readOutboxPage(state.pageLimit, streams, next, now());
+    // A fresh position supersedes the earlier one for that stream only.
+    Object.assign(next, page.next);
+    if (hasRows(page) || !page.more) return { ...page, next };
+  }
 }
 
 async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
@@ -200,58 +224,57 @@ async function send(): Promise<"sent" | "idle" | "backoff" | "halted"> {
   current.state = "syncing";
   current.last_error = null;
   cancelTimer();
-  let sentRows = false;
+  let outcome: "idle" | "sent" | undefined;
   state.pageLimit = MAX_BATCH_SIZE;
   const built = buildSnapshots(now());
   state.fullWarnings = built.warnings;
   updateWarnings();
+  const requestTime = now();
+  let snapshots = built.snapshots.filter(snapshot => state.tracker.due(snapshot, requestTime));
   for (;;) {
-    const page = readOutboxPage(state.pageLimit);
-    const requestTime = now();
-    const snapshots = built.snapshots.filter(snapshot => state.tracker.due(snapshot, requestTime));
-    sentRows ||= Object.values(page.batch).some(rows => rows.length > 0) || snapshots.length > 0;
+    let page = readTier(NON_BACKFILL_STREAMS);
+    if (!hasRows(page) && snapshots.length === 0) {
+      const history = readTier(BACKFILL_STREAMS);
+      const next = { ...page.next, ...history.next };
+      if (hasRows(history)) page = history;
+      else if (outcome !== undefined) break;
+      page.next = next;
+    }
     const result = await postPage(page, snapshots);
     if (result === "retry") continue;
     if (result !== "ok") return result;
+    outcome = hasRows(page) || snapshots.length ? "sent" : "idle";
     for (const snapshot of snapshots) state.tracker.acked(snapshot, now());
+    snapshots = [];
     current.last_success_at = now();
     state.failures = 0;
-    if (!page.more) break;
   }
   current.state = "ok";
   state.liveBacklog = false;
   schedule(current.interval_minutes * 60_000);
   armLiveTimer();
-  return sentRows ? "sent" : "idle";
+  return outcome;
 }
 
 async function sendLive(marker: LocalChangeMarker, snapshot: SyncSnapshot | null): Promise<SendResult> {
   const current = currentStatus();
-  let cursorOverride: Partial<Record<SyncStream, SyncCursor>> = {};
-  for (;;) {
-    const page = readOutboxPage(state.pageLimit, MONITOR_STREAMS, cursorOverride);
-    const snapshots = snapshot ? [snapshot] : [];
-    if (!Object.values(page.batch).some(rows => rows.length > 0) && snapshots.length === 0) {
-      // Filtered rows are traversed in memory; only an acknowledged page commits them.
-      if (!page.more || Object.keys(page.next).length === 0) break;
-      cursorOverride = { ...cursorOverride, ...page.next };
-      continue;
-    }
-    const result = await postPage({ ...page, next: { ...cursorOverride, ...page.next } }, snapshots);
-    if (result === "retry") {
-      state.liveBacklog = true;
-      return "idle";
-    }
-    if (result !== "ok") return result;
-    if (snapshots.length) state.liveTracker.acked(snapshot!.payload as MonitorLivePayload, now());
-    current.last_live_at = now();
-    state.liveBacklog = page.more;
-    if (!page.more) state.lastMarker = marker;
-    return "sent";
+  const page = readTier(MONITOR_STREAMS);
+  if (!hasRows(page) && !snapshot) {
+    state.liveBacklog = false;
+    state.lastMarker = marker;
+    return "idle";
   }
-  state.liveBacklog = false;
-  state.lastMarker = marker;
-  return "idle";
+  const result = await postPage(page, snapshot ? [snapshot] : []);
+  if (result === "retry") {
+    state.liveBacklog = true;
+    return "idle";
+  }
+  if (result !== "ok") return result;
+  if (snapshot) state.liveTracker.acked(snapshot.payload as MonitorLivePayload, now());
+  current.last_live_at = now();
+  state.liveBacklog = page.more;
+  if (!page.more) state.lastMarker = marker;
+  return "sent";
 }
 
 export function runLiveTick(): Promise<"sent" | "idle" | "skipped" | "failed"> {
