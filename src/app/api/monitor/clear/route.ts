@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 import { clearAllMonitorData } from "@/lib/db";
+import { clearPendingLaunches } from "@/lib/telemetry/linker";
 import { broadcastEvent } from "@/lib/ws";
 import type { ApiResponse, PurgeCounts } from "@/types";
 
@@ -7,6 +8,7 @@ import type { ApiResponse, PurgeCounts } from "@/types";
 export async function DELETE(): Promise<NextResponse<ApiResponse<PurgeCounts>>> {
   try {
     const result = clearAllMonitorData();
+    clearPendingLaunches();
 
     // Notify connected clients to refresh
     broadcastEvent({ type: "stats_updated", data: result });

@@ -1,10 +1,12 @@
 import { requestedLocalFeed } from "@/lib/monitor/current";
 import type { MonitorEvent } from "@/lib/monitor/frontier-types";
 import { NextRequest, NextResponse } from "next/server";
-import { listRecentEvents } from "@/lib/db";
+import { getSession, listRecentEvents } from "@/lib/db";
+import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { maybeRollupDaily, processMonitorEvent, validateEventInput } from "@/lib/monitor-ingest";
 import { readProvider } from "@/lib/provider-param";
 import { nudgeClaudeTranscript } from "@/lib/telemetry/claude-calls";
+import { recordLaunch, sanitizeLaunch } from "@/lib/telemetry/linker";
 import { invalidMachineResponse, readMachine } from "@/lib/machine-param";
 import type { ApiResponse, AgentEvent } from "@/types";
 
@@ -51,6 +53,19 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<A
     // caller drive the hub's idempotency index. Local hooks don't send one, so
     // the insert is unconditional and `event` is always present.
     const { event } = processMonitorEvent({ ...body, source_id: null });
+    // Do not consult the Grok roster here. A hook copy keeps its launch on the
+    // raw-id row; Task 6 moves it once events.jsonl can be read.
+    if (body.event_type === "session_start" && body.launch) {
+      try {
+        const launch = sanitizeLaunch(body.launch);
+        if (launch) {
+          const sid = body.session_id || body.agent_id;
+          recordLaunch(getSession(sid, LOCAL_MACHINE_ID)?.provider ?? "anthropic", sid, launch);
+        }
+      } catch {
+        // The event is already stored. A bad launch must not fail it.
+      }
+    }
     // Tail this transcript on the watcher's next tick. Only this local path
     // nudges: the hub route cannot read a collector's files.
     if (typeof body.transcript_path === "string") nudgeClaudeTranscript(body.transcript_path);
