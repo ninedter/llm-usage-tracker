@@ -1,19 +1,22 @@
 #!/usr/bin/env python3
 """Local-only usage bridge for Google Antigravity.
 
-The collector reads three things and nothing else:
+The collector reads:
 
 * ``conversation_summaries.db`` (App, IDE and CLI): only the conversation id,
-  step count and last-modified time columns. Titles, previews, workspaces,
-  transcripts and the protobuf summary blob are never selected.
+  step count and last-modified time columns. Titles, previews, workspaces and
+  the protobuf summary blob are never selected.
+* CLI ``transcript_full.jsonl`` planner rows, projected to masked per-call
+  records under ``calls/planner/<s16>/<step>.jsonl``. Raw conversation ids are
+  not written into published names or record bodies.
 * The documented CLI ``statusLine`` JSON payload on stdin.
-* Its own private ledger.
+* Its own private ledger and the private calls checkpoint.
 
-Published output (``ANTIGRAVITY_USAGE_DIR``) is three small, sanitized JSON
-snapshots that the tracker hub may read over a read-only mount. Private state
-(``ANTIGRAVITY_STATE_DIR``) holds a SQLite ledger keyed by HMAC'd conversation
-and session ids. It must never be mounted or published, and the collector
-refuses to run when the two directories overlap.
+Published output (``ANTIGRAVITY_USAGE_DIR``) is sanitized JSON snapshots plus
+those per-call records. The tracker hub may read them over a read-only mount.
+Private state (``ANTIGRAVITY_STATE_DIR``) holds the ledger and the calls
+checkpoint. It must never be mounted or published, and the collector refuses
+to run when the two directories overlap.
 
 Runs on the system Python 3.9+ standard library.
 """
@@ -65,6 +68,13 @@ EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
 MAX_EPOCH_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z
 PREVIEW_MAX_CHARS = 2000
 PREVIEW_MAX_AGE_MS = 30 * 86_400_000
+CALLS_MAX_BYTES = 1_048_576
+CALLS_MAX_ENTRIES = 64
+CALLS_MAX_LINE = 4 * 1024 * 1024
+CALLS_POLL_SECONDS = 2.0
+# Test seam: raised after a planner file is replaced and before the checkpoint
+# row is saved, so a crash there republishes the same step instead of losing it.
+_calls_after_publish = None
 KNOWN_NON_PLANNER_TYPES = frozenset({"USER_INPUT", "GENERIC", "SYSTEM_MESSAGE"})
 REJECTION_REASONS = frozenset({
     "invalid_row",
@@ -1099,6 +1109,936 @@ class Ledger:
 
 
 # --------------------------------------------------------------------------
+# Planner transcript export (bounded, restartable)
+# --------------------------------------------------------------------------
+
+CALLS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS meta (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS sources (
+  relpath TEXT PRIMARY KEY,
+  dev INTEGER NOT NULL,
+  ino INTEGER NOT NULL,
+  size INTEGER NOT NULL,
+  mtime_ns INTEGER NOT NULL,
+  ctime_ns INTEGER NOT NULL,
+  high_water INTEGER NOT NULL,
+  discovered_after INTEGER NOT NULL,
+  hist_pos INTEGER NOT NULL,
+  hist_line INTEGER NOT NULL,
+  hist_fill INTEGER NOT NULL,
+  hist_skip INTEGER NOT NULL,
+  hist_align INTEGER NOT NULL,
+  live_pos INTEGER NOT NULL,
+  live_line INTEGER NOT NULL,
+  live_fill INTEGER NOT NULL,
+  live_skip INTEGER NOT NULL,
+  live_align INTEGER NOT NULL,
+  tail_pos INTEGER NOT NULL,
+  audit INTEGER NOT NULL,
+  audit_bound INTEGER NOT NULL,
+  audit_dev INTEGER NOT NULL,
+  audit_ino INTEGER NOT NULL,
+  audit_mtime_ns INTEGER NOT NULL,
+  audit_ctime_ns INTEGER NOT NULL,
+  queue_pos INTEGER NOT NULL,
+  head64 BLOB,
+  tail64 BLOB,
+  nl_pos INTEGER NOT NULL,
+  nl_count INTEGER NOT NULL,
+  idle_size INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS sources_queue ON sources(queue_pos, relpath);
+"""
+
+_SOURCE_FIELDS = (
+    "relpath", "dev", "ino", "size", "mtime_ns", "ctime_ns", "high_water", "discovered_after",
+    "hist_pos", "hist_line", "hist_fill", "hist_skip", "hist_align",
+    "live_pos", "live_line", "live_fill", "live_skip", "live_align", "tail_pos",
+    "audit", "audit_bound", "audit_dev", "audit_ino", "audit_mtime_ns", "audit_ctime_ns",
+    "queue_pos", "head64", "tail64", "nl_pos", "nl_count", "idle_size",
+)
+
+
+def _component(name: str) -> bool:
+    return bool(name) and name not in (".", "..") and "/" not in name and "\\" not in name and "\x00" not in name
+
+
+def _birth_ns(info: os.stat_result) -> int:
+    if hasattr(info, "st_birthtime_ns"):
+        return int(info.st_birthtime_ns)
+    if hasattr(info, "st_birthtime"):
+        return int(float(info.st_birthtime) * 1_000_000_000)
+    return int(info.st_ctime_ns)
+
+
+def _meta_get(db: sqlite3.Connection, key: str) -> Optional[str]:
+    row = db.execute("SELECT v FROM meta WHERE k = ?", (key,)).fetchone()
+    return None if row is None else row[0]
+
+
+def _meta_set(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute(
+        "INSERT INTO meta (k, v) VALUES (?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        (key, value),
+    )
+
+
+def _calls_db(private: Path) -> sqlite3.Connection:
+    ensure_dir(private, PRIVATE_DIR_MODE)
+    path = private / "calls.db"
+    flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC
+    if not path.exists():
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, PRIVATE_FILE_MODE)
+    try:
+        os.fchmod(fd, PRIVATE_FILE_MODE)
+    finally:
+        os.close(fd)
+    db = sqlite3.connect(str(path), timeout=5.0, isolation_level=None)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode = DELETE")
+    db.execute("PRAGMA busy_timeout = 5000")
+    db.executescript(CALLS_SCHEMA)
+    return db
+
+
+class _CallsLock:
+    def __init__(self, private: Path) -> None:
+        import fcntl
+
+        ensure_dir(private, PRIVATE_DIR_MODE)
+        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC
+        self._fd = os.open(private / "calls.lock", flags, PRIVATE_FILE_MODE)
+        self._fcntl = fcntl
+        try:
+            os.fchmod(self._fd, PRIVATE_FILE_MODE)
+            fcntl.flock(self._fd, fcntl.LOCK_EX)
+        except BaseException:
+            os.close(self._fd)
+            raise
+
+    def close(self) -> None:
+        try:
+            self._fcntl.flock(self._fd, self._fcntl.LOCK_UN)
+        finally:
+            os.close(self._fd)
+
+
+def _open_dir(parent: int, name: str) -> Optional[int]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        return os.open(name, flags, dir_fd=parent)
+    except OSError:
+        return None
+
+
+def _brain_fd(gemini: Path) -> Optional[int]:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        root = os.open(gemini, flags)
+    except OSError:
+        return None
+    cli = _open_dir(root, "antigravity-cli")
+    os.close(root)
+    if cli is None:
+        return None
+    brain = _open_dir(cli, "brain")
+    os.close(cli)
+    return brain
+
+
+def _open_transcript(brain: int, conversation: str) -> Optional[int]:
+    if not _component(conversation):
+        return None
+    generated = _open_dir(brain, conversation)
+    if generated is None:
+        return None
+    system = _open_dir(generated, ".system_generated")
+    os.close(generated)
+    if system is None:
+        return None
+    logs = _open_dir(system, "logs")
+    os.close(system)
+    if logs is None:
+        return None
+    try:
+        return os.open("transcript_full.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=logs)
+    except OSError:
+        return None
+    finally:
+        os.close(logs)
+
+
+def _list_conversations(brain: int) -> List[str]:
+    names: List[str] = []
+    with os.scandir(brain) as iterator:
+        for entry in iterator:
+            name = entry.name
+            if not _component(name):
+                continue
+            try:
+                info = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if stat.S_ISDIR(info.st_mode):
+                names.append(name)
+    return names
+
+
+def _save_source(db: sqlite3.Connection, source: Dict[str, Any]) -> None:
+    assignments = ", ".join(f"{field} = ?" for field in _SOURCE_FIELDS if field != "relpath")
+    values = [source[field] for field in _SOURCE_FIELDS if field != "relpath"]
+    values.append(source["relpath"])
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        db.execute(f"UPDATE sources SET {assignments} WHERE relpath = ?", values)
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def _insert_source(db: sqlite3.Connection, source: Dict[str, Any]) -> None:
+    fields = ", ".join(_SOURCE_FIELDS)
+    marks = ", ".join("?" for _ in _SOURCE_FIELDS)
+    db.execute(
+        f"INSERT OR IGNORE INTO sources ({fields}) VALUES ({marks})",
+        [source[field] for field in _SOURCE_FIELDS],
+    )
+
+
+def _source_from_row(row: sqlite3.Row) -> Dict[str, Any]:
+    return {field: row[field] for field in _SOURCE_FIELDS}
+
+
+def _fresh_source(conversation: str, info: os.stat_result, cutover_ms: int, queue_pos: int) -> Dict[str, Any]:
+    birth = _birth_ns(info)
+    return {
+        "relpath": conversation,
+        "dev": int(info.st_dev),
+        "ino": int(info.st_ino),
+        "size": int(info.st_size),
+        "mtime_ns": int(info.st_mtime_ns),
+        "ctime_ns": int(info.st_ctime_ns),
+        "high_water": int(info.st_size),
+        "discovered_after": 1 if birth > cutover_ms * 1_000_000 else 0,
+        "hist_pos": 0,
+        "hist_line": 1,
+        "hist_fill": 0,
+        "hist_skip": 0,
+        "hist_align": 1,
+        "live_pos": int(info.st_size),
+        "live_line": 1,
+        "live_fill": int(info.st_size),
+        "live_skip": 0,
+        "live_align": 0,
+        "tail_pos": int(info.st_size),
+        "audit": 0,
+        "audit_bound": 0,
+        "audit_dev": 0,
+        "audit_ino": 0,
+        "audit_mtime_ns": 0,
+        "audit_ctime_ns": 0,
+        "queue_pos": queue_pos,
+        "head64": None,
+        "tail64": None,
+        "nl_pos": 0,
+        "nl_count": 0,
+        "idle_size": -1,
+    }
+
+
+def _begin_audit(source: Dict[str, Any], info: os.stat_result) -> None:
+    """Rescan from byte 0 up to a fixed bound. The origin watermark stays put."""
+    source["audit"] = 1
+    source["audit_bound"] = int(info.st_size)
+    source["audit_dev"] = int(info.st_dev)
+    source["audit_ino"] = int(info.st_ino)
+    source["audit_mtime_ns"] = int(info.st_mtime_ns)
+    source["audit_ctime_ns"] = int(info.st_ctime_ns)
+    source["dev"] = int(info.st_dev)
+    source["ino"] = int(info.st_ino)
+    source["size"] = int(info.st_size)
+    source["mtime_ns"] = int(info.st_mtime_ns)
+    source["ctime_ns"] = int(info.st_ctime_ns)
+    source["hist_pos"] = 0
+    source["hist_line"] = 1
+    source["hist_fill"] = 0
+    source["hist_skip"] = 0
+    source["hist_align"] = 1
+    source["live_pos"] = int(source["high_water"])
+    source["live_line"] = 1
+    source["live_fill"] = int(source["high_water"])
+    source["live_skip"] = 0
+    source["live_align"] = 0
+    source["tail_pos"] = int(info.st_size)
+    source["head64"] = None
+    source["tail64"] = None
+    source["nl_pos"] = 0
+    source["nl_count"] = 0
+    source["idle_size"] = -1
+
+
+def _note_generation(source: Dict[str, Any], fd: int, info: os.stat_result) -> str:
+    """Classify a stat change. Continuous growth does not restart an open audit."""
+    if source["idle_size"] != -1 and source["idle_size"] != info.st_size:
+        source["idle_size"] = -1
+    same_file = int(info.st_dev) == source["dev"] and int(info.st_ino) == source["ino"]
+    if source["audit"] and same_file and int(info.st_size) > source["audit_bound"] and int(info.st_size) >= source["hist_pos"]:
+        source["size"] = int(info.st_size)
+        source["mtime_ns"] = int(info.st_mtime_ns)
+        source["ctime_ns"] = int(info.st_ctime_ns)
+        return "append"
+    if (not same_file) or int(info.st_size) < source["size"] or int(info.st_size) < source["hist_pos"] or int(info.st_size) < source["live_pos"]:
+        _begin_audit(source, info)
+        return "reset"
+    if int(info.st_size) == source["size"] and (
+        int(info.st_mtime_ns) != source["mtime_ns"] or int(info.st_ctime_ns) != source["ctime_ns"]
+    ):
+        _begin_audit(source, info)
+        return "reset"
+    if int(info.st_size) > source["size"]:
+        old_size = source["size"]
+        changed = False
+        if source["head64"]:
+            try:
+                head = os.pread(fd, len(source["head64"]), 0)
+            except OSError:
+                head = b""
+            changed = head != source["head64"]
+        if not changed and source["tail64"] and old_size >= len(source["tail64"]):
+            try:
+                tail = os.pread(fd, len(source["tail64"]), old_size - len(source["tail64"]))
+            except OSError:
+                tail = b""
+            changed = tail != source["tail64"]
+        if changed:
+            _begin_audit(source, info)
+            return "reset"
+        source["size"] = int(info.st_size)
+        source["mtime_ns"] = int(info.st_mtime_ns)
+        source["ctime_ns"] = int(info.st_ctime_ns)
+        return "append"
+    source["mtime_ns"] = int(info.st_mtime_ns)
+    source["ctime_ns"] = int(info.st_ctime_ns)
+    return "same"
+
+
+def _has_work(source: Dict[str, Any], size: int) -> bool:
+    if source["idle_size"] == size:
+        return False
+    if source["audit"] and source["tail_pos"] < size:
+        return True
+    if source["hist_skip"] and source["hist_fill"] < size:
+        return True
+    if source["hist_pos"] < source["high_water"] and source["hist_pos"] < size:
+        if not (source["hist_fill"] >= size and not source["hist_skip"]):
+            return True
+    if source["live_skip"] and source["live_fill"] < size:
+        return True
+    live_limit = source["audit_bound"] if source["audit"] else size
+    if source["live_pos"] < live_limit and source["live_pos"] < size:
+        if not (source["live_fill"] >= min(size, live_limit) and not source["live_skip"]):
+            return True
+    return False
+
+
+def _call_rev(projected: Dict[str, Any], source_offset: int, source_line: int) -> str:
+    body = json.dumps(projected, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    digest = hashlib.sha256()
+    digest.update(body.encode("utf-8"))
+    digest.update(b"\0")
+    digest.update(str(source_offset).encode("ascii"))
+    digest.update(b"\0")
+    digest.update(str(source_line).encode("ascii"))
+    return digest.hexdigest()
+
+
+def _atomic_public_bytes(path: Path, payload: bytes) -> None:
+    ensure_dir(path.parent, PUBLIC_DIR_MODE)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    try:
+        os.write(fd, payload)
+        os.fchmod(fd, PUBLIC_FILE_MODE)
+        os.fsync(fd)
+        os.close(fd)
+        fd = -1
+        os.replace(name, path)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            os.unlink(name)
+        except FileNotFoundError:
+            pass
+        raise
+
+
+def _read_public(path: Path) -> Optional[bytes]:
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > CALLS_MAX_LINE:
+            return None
+        return os.read(fd, info.st_size)
+    finally:
+        os.close(fd)
+
+
+def _publish_planner(published: Path, record: Dict[str, Any]) -> bool:
+    global _calls_after_publish
+    session = record.get("s")
+    step = record.get("step")
+    if not isinstance(session, str) or HEX16_RE.fullmatch(session) is None:
+        return False
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        return False
+    path = published / "calls" / "planner" / session / f"{step}.jsonl"
+    payload = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+    if _read_public(path) == payload:
+        return False
+    _atomic_public_bytes(path, payload)
+    hook = _calls_after_publish
+    if hook is not None:
+        hook()
+    return True
+
+
+def _origin_for(source: Dict[str, Any], line_start: int, at_ms: int, cutover_ms: int) -> str:
+    if line_start >= source["high_water"]:
+        return "live"
+    if source["discovered_after"] and at_ms >= cutover_ms:
+        return "live"
+    return "backfill"
+
+
+def _count_newlines(fd: int, source: Dict[str, Any], target: int, budget: int) -> Tuple[int, int]:
+    """Advance the file-wide newline counter toward ``target``. Returns (budget left, bytes read)."""
+    read = 0
+    while source["nl_pos"] < target and budget > 0:
+        chunk = min(budget, target - source["nl_pos"], 65536)
+        try:
+            data = os.pread(fd, chunk, source["nl_pos"])
+        except OSError:
+            break
+        if not data:
+            break
+        source["nl_count"] += data.count(b"\n")
+        source["nl_pos"] += len(data)
+        budget -= len(data)
+        read += len(data)
+    return budget, read
+
+
+class _Scan:
+    def __init__(self) -> None:
+        self.read = 0
+        self.entries = 0
+        self.written = 0
+        self.skipped = 0
+        self.visited = False
+        self.idle = False
+
+
+def _previous_newline(fd: int, pos: int) -> bool:
+    if pos <= 0:
+        return True
+    try:
+        return os.pread(fd, 1, pos - 1) == b"\n"
+    except OSError:
+        return False
+
+
+def _take(fd: int, cursor_fill: int, file_size: int, hard_end: int, budget: int) -> Tuple[bytes, int]:
+    room = min(budget, file_size - cursor_fill, hard_end - cursor_fill, 65536)
+    if room <= 0:
+        return b"", 0
+    try:
+        data = os.pread(fd, room, cursor_fill)
+    except OSError:
+        return b"", 0
+    return data, len(data)
+
+
+def _scan_region(
+    fd: int,
+    source: Dict[str, Any],
+    *,
+    prefix: str,
+    min_start: int,
+    max_start: Optional[int],
+    hard_end: int,
+    file_size: int,
+    budget_bytes: int,
+    budget_entries: int,
+    now_ms: int,
+    cutover_ms: int,
+    session: str,
+    published: Path,
+    use_hist_line: bool,
+) -> _Scan:
+    """Read one cursor. Lines that start before ``min_start`` are aligned past, not published."""
+    scan = _Scan()
+    pos = source[f"{prefix}_pos"]
+    fill = source[f"{prefix}_fill"]
+    skip = source[f"{prefix}_skip"]
+    align = source[f"{prefix}_align"]
+    line_no = source[f"{prefix}_line"]
+    if not align and (pos == 0 or pos >= file_size or _previous_newline(fd, pos)):
+        align = 1
+    held = fill - pos if fill > pos and not skip else 0
+    stopped_on_budget = False
+
+    def remember() -> None:
+        source[f"{prefix}_pos"] = pos
+        source[f"{prefix}_fill"] = fill
+        source[f"{prefix}_skip"] = skip
+        source[f"{prefix}_align"] = align
+        source[f"{prefix}_line"] = line_no
+
+    while budget_bytes > 0 and scan.entries < budget_entries and pos < file_size and fill < hard_end:
+        if not align:
+            data, nread = _take(fd, fill, file_size, hard_end, budget_bytes)
+            if nread == 0:
+                break
+            scan.visited = True
+            scan.read += nread
+            budget_bytes -= nread
+            newline = data.find(b"\n")
+            if newline < 0:
+                fill += nread
+                if fill >= file_size or fill >= hard_end:
+                    break
+                stopped_on_budget = True
+                break
+            fill += newline + 1
+            pos = fill
+            align = 1
+            line_no += data[: newline + 1].count(b"\n")
+            continue
+        if max_start is not None and pos >= max_start:
+            break
+        if pos < min_start:
+            # A cursor parked before the region it owns skips to the boundary.
+            align = 0
+            fill = pos
+            continue
+        data, nread = _take(fd, fill, file_size, hard_end, budget_bytes)
+        if nread == 0:
+            break
+        scan.visited = True
+        scan.read += nread
+        budget_bytes -= nread
+        if skip:
+            newline = data.find(b"\n")
+            if newline < 0:
+                fill += nread
+                if fill - pos > CALLS_MAX_LINE and fill < file_size and fill < hard_end:
+                    stopped_on_budget = budget_bytes <= 0
+                if budget_bytes <= 0 and fill < file_size and fill < hard_end:
+                    stopped_on_budget = True
+                continue
+            fill += newline + 1
+            pos = fill
+            skip = 0
+            held = 0
+            line_no += 1
+            scan.entries += 1
+            scan.skipped += 1
+            continue
+        newline = data.find(b"\n")
+        if newline < 0:
+            fill += nread
+            if fill - pos > CALLS_MAX_LINE:
+                skip = 1
+                held = 0
+                continue
+            if fill >= file_size or fill >= hard_end:
+                break
+            stopped_on_budget = True
+            break
+        line_end = fill + newline  # absolute index of the LF
+        line_start = pos
+        if line_end - line_start > CALLS_MAX_LINE:
+            fill = line_end + 1
+            pos = fill
+            skip = 0
+            held = 0
+            line_no += 1
+            scan.entries += 1
+            scan.skipped += 1
+            continue
+        try:
+            raw = os.pread(fd, line_end - line_start, line_start)
+        except OSError:
+            raw = b""
+        fill = line_end + 1
+        pos = fill
+        held = 0
+        current_line = line_no
+        line_no += 1
+        scan.entries += 1
+        try:
+            row = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            scan.skipped += 1
+            continue
+        if use_hist_line:
+            source_line = current_line
+        else:
+            budget_bytes, counted = _count_newlines(fd, source, line_start, budget_bytes)
+            scan.read += counted
+            if source["nl_pos"] < line_start:
+                # Put the line back; its number is not known yet. The bytes stay consumed
+                # only up to the previous line so the next pass recounts this one.
+                pos = line_start
+                fill = line_start
+                line_no = current_line
+                scan.entries -= 1
+                stopped_on_budget = True
+                break
+            source_line = source["nl_count"] + 1
+        before = planner_rejection_total()
+        projected = planner_record(row, session, now_ms)
+        if projected is None:
+            if planner_rejection_total() != before:
+                scan.skipped += 1
+            continue
+        envelope = dict(projected)
+        envelope["origin"] = _origin_for(source, line_start, projected["at"], cutover_ms)
+        envelope["sourceOffset"] = line_start
+        envelope["sourceLine"] = source_line
+        envelope["rev"] = _call_rev(projected, line_start, source_line)
+        if _publish_planner(published, envelope):
+            scan.written += 1
+    else:
+        stopped_on_budget = False
+    if (
+        not stopped_on_budget
+        and fill >= file_size
+        and pos < file_size
+        and not skip
+        and (max_start is None or pos < max_start)
+    ):
+        scan.idle = True
+    remember()
+    return scan
+
+
+def _refresh_marks(fd: int, source: Dict[str, Any], size: int) -> None:
+    if size <= 0 or _has_work(source, size):
+        return
+    try:
+        source["head64"] = os.pread(fd, min(64, size), 0)
+        source["tail64"] = os.pread(fd, min(64, size), max(0, size - 64))
+    except OSError:
+        return
+
+
+def _rotate(source: Dict[str, Any], nxt: int) -> int:
+    source["queue_pos"] = nxt
+    return nxt + 1
+
+
+def _load_sources(db: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = db.execute("SELECT * FROM sources ORDER BY queue_pos, relpath").fetchall()
+    return [_source_from_row(row) for row in rows]
+
+
+def write_calls(now: Optional[float] = None, *, max_bytes: int = CALLS_MAX_BYTES, max_entries: int = CALLS_MAX_ENTRIES) -> Dict[str, int]:
+    """Publish planner steps from CLI transcripts under a byte and entry budget.
+
+    Post-watermark appends are read before historical bytes. A historical slice
+    is reserved whenever both kinds of work exist. The checkpoint advances only
+    after the planner file is in place.
+    """
+    published, private = output_dir(), state_dir()
+    check_separation(published, private)
+    instant = time.time() if now is None else now
+    if isinstance(instant, bool) or not isinstance(instant, (int, float)) or instant < 0 or instant != instant:
+        raise ConfigError("invalid clock")
+    now_ms = int(instant * 1000)
+    if max_bytes < 0 or max_entries < 0:
+        raise ConfigError("invalid budget")
+    gemini = gemini_dir()
+    lock = _CallsLock(private)
+    db = _calls_db(private)
+    totals = {"readBytes": 0, "visited": 0, "written": 0, "skipped": 0, "pending": 0}
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if _meta_get(db, "cutover_ms") is None:
+                _meta_set(db, "cutover_ms", str(now_ms))
+            if _meta_get(db, "next_queue") is None:
+                _meta_set(db, "next_queue", "1")
+            cutover_ms = int(_meta_get(db, "cutover_ms") or now_ms)
+            nxt = int(_meta_get(db, "next_queue") or "1")
+            brain = _brain_fd(gemini)
+            if brain is not None:
+                try:
+                    known = {row[0] for row in db.execute("SELECT relpath FROM sources")}
+                    for name in _list_conversations(brain):
+                        if name in known:
+                            continue
+                        transcript = _open_transcript(brain, name)
+                        if transcript is None:
+                            continue
+                        try:
+                            info = os.fstat(transcript)
+                            if not stat.S_ISREG(info.st_mode):
+                                continue
+                            _insert_source(db, _fresh_source(name, info, cutover_ms, nxt))
+                            known.add(name)
+                            nxt += 1
+                        finally:
+                            os.close(transcript)
+                finally:
+                    os.close(brain)
+            _meta_set(db, "next_queue", str(nxt))
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+        sources = _load_sources(db)
+        hook = None
+        salt = None
+        sessions: Dict[str, str] = {}
+
+        def session_for(conversation: str) -> str:
+            nonlocal hook, salt
+            cached = sessions.get(conversation)
+            if cached is not None:
+                return cached
+            if hook is None or salt is None:
+                hook = invocation_hook()
+                salt = invocation_salt()
+            sessions[conversation] = hook.session_id(salt, conversation)
+            return sessions[conversation]
+
+        def open_ready(source: Dict[str, Any]) -> Optional[Tuple[int, os.stat_result]]:
+            brain_fd = _brain_fd(gemini)
+            if brain_fd is None:
+                return None
+            try:
+                transcript = _open_transcript(brain_fd, source["relpath"])
+            finally:
+                os.close(brain_fd)
+            if transcript is None:
+                return None
+            try:
+                info = os.fstat(transcript)
+            except OSError:
+                os.close(transcript)
+                return None
+            if not stat.S_ISREG(info.st_mode):
+                os.close(transcript)
+                return None
+            return transcript, info
+
+        def run_slice(selected: List[Dict[str, Any]], *, live: bool, budget_bytes: int, budget_entries: int) -> None:
+            nonlocal nxt
+            for source in selected:
+                if budget_bytes <= 0 or budget_entries <= 0:
+                    break
+                opened = open_ready(source)
+                if opened is None:
+                    nxt = _rotate(source, nxt)
+                    _save_source(db, source)
+                    continue
+                transcript, info = opened
+                try:
+                    _note_generation(source, transcript, info)
+                    size = int(info.st_size)
+                    if live:
+                        if source["audit"]:
+                            prefix, min_start, max_start, hard_end = "tail", int(source["audit_bound"]), None, size
+                            source["tail_fill"] = int(source.get("tail_fill", source["tail_pos"]))
+                            source["tail_skip"] = int(source.get("tail_skip", 0))
+                            source["tail_align"] = int(source.get("tail_align", 0))
+                            source["tail_line"] = int(source.get("tail_line", 1))
+                        else:
+                            prefix, min_start, max_start, hard_end = "live", int(source["high_water"]), None, size
+                        use_hist = False
+                    else:
+                        hard = int(source["audit_bound"]) if source["audit"] else size
+                        hist_open = source["hist_pos"] < source["high_water"] or source["hist_skip"] or source["hist_fill"] < source["hist_pos"]
+                        if hist_open or not source["audit"]:
+                            prefix, min_start, max_start, hard_end = "hist", 0, int(source["high_water"]), hard
+                            use_hist = True
+                        else:
+                            prefix, min_start, max_start, hard_end = "live", int(source["high_water"]), int(source["audit_bound"]), hard
+                            use_hist = False
+                    scan = _scan_region(
+                        transcript, source, prefix=prefix, min_start=min_start, max_start=max_start,
+                        hard_end=hard_end, file_size=size, budget_bytes=budget_bytes, budget_entries=budget_entries,
+                        now_ms=now_ms, cutover_ms=cutover_ms, session=session_for(source["relpath"]),
+                        published=published, use_hist_line=use_hist,
+                    )
+                    if prefix == "tail":
+                        source["tail_pos"] = int(source.get("tail_fill", source["tail_pos"]))
+                    # A finished audit must not stay pending, or every later pass reopens the file.
+                    if source["audit"] and not _has_work(source, size) and int(source["tail_pos"]) >= size:
+                        source["audit"] = 0
+                        source["idle_size"] = size
+                    if scan.idle and not _has_work(source, size):
+                        source["idle_size"] = size
+                    elif scan.idle and prefix == "hist" and source["hist_fill"] >= size and not source["audit"]:
+                        source["idle_size"] = size
+                    _refresh_marks(transcript, source, size)
+                    budget_bytes -= scan.read
+                    budget_entries -= scan.entries
+                    totals["readBytes"] += scan.read
+                    totals["written"] += scan.written
+                    totals["skipped"] += scan.skipped
+                    if scan.visited:
+                        totals["visited"] += 1
+                finally:
+                    os.close(transcript)
+                nxt = _rotate(source, nxt)
+                _save_source(db, source)
+                if budget_bytes <= 0 or budget_entries <= 0:
+                    break
+
+        # Re-stat to split the budget. Stat is not transcript payload.
+        live_sources: List[Dict[str, Any]] = []
+        hist_sources: List[Dict[str, Any]] = []
+        refreshed: List[Tuple[Dict[str, Any], int]] = []
+        for source in sources:
+            opened = open_ready(source)
+            if opened is None:
+                refreshed.append((source, source["size"]))
+                continue
+            transcript, info = opened
+            try:
+                _note_generation(source, transcript, info)
+                refreshed.append((source, int(info.st_size)))
+            finally:
+                os.close(transcript)
+        for source, size in refreshed:
+            if source["audit"] and source["tail_pos"] < size:
+                live_sources.append(source)
+            elif not source["audit"] and source["live_pos"] < size and source["idle_size"] != size:
+                live_sources.append(source)
+            if _has_work(source, size) and source not in live_sources:
+                hist_sources.append(source)
+            elif source["audit"] or (source["hist_pos"] < source["high_water"] and source["idle_size"] != size):
+                if source not in hist_sources:
+                    hist_sources.append(source)
+        has_live = bool(live_sources)
+        has_hist = bool(hist_sources)
+        if has_live and has_hist and max_bytes > 0 and max_entries > 0:
+            hist_bytes = max(1, max_bytes // 4) if max_bytes > 1 else 0
+            hist_entries = max(1, max_entries // 4) if max_entries > 1 else 0
+            if hist_bytes >= max_bytes:
+                hist_bytes = max(0, max_bytes - 1)
+            if hist_entries >= max_entries:
+                hist_entries = max(0, max_entries - 1)
+            live_bytes = max_bytes - hist_bytes
+            live_entries = max_entries - hist_entries
+        elif has_live:
+            live_bytes, live_entries, hist_bytes, hist_entries = max_bytes, max_entries, 0, 0
+        else:
+            live_bytes, live_entries, hist_bytes, hist_entries = 0, 0, max_bytes, max_entries
+        if has_live and live_bytes > 0 and live_entries > 0:
+            run_slice(live_sources, live=True, budget_bytes=live_bytes, budget_entries=live_entries)
+        if has_hist and hist_bytes > 0 and hist_entries > 0:
+            # Reload queue order after live rotation.
+            order = {item["relpath"]: item for item in _load_sources(db)}
+            hist_sources = [order[item["relpath"]] for item in hist_sources if item["relpath"] in order]
+            hist_sources.sort(key=lambda item: (item["queue_pos"], item["relpath"]))
+            run_slice(hist_sources, live=False, budget_bytes=hist_bytes, budget_entries=hist_entries)
+        _meta_set_quiet = nxt
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _meta_set(db, "next_queue", str(_meta_set_quiet))
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        pending = 0
+        for source in _load_sources(db):
+            opened = open_ready(source)
+            if opened is None:
+                continue
+            transcript, info = opened
+            try:
+                if _has_work(source, int(info.st_size)):
+                    pending += 1
+            finally:
+                os.close(transcript)
+        totals["pending"] = pending
+        return totals
+    finally:
+        db.close()
+        lock.close()
+
+
+def run_calls(now: Optional[float] = None) -> Dict[str, int]:
+    """Finite sweep of the transcripts visible when the command starts, in bounded passes."""
+    totals = {"readBytes": 0, "visited": 0, "written": 0, "skipped": 0, "pending": 0}
+    for _ in range(100000):
+        result = write_calls(now=now)
+        for key in ("readBytes", "visited", "written", "skipped"):
+            totals[key] += result[key]
+        totals["pending"] = result["pending"]
+        if result["readBytes"] == 0 and result["written"] == 0:
+            break
+    return totals
+
+
+def run_watch(interval: float, stop: Optional[Any] = None) -> int:
+    """History keeps ``interval``. Planner export ticks every ``CALLS_POLL_SECONDS`` and does not wait on history."""
+    import threading
+
+    interval = max(1.0, min(interval, 3600.0))
+    gate = stop if isinstance(stop, threading.Event) else threading.Event()
+
+    def history_worker() -> None:
+        while not gate.is_set():
+            try:
+                write_history()
+            except (OSError, sqlite3.Error, ConfigError) as error:
+                print(f"antigravity collector: history refresh failed ({type(error).__name__})", file=sys.stderr)
+            if gate.wait(interval):
+                return
+
+    def calls_worker() -> None:
+        while not gate.is_set():
+            try:
+                write_calls()
+            except (OSError, sqlite3.Error, ConfigError) as error:
+                print(f"antigravity collector: calls refresh failed ({type(error).__name__})", file=sys.stderr)
+            if gate.wait(CALLS_POLL_SECONDS):
+                return
+
+    workers = [
+        threading.Thread(target=history_worker, name="antigravity-history", daemon=True),
+        threading.Thread(target=calls_worker, name="antigravity-calls", daemon=True),
+    ]
+    for worker in workers:
+        worker.start()
+    try:
+        while not gate.is_set() and any(worker.is_alive() for worker in workers):
+            gate.wait(0.2)
+    except KeyboardInterrupt:
+        gate.set()
+    for worker in workers:
+        worker.join(timeout=1.0)
+    return 0
+
+
+# --------------------------------------------------------------------------
 # Commands
 # --------------------------------------------------------------------------
 
@@ -1482,6 +2422,26 @@ def doctor() -> int:
         "container check: docker compose -f docker-compose.yml -f docker-compose.antigravity.yml exec tracker "
         "sh -c 'id -u; ls -ln /antigravity-usage; wc -c /antigravity-usage/*.json'"
     )
+    checkpoint = private / "calls.db"
+    checkpoint_mode = _mode(checkpoint)
+    if checkpoint_mode is None:
+        lines.append("calls checkpoint: missing")
+    else:
+        lines.append(f"calls checkpoint: mode={checkpoint_mode} bytes={checkpoint.stat().st_size}")
+    published_calls = 0
+    planner_root = published / "calls" / "planner"
+    if planner_root.is_dir():
+        for directory, _dirnames, filenames in os.walk(planner_root):
+            for filename in filenames:
+                if not filename.endswith(".jsonl"):
+                    continue
+                try:
+                    info = os.stat(os.path.join(directory, filename), follow_symlinks=False)
+                except OSError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    published_calls += 1
+    lines.append(f"calls published: files={published_calls}")
     print("\n".join(lines))
     return 0 if ok else 1
 
@@ -1498,6 +2458,7 @@ def main() -> int:
     quota.add_argument("--run-agy", action="store_true", help='run the official read-only `agy --output-format json -p "/quota"` (no shell)')
     quota.add_argument("--agy", help="path to the agy executable (default: PATH, then ~/.local/bin/agy)")
     quota.add_argument("--timeout", type=float, default=AGY_TIMEOUT_SECONDS, help="seconds before agy is killed (1-300)")
+    subcommands.add_parser("calls", help="Publish planner transcripts in bounded passes")
     subcommands.add_parser("doctor", help="Check directory modes and state separation")
     args = parser.parse_args()
     if args.command == "statusline":
@@ -1509,13 +2470,15 @@ def main() -> int:
     if args.command == "history":
         write_history()
         return 0
-    interval = max(1.0, min(args.interval, 3600.0))
-    while True:
-        try:
-            write_history()
-        except (OSError, sqlite3.Error) as error:
-            print(f"antigravity collector: history refresh failed ({type(error).__name__})", file=sys.stderr)
-        time.sleep(interval)
+    if args.command == "calls":
+        result = run_calls()
+        print(
+            "readBytes={readBytes} visited={visited} written={written} skipped={skipped} pending={pending}".format(
+                **result
+            )
+        )
+        return 0
+    return run_watch(args.interval)
 
 
 if __name__ == "__main__":

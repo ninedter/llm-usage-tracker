@@ -7,7 +7,10 @@ import os
 import shutil
 import sqlite3
 import stat
+import subprocess
 import tempfile
+import threading
+import time
 import unittest
 from datetime import datetime, timezone
 from pathlib import Path
@@ -950,6 +953,331 @@ class Planner(TempDirs):
         rej_blob = json.dumps(rejections)
         for raw in ("RAW_UNKNOWN_TYPE_SENTINEL", "/Users/secret/path", "BAD_STATUS_TEXT", "person@example.com"):
             self.assertNotIn(raw, rej_blob)
+
+
+def planner_line(step, created_at, *, status="DONE", content="reply-marker", tools=None, target=None):
+    """One synthetic PLANNER_RESPONSE line. ``target`` is the minimum encoded size, including the LF."""
+    row = {
+        "type": "PLANNER_RESPONSE",
+        "step_index": step,
+        "created_at": created_at,
+        "model": "model-a",
+        "status": status,
+        "input_tokens": 3,
+        "output_tokens": 1,
+        "cache_read_tokens": 0,
+        "content": content,
+    }
+    if tools is not None:
+        row["tool_calls"] = tools
+    if target:
+        encoded = json.dumps(row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        extra = target - len(encoded) - 1
+        if extra > 0:
+            row["content"] = content + ("q" * extra)
+    return (json.dumps(row, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+class CallScan(TempDirs):
+    OLD_AT = "2020-01-01T00:00:00Z"
+
+    def transcript(self, conversation: str) -> Path:
+        path = self.root / "antigravity-cli" / "brain" / conversation / ".system_generated" / "logs" / "transcript_full.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def s16(self, conversation: str) -> str:
+        hook = collector.invocation_hook()
+        return hook.session_id(collector.invocation_salt(), conversation)
+
+    def planner_files(self):
+        root = self.published / "calls" / "planner"
+        if not root.is_dir():
+            return []
+        return sorted(p for p in root.glob("*/*.jsonl") if p.is_file())
+
+    def read_record(self, conversation: str, step: int):
+        path = self.published / "calls" / "planner" / self.s16(conversation) / f"{step}.jsonl"
+        if not path.is_file():
+            return None
+        raw = path.read_bytes()
+        self.assertTrue(raw.endswith(b"\n"), conversation)
+        self.assertEqual(raw.count(b"\n"), 1, conversation)
+        return json.loads(raw.decode("utf-8")), raw, path
+
+    def sweep(self, now, rounds=20):
+        last = None
+        for _ in range(rounds):
+            last = collector.write_calls(now=now)
+            if last["pending"] == 0 and last["readBytes"] == 0:
+                break
+        return last
+
+    def test_sweep_and_replacement(self):
+        names = [f"conv-old-{i}" for i in range(1, 6)]
+        tool = [{"name": "tool_a", "args": {"k": "v"}}]
+        # Recent enough that the 30-day preview window still keeps reply text.
+        # Files created before cutover stay backfill by byte position, not by this timestamp.
+        recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        bodies = {
+            "conv-old-1": planner_line(1, recent, tools=tool, target=3000),
+            "conv-old-2": planner_line(1, recent, target=3000) + planner_line(3, recent, status="RUNNING", target=3000),
+            "conv-old-3": planner_line(1, recent, content="stable-reply", target=3000),
+            "conv-old-4": (b"Z" * (4 * 1024 * 1024 + 32)) + b"\n" + planner_line(1, recent, content="after-oversize"),
+            "conv-old-5": planner_line(1, recent, target=3000) + planner_line(5, recent, content="partial-reply")[:-1],
+        }
+        for name, body in bodies.items():
+            self.transcript(name).write_bytes(body)
+        self.assertGreater(len(bodies["conv-old-1"]), 128)
+        self.assertFalse(bodies["conv-old-5"].endswith(b"\n"))
+
+        hook_body = b'{"v":1,"t":"hook","marker":"keep-hook"}\n'
+        hook_path = self.published / "calls" / "hook" / ("ab" * 8) / (("cd" * 8) + ".jsonl")
+        hook_path.parent.mkdir(parents=True)
+        hook_path.write_bytes(hook_body)
+
+        time.sleep(0.02)
+        now = time.time()
+        first = collector.write_calls(now=now, max_bytes=128, max_entries=2)
+        for key in ("readBytes", "visited", "written", "skipped", "pending"):
+            self.assertIs(type(first[key]), int)
+        self.assertLessEqual(first["readBytes"], 128)
+        self.assertEqual(self.planner_files(), [])
+        cursor = self.private / "calls.db"
+        self.assertEqual(stat.S_IMODE(cursor.stat().st_mode), 0o600)
+
+        step99 = planner_line(99, "2026-06-01T00:00:00Z", content="live-row")
+        with self.transcript("conv-old-1").open("ab") as handle:
+            handle.write(step99)
+        collector.write_calls(now=now, max_bytes=8192, max_entries=2)
+        observed = self.read_record("conv-old-1", 99)
+        self.assertIsNotNone(observed, "live append was not published ahead of the historical backlog")
+        observed_first = observed[0]
+        self.assertEqual((observed_first["step"], observed_first["origin"]), (99, "live"))
+        self.assertEqual(observed_first["sourceOffset"], len(bodies["conv-old-1"]))
+        self.assertEqual(observed_first["sourceLine"], 2)
+        self.assertLess(
+            len([name for name in names if (self.read_record(name, 1) or [None])[0]]),
+            5,
+            "historical backlog was drained before the live append",
+        )
+
+        late_at = datetime.fromtimestamp(now + 5, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        late_name = "conv-late-1"
+        self.transcript(late_name).write_bytes(
+            planner_line(1, self.OLD_AT, content="late-old") + planner_line(2, late_at, content="late-new")
+        )
+
+        finished = subprocess.run(
+            ["/usr/bin/env", "python3", "-I", str(HERE / "collector.py"), "calls"],
+            capture_output=True, text=True, timeout=120, env=dict(os.environ),
+        )
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertNotIn("conv-old", finished.stdout + finished.stderr)
+        self.assertNotIn("conv-late", finished.stdout + finished.stderr)
+        self.assertIn("readBytes=", finished.stdout)
+
+        expected_five_ids = {self.s16(name) for name in names}
+        historical_records = []
+        for name in names:
+            found = self.read_record(name, 1)
+            self.assertIsNotNone(found, name)
+            historical_records.append(found[0])
+        self.assertEqual({r["s"] for r in historical_records}, expected_five_ids)
+        self.assertEqual({r["origin"] for r in historical_records}, {"backfill"})
+        self.assertIsNone(self.read_record("conv-old-5", 5))
+        oversize = self.read_record("conv-old-4", 1)
+        self.assertEqual(oversize[0]["reply"], "after-oversize")
+        self.assertNotIn(b"ZZZZZZZZ", oversize[1])
+        running = self.read_record("conv-old-2", 3)
+        self.assertEqual(running[0]["status"], "RUNNING")
+        late_old = self.read_record(late_name, 1)
+        late_new = self.read_record(late_name, 2)
+        self.assertEqual(late_old[0]["origin"], "backfill")
+        self.assertEqual(late_new[0]["origin"], "live")
+
+        partial_path = self.transcript("conv-old-5")
+        partial_path.write_bytes(bodies["conv-old-5"] + b"\n")
+        self.sweep(now)
+        partial = self.read_record("conv-old-5", 5)
+        self.assertIsNotNone(partial)
+        partial_bytes = partial[1]
+        self.sweep(now)
+        self.assertEqual(self.read_record("conv-old-5", 5)[1], partial_bytes)
+
+        before_rewrite = self.read_record("conv-old-1", 1)[0]
+        old1 = self.transcript("conv-old-1")
+        swapped = old1.read_bytes().replace(b'"name":"tool_a"', b'"name":"tool_b"', 1)
+        self.assertEqual(len(swapped), len(old1.read_bytes()))
+        self.assertNotEqual(swapped, old1.read_bytes())
+        old1.write_bytes(swapped)
+        self.sweep(now)
+        after_path = self.read_record("conv-old-1", 1)
+        after_tools_only_change = after_path[0]
+        self.assertEqual(after_tools_only_change["tools"][0]["name"], "tool_b")
+        self.assertNotEqual(before_rewrite["rev"], after_tools_only_change["rev"])
+        self.assertEqual(after_tools_only_change["step"], before_rewrite["step"])
+        self.assertEqual(after_tools_only_change["reply"], before_rewrite["reply"])
+        self.assertEqual(stat.S_IMODE(cursor.stat().st_mode), 0o600)
+
+        # planner_line pads content to the target size, so a prefix replace would
+        # leave the padding in the published reply. Rewrite the JSON content and
+        # keep this line the same length so the later live append stays past the watermark.
+        raw_lines = old1.read_bytes().splitlines()
+        revised_row = json.loads(raw_lines[0])
+        self.assertEqual(revised_row["tool_calls"][0]["name"], "tool_b")
+        revised_row["content"] = "reply-edited"
+        revised_row.pop("pad", None)
+        bare = json.dumps(revised_row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        padded = json.dumps({**revised_row, "pad": ""}, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        pad_len = len(raw_lines[0]) - len(bare) - (len(padded) - len(bare))
+        self.assertGreaterEqual(pad_len, 0)
+        if pad_len:
+            revised_row["pad"] = "p" * pad_len
+        raw_lines[0] = json.dumps(revised_row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        self.assertEqual(len(raw_lines[0]), len(old1.read_bytes().splitlines()[0]))
+        revised = b"\n".join(raw_lines) + b"\n"
+        self.assertEqual(revised.count(b"reply-edited"), 1)
+        self.assertIn(b'"name":"tool_b"', revised)
+        old1.write_bytes(revised)
+        self.sweep(now)
+        reply_only = self.read_record("conv-old-1", 1)
+        self.assertEqual(reply_only[0]["reply"], "reply-edited")
+        self.assertEqual(reply_only[0]["tools"][0]["name"], "tool_b")
+        self.assertEqual(reply_only[2], after_path[2])
+        self.assertNotEqual(reply_only[0]["rev"], after_tools_only_change["rev"])
+        self.assertTrue(reply_only[1].endswith(b"\n"))
+
+        running_path = self.transcript("conv-old-2")
+        running_path.write_bytes(running_path.read_bytes().replace(b'"status":"RUNNING"', b'"status":"DONE"', 1))
+        self.sweep(now + 601)
+        done = self.read_record("conv-old-2", 3)
+        self.assertEqual(done[0]["status"], "DONE")
+        self.assertEqual(done[0]["step"], 3)
+        self.assertEqual(done[2], running[2])
+
+        regrown_step = self.read_record("conv-old-3", 1)
+        old_transcript = self.transcript("conv-old-3").read_bytes()
+        # Keep the reply exact. Extra length lives in an ignored field so the file
+        # still grows past the old cursor without padding the published reply.
+        regrown_row = json.loads(planner_line(1, recent, content="regrown-reply").decode("utf-8"))
+        encoded = json.dumps(regrown_row, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        extra = len(old_transcript) + 500 - len(encoded) - 1
+        if extra > 0:
+            regrown_row["pad"] = "p" * extra
+        regrown = (json.dumps(regrown_row, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+        regrown += planner_line(6, recent, content="past-cursor")
+        self.assertGreater(len(regrown), len(old_transcript))
+        self.transcript("conv-old-3").write_bytes(regrown)
+        self.sweep(now)
+        final_step = self.read_record("conv-old-3", 1)
+        self.assertEqual(final_step[0]["reply"], "regrown-reply")
+        self.assertEqual(final_step[0]["step"], 1)
+        self.assertEqual(final_step[2], regrown_step[2])
+        self.assertTrue(final_step[1].endswith(b"\n"))
+        past = self.read_record("conv-old-3", 6)
+        self.assertEqual(past[0]["reply"], "past-cursor")
+        self.assertEqual(len(list((self.published / "calls" / "planner" / self.s16("conv-old-3")).glob("1.jsonl"))), 1)
+
+        fresh = planner_line(42, "2026-06-01T00:00:01Z", content="crash-row")
+        with old1.open("ab") as handle:
+            handle.write(fresh)
+
+        def crash_once():
+            collector._calls_after_publish = None
+            raise RuntimeError("crash after publish")
+
+        collector._calls_after_publish = crash_once
+        try:
+            with self.assertRaises(RuntimeError):
+                collector.write_calls(now=now)
+        finally:
+            collector._calls_after_publish = None
+        crashed = self.read_record("conv-old-1", 42)
+        self.assertIsNotNone(crashed)
+        self.sweep(now)
+        reopened = self.read_record("conv-old-1", 42)
+        self.assertEqual(reopened[1], crashed[1])
+        self.assertEqual(reopened[2], crashed[2])
+        self.assertEqual(len(self.planner_files()), len({p.resolve() for p in self.planner_files()}))
+
+        errors = []
+
+        def hammer():
+            try:
+                for _ in range(6):
+                    collector.write_calls(now=now, max_bytes=65536, max_entries=8)
+            except Exception as exc:  # noqa: BLE001 - the race must surface any failure
+                errors.append(exc)
+
+        stop = threading.Event()
+        watcher = threading.Thread(target=collector.run_watch, args=(30.0, stop))
+        workers = [threading.Thread(target=hammer) for _ in range(3)]
+        watcher.start()
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join(timeout=30)
+        stop.set()
+        watcher.join(timeout=5)
+        self.assertFalse(watcher.is_alive())
+        self.assertEqual(errors, [])
+        seen = {}
+        for path in self.planner_files():
+            raw = path.read_bytes()
+            self.assertTrue(raw.endswith(b"\n"))
+            record = json.loads(raw.decode("utf-8"))
+            identity = (record["s"], record["step"])
+            self.assertNotIn(identity, seen)
+            seen[identity] = path
+            self.assertEqual(path.parent.name, record["s"])
+            self.assertEqual(path.name, f"{record['step']}.jsonl")
+
+        started = threading.Event()
+        release = threading.Event()
+        ticks = []
+        original_calls = collector.write_calls
+
+        def blocked_history(*_args, **_kwargs):
+            started.set()
+            self.assertTrue(release.wait(3))
+            return {"warnings": [], "surfaces": []}
+
+        def note_calls(*args, **kwargs):
+            ticks.append(time.monotonic())
+            return original_calls(*args, **kwargs)
+
+        stop2 = threading.Event()
+        with mock.patch.object(collector, "write_history", blocked_history), \
+             mock.patch.object(collector, "CALLS_POLL_SECONDS", 0.05), \
+             mock.patch.object(collector, "write_calls", note_calls):
+            watcher2 = threading.Thread(target=collector.run_watch, args=(30.0, stop2))
+            watcher2.start()
+            self.assertTrue(started.wait(2))
+            deadline = time.monotonic() + 2
+            while not ticks and time.monotonic() < deadline:
+                time.sleep(0.02)
+            self.assertGreaterEqual(len(ticks), 1)
+            release.set()
+            stop2.set()
+            watcher2.join(timeout=5)
+        self.assertFalse(watcher2.is_alive())
+
+        self.assertEqual(hook_path.read_bytes(), hook_body)
+        published_calls = self.published / "calls"
+        for path in published_calls.rglob("*"):
+            blob = str(path.relative_to(self.published))
+            data = path.read_bytes() if path.is_file() else b""
+            for name in names + [late_name]:
+                self.assertNotIn(name, blob)
+                self.assertNotIn(name.encode(), data)
+            self.assertFalse(path.name.endswith(".tmp"))
+        rebuilt = {}
+        for path in self.planner_files():
+            record = json.loads(path.read_text(encoding="utf-8"))
+            rebuilt[(record["s"], record["step"])] = record
+        self.assertEqual(rebuilt[(self.s16("conv-old-1"), 99)]["origin"], "live")
+        self.assertEqual(len(rebuilt), len(self.planner_files()))
 
 
 if __name__ == "__main__":

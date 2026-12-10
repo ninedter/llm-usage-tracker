@@ -1,25 +1,30 @@
 # Antigravity bridge
 
-`collector.py` exports local, aggregate Antigravity usage for the LLM Usage
-Tracker. It needs only the Python 3.9+ standard library, so the macOS system
-`python3` works. It reads:
+`collector.py` exports local Antigravity usage for the LLM Usage Tracker. It
+needs only the Python 3.9+ standard library, so the macOS system `python3`
+works. It reads:
 
 - `conversation_summaries.db` from the App (`~/.gemini/antigravity`), the IDE
   (`antigravity-ide`) and the CLI (`antigravity-cli`). It selects only the
   conversation id, step count and last-modified time. Titles, previews,
-  workspaces, transcripts and the protobuf summary blob are never read.
+  workspaces and the protobuf summary blob are never read.
+- CLI planner rows in
+  `antigravity-cli/brain/<conversation>/.system_generated/logs/transcript_full.jsonl`.
+  Each accepted step is masked and published as one record. Raw conversation
+  ids are not written into published names or record bodies.
 - The documented CLI `statusLine` JSON payload on stdin.
 - Account quota pools from the signed-in CLI’s read-only `/quota` command.
 
-It never reads prompts, transcripts or account credentials. No identifiers,
-titles or paths are ever published.
+It does not read account credentials. Summary snapshots stay text-free. Planner
+records keep a masked reply and tool preview, capped at 2,000 characters and
+cleared when the row is older than 30 days.
 
 ## Directories and permissions
 
 | Directory | Default | Mode | Contents | Mount it? |
 | --- | --- | --- | --- | --- |
-| Published (`ANTIGRAVITY_USAGE_DIR`) | `~/.llm-usage-tracker/antigravity` | `0755` when the collector creates it | `history.json`, `session.json`, `analytics.json` and `quota.json`, each `0644`, sanitized aggregates only | Yes, read-only (`docker-compose.antigravity.yml`) |
-| Private (`ANTIGRAVITY_STATE_DIR`) | `~/.llm-usage-tracker/antigravity-state` | `0700` | `ledger.db` (`0600`, rollback journal, ids stored only as HMAC-SHA256 with a local random key) | **Never** |
+| Published (`ANTIGRAVITY_USAGE_DIR`) | `~/.llm-usage-tracker/antigravity` | `0755` when the collector creates it | `history.json`, `session.json`, `analytics.json` and `quota.json`, each `0644`, sanitized aggregates only. Also `calls/planner/<s16>/<step>.jsonl` (`0644`, one masked planner envelope per step) and hook records under `calls/hook/` | Yes, read-only (`docker-compose.antigravity.yml`) |
+| Private (`ANTIGRAVITY_STATE_DIR`) | `~/.llm-usage-tracker/antigravity-state` | `0700` | `ledger.db` (`0600`, rollback journal, ids stored only as HMAC-SHA256 with a local random key). Also `calls.db` and `calls.lock` (`0600`). `calls.db` is the planner checkpoint: cutover time, per-file high-water, cursors and generation. It is not the public snapshot writer | **Never** |
 
 - Snapshots are written with `mkstemp`, `fchmod 0644`, `fsync` and then
   `os.replace`. A reader never sees a partial file, and a hub container running
@@ -45,8 +50,23 @@ docker compose -f docker-compose.yml -f docker-compose.antigravity.yml exec trac
 
 ```sh
 python3 integrations/antigravity/collector.py history            # one scan
+python3 integrations/antigravity/collector.py calls              # finite planner sweep
 python3 integrations/antigravity/collector.py watch --interval 30
 ```
+
+`calls` walks every CLI transcript the checkpoint already knows, in bounded
+passes (1 MiB and 64 records each). It prints only the counters
+`readBytes`, `visited`, `written`, `skipped` and `pending`. `watch` runs two
+workers: history keeps `--interval` (default 30 s) and planner export ticks
+every 2 s. A slow history pass does not delay the planner worker.
+
+Restart continues from the private checkpoint. A crash after a planner file
+is replaced and before the cursor is saved republishes that same step; the
+bytes are compared first, so the file is not rewritten when it already
+matches. If a transcript disappears, accepted planner files stay on disk.
+`doctor` adds two count-only lines, `calls checkpoint: mode=… bytes=…` and
+`calls published: files=…`. It does not print record contents or conversation
+ids.
 
 How it reads a live database without disturbing Antigravity:
 
