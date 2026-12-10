@@ -230,6 +230,190 @@ describe("Codex usage", () => {
     type: "event_msg", timestamp, payload: { type, turn_id, ...fields },
   });
 
+  const at = Date.parse(timestamp);
+  const completed = (item: object, fields: object = {}) => turnEvent("item_completed", "t", {
+    thread_id: "c", started_at_ms: at - 1200, completed_at_ms: at, item, ...fields,
+  });
+
+  it("keeps distinct tool items and masks detail", () => {
+    let state = decoder.newCodexState("c");
+    const command = ["echo", "公開 password=value " + "x".repeat(2100)];
+    const first = completed({
+      type: "CommandExecution", id: "i1", command, aggregated_output: "done password=value",
+      status: "completed", exit_code: 7, duration: { secs: 1, nanos: 15000000 },
+    }, { call_id: "request" });
+    const step = (record: unknown, offset: number, nowMs = at) =>
+      decoder.decodeCodexStep(record, refAt(offset), state, "backfill", nowMs);
+    const cmd = step(first, 1)!;
+    const other = step(completed({ type: "CommandExecution", id: "i2", exit_code: 0 }, { call_id: "request" }), 2)!;
+    const args = { env: { OTHER: "omit-me", HC_TERMINAL_ID: "example" }, label: "lookup" };
+    const mcp = step(completed({
+      type: "McpToolCall", id: "m", tool: "lookup", server: "catalog", status: "completed", arguments: args,
+      result: { isError: true, content: [{ text: "failure password=value" }], internal: "omit-me" },
+    }, { response_id: "r" }), 3)!;
+    const file = step(completed({
+      type: "FileChange", id: "f", changes: { "sample.ts": "omit-me" }, stdout: "changed", stderr: "warning",
+    }), 4)!;
+    const search = step(completed({
+      type: "Extension", kind: "web.search", call_id: "w", query: "example", results: ["found"],
+    }), 5)!;
+    expect(cmd).toMatchObject({
+      step_id: "i1", session_id: "codex:c", agent_id: "codex:c", turn_id: "codex:c:turn:t",
+      call_id: null, exit_code: 7, duration_ms: 1015, duration_source: "native", outcome: "error",
+      input_bytes: Buffer.byteLength(JSON.stringify(command)), source_ref: JSON.stringify(refAt(1)),
+    });
+    expect(other).toMatchObject({ step_id: "i2", outcome: "ok" });
+    expect(mcp).toMatchObject({
+      tool_name: "lookup", mcp_server: "catalog", outcome: "error", call_id: "r",
+      input_bytes: Buffer.byteLength(JSON.stringify(args)),
+    });
+    expect(mcp.input_preview).toContain("example");
+    expect(mcp.result_preview).toContain("failure");
+    expect(JSON.parse(file.files_affected!)).toEqual(["sample.ts"]);
+    expect(file.result_preview).toContain("warning");
+    expect(search).toMatchObject({
+      step_id: "w", tool_name: "web_search", duration_source: "timestamps", duration_ms: 1200,
+      input_preview: "example", result_preview: '["found"]',
+    });
+    expect(cmd.input_preview).toHaveLength(2000);
+    expect(cmd.input_preview).toContain("公開");
+    for (const row of [cmd, other, mcp, file, search]) {
+      expect(JSON.stringify(row)).not.toContain("password=value");
+      expect(JSON.stringify(row)).not.toContain("omit-me");
+      expect(validateSyncRow("tool_steps_backfill", row)).toBeNull();
+    }
+    const old = step(first, 1, at + 30 * 86_400_000 + 1)!;
+    expect(old).toMatchObject({ input_preview: null, result_preview: null, input_bytes: cmd.input_bytes });
+
+    const replyText = "public password=value visible " + "a".repeat(2200);
+    const replyRef = refAt(6);
+    const usageRef = refAt(7);
+    const reply = completed({ type: "AgentMessage", content: [
+      { type: "Text", text: replyText }, { type: "Reasoning", text: "omit-me" },
+    ] });
+    expect(step(reply, replyRef.offset)).toBeNull();
+    const checkpoint = JSON.stringify(state);
+    expect(checkpoint).not.toContain("public");
+    expect(checkpoint).not.toContain("password=value");
+    state = JSON.parse(checkpoint);
+    const lookup = vi.fn(() => ({ ref: replyRef, record: reply }));
+    const replyCall = decoder.decodeCodexUsage(exactRecord(), usageRef, state, "backfill", at, lookup)!;
+    expect(lookup).toHaveBeenCalledWith(replyRef);
+    expect(replyCall.preview).toHaveLength(2000);
+    expect(replyCall.preview).toContain("public");
+    expect(replyCall.preview).toContain("visible");
+    expect(replyCall.preview).not.toContain("value");
+    expect(JSON.parse(replyCall.source_ref!)).toEqual(replyRef);
+    expect(replyRef.offset).not.toBe(usageRef.offset);
+    expect(JSON.stringify(state)).not.toContain("public");
+    expect(step(completed({ type: "AgentMessage", text: "neighbour" }, { turn_id: "other" }), 8)).toBeNull();
+    const foreignOnlyCall = decoder.decodeCodexUsage(exactRecord("second"), refAt(9), state, "live", at, lookup)!;
+    expect(foreignOnlyCall.preview).toBeNull();
+    expect(lookup).toHaveBeenCalledTimes(1);
+  });
+
+  it("requires a unique matching reply and consumes the interval even when lookup or accounting fails", () => {
+    const message = (id: string, fields: object = {}) => completed({
+      type: "AgentMessage", id, content: [
+        { type: "Text", text: id }, { type: "Text", text: " public" }, { type: "Reasoning", text: "private" },
+      ], ...fields,
+    });
+    const state = decoder.newCodexState("c");
+    const entries = new Map<number, { record: unknown; ref: ReturnType<typeof refAt> }>();
+    let offset = 0;
+    function collect(record: unknown) {
+      const ref = refAt(++offset);
+      entries.set(ref.offset, { record, ref });
+      expect(decoder.decodeCodexStep(record, ref, state, "live", at)).toBeNull();
+      return ref;
+    }
+    const lookup = (ref: ReturnType<typeof refAt>) => entries.get(ref.offset);
+    const consume = (id: string, now = at) =>
+      decoder.decodeCodexUsage(exactRecord(id), refAt(++offset), state, "live", now, lookup)!;
+    collect(message("a"));
+    collect(message("b"));
+    expect(consume("ambiguous").preview).toBeNull();
+    collect(message("c"));
+    collect(message("d", { response_id: "chosen" }));
+    expect(consume("chosen").preview).toBe("d public");
+    expect(consume("next").preview).toBeNull();
+    collect(message("e", { response_id: "unrelated" }));
+    expect(consume("other").preview).toBeNull();
+
+    collect(message("f"));
+    for (const turn of ["other", "t"]) decoder.decodeCodexUsage(context(turn, "m"), refAt(++offset), state, "live", at);
+    expect(consume("changed-turn").preview).toBeNull();
+    collect(message("g"));
+    const bad = { ...exactRecord(), timestamp: "invalid" };
+    expect(decoder.decodeCodexUsage(bad, refAt(++offset), state, "live", at, lookup)).toBeNull();
+    expect(consume("after-bad").preview).toBeNull();
+
+    const rotated = collect(message("h"));
+    entries.set(rotated.offset, { ref: rotated, record: message("wrong-item") });
+    expect(consume("rotated").preview).toBeNull();
+    collect(message("i"));
+    const missing = decoder.decodeCodexUsage(exactRecord("missing"), refAt(++offset), state, "live", at,
+      () => { throw new Error("source unavailable"); });
+    expect(missing).toMatchObject({ call_id: "missing", preview: null, usage_quality: "exact", input_tokens: 60 });
+    collect(message("j"));
+    expect(consume("expired", at + 30 * 86_400_000 + 1).preview).toBeNull();
+  });
+
+  it("preserves a stored reply across context enrichment and replay", async () => {
+    const { upsertModelCall } = await import("../store");
+    let state = decoder.newCodexState("c");
+    const reply = completed({ type: "AgentMessage", id: "reply", text: "public example" });
+    const lookup = () => ({ ref: refAt(1), record: reply });
+    const decode = (record: unknown, offset: number) =>
+      decoder.decodeCodexUsage(record, refAt(offset), state, "live", at, lookup)!;
+    function observe() {
+      decoder.decodeCodexStep(reply, refAt(1), state, "live", at);
+      return decode(exactRecord(), 2);
+    }
+    const first = observe();
+    expect(first.preview).toBe("public example");
+    expect(upsertModelCall(first)).toBe(true);
+    state = decoder.newCodexState("c");
+    expect(upsertModelCall(observe())).toBe(false);
+    const enriched = decode(count({ model_context_window: 258400 }), 3);
+    expect(enriched).toMatchObject({ preview: "public example", source_ref: JSON.stringify(refAt(1)), updated_at: at + 1 });
+    expect(upsertModelCall(enriched)).toBe(true);
+    expect(upsertModelCall(observe())).toBe(false);
+    expect(JSON.stringify(state)).not.toContain("public example");
+  });
+
+  it("retains step identity, versions and masked paths across storage and restart", async () => {
+    const { upsertToolStep, deleteSyncedRows } = await import("../store");
+    const db = (await import("@/lib/db")).getDb();
+    const state = decoder.newCodexState("c");
+    const step = (item: object, fields: object = {}, nowMs = at) =>
+      decoder.decodeCodexStep(completed(item, fields), refAt(1), state, "live", nowMs);
+    const change = { type: "FileChange", changes: { "sample-password=value": "body" } };
+    const first = step(change, { call_id: "f" })!;
+    expect(first).toMatchObject({ step_id: "f", call_id: null, outcome: "unknown", result_bytes: null });
+    expect(first.files_affected).toContain("REDACTED");
+    expect(JSON.stringify(first)).not.toContain("value");
+    expect(upsertToolStep(first)).toBe(true);
+    const later = step({ ...change, status: "cancelled" }, { call_id: "f", response_id: "r" }, at - 5)!;
+    expect(later).toMatchObject({ outcome: "cancelled", call_id: "r", updated_at: at + 1 });
+    expect(upsertToolStep(later)).toBe(true);
+    const read = () => db.prepare("SELECT sync_seq, updated_at FROM tool_steps WHERE step_id = 'f'").get();
+    const saved = read();
+    const replay = decoder.decodeCodexStep(completed(change, { call_id: "f" }), refAt(2),
+      decoder.newCodexState("c"), "backfill", at + 5000)!;
+    expect(replay).toEqual(later);
+    expect(upsertToolStep(replay)).toBe(false);
+    expect(read()).toEqual(saved);
+    expect(deleteSyncedRows("tool_steps", [["openai", "f"]])).toBe(1);
+    const deleted = db.prepare("SELECT deleted_at FROM sync_deletions WHERE table_name = 'tool_steps'").pluck().get() as number;
+    expect(step(change, { call_id: "f" }, at - 10)?.updated_at).toBe(deleted + 1);
+    expect(step({ type: "Reasoning" })).toBeNull();
+    expect(step({ type: "CommandExecution", id: "foreign" }, { thread_id: "foreign" })).toBeNull();
+    expect(step({ type: "CommandExecution" })).toBeNull();
+    expect(step({ type: "Unsupported" })).toBeNull();
+    expect(state.skippedStepRecords).toBe(2);
+  });
+
   it("joins terminal events to their own start", () => {
     let state = decoder.newCodexState("c");
     const decode = (record: unknown) => decoder.decodeCodexTurn(record, state, "live", 50000);
