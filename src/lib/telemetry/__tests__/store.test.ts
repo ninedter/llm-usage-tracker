@@ -272,3 +272,96 @@ it("updates a child before its cross-session parent arrives", () => {
     .toEqual([{ provider: "google", count: 1 }, { provider: "openai", count: 1 }]);
   expect(counter()).toBe(afterClear);
 });
+
+it("replaces model totals and freezes sessions without calls", async () => {
+  const { getSessionTokenUsage, upsertTokenUsage } = await import("@/lib/db");
+  const seed = {
+    session_id: "s", model: "gone", input_tokens: 40, output_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0, cost: 0, updated_at: 90,
+  };
+  upsertTokenUsage(seed);
+  upsertTokenUsage({ ...seed, model: "m" }, "anthropic", "remote");
+  upsertTokenUsage({ ...seed, session_id: "absent" });
+  store.upsertModelCall(call({
+    input_tokens: 10, output_tokens: 7, cache_read_tokens: 90, cache_write_tokens: 5, reasoning_tokens: 2,
+  }));
+  store.upsertModelCall(call({
+    call_id: "c2", input_tokens: 2, output_tokens: 3, cache_read_tokens: 1, updated_at: 123,
+  }));
+  store.upsertModelCall(call({ input_tokens: 50 }), "remote");
+  store.upsertModelCall(call({ provider: "openai", input_tokens: 60 }));
+  store.upsertModelCall(call({ call_id: "other", session_id: "other", input_tokens: 70 }));
+
+  const remote = getSessionTokenUsage("s", "remote");
+  store.deriveTokenUsage("s", "anthropic");
+  expect(getSessionTokenUsage("s", "local")).toEqual([expect.objectContaining({
+    model: "m", input_tokens: 12, output_tokens: 10, cache_read_tokens: 91, cache_write_tokens: 5,
+    cost: 0, updated_at: 123,
+  })]);
+  expect(d.prepare("SELECT table_name,row_key FROM sync_deletions WHERE machine_id='local'").all())
+    .toEqual([{ table_name: "token_usage", row_key: JSON.stringify(["s", "gone"]) }]);
+  expect(getSessionTokenUsage("s", "remote")).toEqual(remote);
+  const frozen = getSessionTokenUsage("absent", "local");
+  const sequence = counter();
+  store.deriveTokenUsage("absent", "anthropic");
+  expect(getSessionTokenUsage("absent", "local")).toEqual(frozen);
+  expect(counter()).toBe(sequence);
+});
+
+it.each([
+  { provider: "anthropic", cost: 0.25 },
+  { provider: "openai", cost: 0 },
+] as const)("corrects matching counts with provider $provider and cost $cost once", async ({ provider, cost }) => {
+  const { upsertTokenUsage, getSessionTokenUsage } = await import("@/lib/db");
+  const seed = {
+    session_id: "s", model: "m", input_tokens: 4, output_tokens: 0,
+    cache_read_tokens: 0, cache_write_tokens: 0, cost, updated_at: 110,
+  };
+  upsertTokenUsage(seed, provider, "remote");
+  upsertTokenUsage({ ...seed, model: "other" }, "openai", "remote");
+  store.upsertModelCall(call({ input_tokens: 4 }), "remote");
+  const read = (model: string) => getSessionTokenUsage("s", "remote").find(row => row.model === model);
+  const other = read("other");
+  const sequence = counter();
+  store.deriveTokenUsage("s", "anthropic", "remote");
+  const corrected = read("m");
+  expect(corrected).toMatchObject({
+    ...seed, provider: "anthropic", cost: 0, updated_at: 111, sync_seq: sequence + 1,
+  });
+  store.deriveTokenUsage("s", "anthropic", "remote");
+  expect(read("m")).toEqual(corrected);
+  expect(read("other")).toEqual(other);
+});
+
+it("versions restored and corrected model totals above their retained tombstone", async () => {
+  const { getSessionTokenUsage } = await import("@/lib/db");
+  const derive = () => store.deriveTokenUsage("s", "anthropic");
+  const readA = () => getSessionTokenUsage("s", "local").find(row => row.model === "A");
+  const pair = () => {
+    const row = readA();
+    return [row?.input_tokens, row?.updated_at];
+  };
+  const tombstone = () => d.prepare(`SELECT deleted_at FROM sync_deletions
+    WHERE machine_id = 'local' AND table_name = 'token_usage' AND row_key = ?`)
+    .pluck().get(JSON.stringify(["s", "A"]));
+
+  store.upsertModelCall(call({ call_id: "b", model: "B" }));
+  store.upsertModelCall(call({ model: "A", input_tokens: 4, updated_at: 100 }));
+  derive();
+  expect(pair()).toEqual([4, 100]);
+  vi.setSystemTime(200);
+  store.deleteSyncedRows("model_calls", [["anthropic", "c"]]);
+  derive();
+  expect(readA()).toBeUndefined();
+  expect(tombstone()).toBe(200);
+
+  for (const [input, version] of [[4, 201], [5, 202], [6, 203]]) {
+    store.upsertModelCall(call({ model: "A", input_tokens: input, updated_at: 150 }));
+    derive();
+    expect(pair()).toEqual([input, version]);
+  }
+  const last = readA();
+  derive();
+  expect(readA()).toEqual(last);
+  expect(tombstone()).toBe(200);
+});

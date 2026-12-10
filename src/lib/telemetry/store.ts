@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { getDb, setSetting } from "@/lib/db";
+import { getDb, getSessionTokenUsage, setSetting, upsertTokenUsage } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { grokHookSessionIds } from "@/lib/monitor/grok-live";
 import type { AgentLink, AgentRecord, DbProvider, FileIngestRow, ModelCallRow, ToolStepRow, TurnRow } from "@/types";
@@ -172,6 +172,45 @@ export function applyDeletionTombstone(
     if (!write.changes) return "stale";
     const deletion = prepare(db, deleteTargetSql(table) + " AND updated_at < ?").run(machineId, ...key, deletedAt);
     return deletion.changes ? "deleted" : "retained";
+  }).immediate();
+}
+
+export function deriveTokenUsage(sessionId: string, provider: DbProvider, machineId = LOCAL_MACHINE_ID): void {
+  const db = getDb();
+  db.transaction(() => {
+    const totals = prepare(db, `
+      SELECT model, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
+        SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
+        MAX(updated_at) AS updated_at
+      FROM model_calls WHERE machine_id = ? AND session_id = ? AND provider = ? GROUP BY model
+    `).all(machineId, sessionId, provider) as Pick<ModelCallRow,
+      "model" | "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens" | "updated_at">[];
+    if (!totals.length) return;
+
+    // Within this machine and session the legacy primary key is the model alone.
+    const remaining = new Map(getSessionTokenUsage(sessionId, machineId).map(row => [row.model, row]));
+    for (const total of totals) {
+      const previous = remaining.get(total.model);
+      remaining.delete(total.model);
+      if (previous && previous.provider === provider && previous.cost === 0 &&
+          previous.input_tokens === total.input_tokens && previous.output_tokens === total.output_tokens &&
+          previous.cache_read_tokens === total.cache_read_tokens && previous.cache_write_tokens === total.cache_write_tokens) {
+        continue;
+      }
+
+      const key = encodeDeletionKey("token_usage", [sessionId, total.model]);
+      const tombstone = prepare(db, `SELECT deleted_at FROM sync_deletions
+        WHERE machine_id = ? AND table_name = 'token_usage' AND row_key = ?`).get(machineId, key) as
+        { deleted_at: number } | undefined;
+      let version = total.updated_at;
+      if (previous) version = Math.max(version, previous.updated_at + 1);
+      if (tombstone) version = Math.max(version, tombstone.deleted_at + 1);
+      upsertTokenUsage({ ...total, session_id: sessionId, cost: 0, updated_at: version }, provider, machineId);
+    }
+    const staleKeys = Array.from(remaining.values())
+      .filter(row => row.provider === provider)
+      .map(row => [sessionId, row.model]);
+    deleteSyncedRows("token_usage", staleKeys, machineId);
   }).immediate();
 }
 
