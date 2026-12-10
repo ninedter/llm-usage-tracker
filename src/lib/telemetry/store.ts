@@ -1,8 +1,10 @@
 import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
-import { getDb } from "@/lib/db";
+import { getDb, setSetting } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import { grokHookSessionIds } from "@/lib/monitor/grok-live";
 import type { AgentLink, AgentRecord, DbProvider, FileIngestRow, ModelCallRow, ToolStepRow, TurnRow } from "@/types";
+import { deletionKeyColumns, encodeDeletionKey, type DeletionTable } from "./deletion-key";
 
 type RecordRow = ModelCallRow | ToolStepRow | TurnRow;
 type ContentColumn<R> = Exclude<keyof R & string, "origin" | "updated_at">;
@@ -121,6 +123,57 @@ export const applyInboundTurn = turns.applyInbound;
 export const recordProjections = {
   model_calls: calls.projection, tool_steps: steps.projection, turns: turns.projection,
 } as const;
+
+function deleteTargetSql(table: DeletionTable): string {
+  const [first, second] = deletionKeyColumns[table];
+  return `DELETE FROM ${table} WHERE machine_id = ? AND ${first} = ? AND ${second} = ?`;
+}
+
+const insertTombstone = `INSERT INTO sync_deletions (machine_id, table_name, row_key, deleted_at)
+  VALUES (?, ?, ?, ?) ON CONFLICT (machine_id, table_name, row_key) DO UPDATE SET`;
+
+export function deleteSyncedRows(table: DeletionTable, keys: unknown[][], machineId = LOCAL_MACHINE_ID): number {
+  if (!keys.length) return 0;
+  const db = getDb();
+  return db.transaction(() => {
+    let count = 0;
+    let hookSessions: Set<string> | undefined;
+    for (const key of keys) {
+      const encoded = encodeDeletionKey(table, key);
+      const row = prepare(db, deleteTargetSql(table) + " RETURNING provider, session_id, updated_at")
+        .get(machineId, ...key) as { provider: string; session_id: string; updated_at: number } | undefined;
+      if (!row) continue;
+      const deletedAt = Math.max(Date.now(), row.updated_at + 1);
+      prepare(db, `${insertTombstone} deleted_at = MAX(excluded.deleted_at, sync_deletions.deleted_at + 1)`)
+        .run(machineId, table, encoded, deletedAt);
+      if (machineId === LOCAL_MACHINE_ID) {
+        const flag = "telemetry_excluded_deletion:" + JSON.stringify([machineId, table, key]);
+        if (row.provider === "anthropic") hookSessions ??= new Set(grokHookSessionIds());
+        if (row.provider === "anthropic" && hookSessions?.has(row.session_id)) {
+          setSetting(flag, "1");
+        } else {
+          prepare(db, "DELETE FROM app_settings WHERE key = ?").run(flag);
+        }
+      }
+      count++;
+    }
+    return count;
+  }).immediate();
+}
+
+export function applyDeletionTombstone(
+  table: DeletionTable, key: unknown[], deletedAt: number, machineId: string,
+): "deleted" | "retained" | "stale" {
+  const encoded = encodeDeletionKey(table, key);
+  const db = getDb();
+  return db.transaction(() => {
+    const write = prepare(db, `${insertTombstone} deleted_at = excluded.deleted_at
+      WHERE excluded.deleted_at > sync_deletions.deleted_at`).run(machineId, table, encoded, deletedAt);
+    if (!write.changes) return "stale";
+    const deletion = prepare(db, deleteTargetSql(table) + " AND updated_at < ?").run(machineId, ...key, deletedAt);
+    return deletion.changes ? "deleted" : "retained";
+  }).immediate();
+}
 
 export function setAgentLink(agentId: string, link: AgentLink, machineId = LOCAL_MACHINE_ID): boolean {
   const result = prepare(getDb(), `
