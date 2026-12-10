@@ -1,4 +1,5 @@
 import { getDb } from "@/lib/db";
+import { isCollectorMode } from "@/lib/sync/outbox";
 import type { ModelCallRow } from "@/types";
 import { PRICE_SEED } from "./price-seed";
 
@@ -50,6 +51,111 @@ export function listPrices(): PriceRow[] {
   if (!seeded) seedPrices();
   return getDb().prepare(`SELECT model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok, cache_write_per_mtok,
     reasoning_per_mtok, source, as_of, updated_at FROM model_prices ORDER BY model_pattern`).all() as PriceRow[];
+}
+
+const PRICE_FIELDS = ["model_pattern", "input_per_mtok", "output_per_mtok", "cache_read_per_mtok", "cache_write_per_mtok",
+  "reasoning_per_mtok", "source", "as_of"] as const;
+
+const UPSERT_PRICE = `INSERT INTO model_prices (model_pattern, input_per_mtok, output_per_mtok, cache_read_per_mtok,
+    cache_write_per_mtok, reasoning_per_mtok, source, as_of, updated_at)
+  VALUES (@model_pattern, @input_per_mtok, @output_per_mtok, @cache_read_per_mtok, @cache_write_per_mtok,
+    @reasoning_per_mtok, @source, @as_of, @updated_at)
+  ON CONFLICT(model_pattern) DO UPDATE SET
+    input_per_mtok = excluded.input_per_mtok,
+    output_per_mtok = excluded.output_per_mtok,
+    cache_read_per_mtok = excluded.cache_read_per_mtok,
+    cache_write_per_mtok = excluded.cache_write_per_mtok,
+    reasoning_per_mtok = excluded.reasoning_per_mtok,
+    source = excluded.source,
+    as_of = excluded.as_of,
+    updated_at = excluded.updated_at`;
+
+type PriceFailure = Error & { code: "INVALID_INPUT" | "HUB_ONLY" };
+
+function failPrice(code: PriceFailure["code"], message: string): never {
+  throw Object.assign(new Error(message), { code });
+}
+
+function finiteRate(value: unknown, field: string): number {
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
+    failPrice("INVALID_INPUT", `${field} must be a finite nonnegative number`);
+  }
+  return value;
+}
+
+function modelPattern(value: unknown): string {
+  const wildcard = "model_pattern must be a nonblank literal or a single trailing wildcard";
+  if (typeof value !== "string" || value.length === 0 || value !== value.trim()) failPrice("INVALID_INPUT", wildcard);
+  const star = value.indexOf("*");
+  if (star === -1) return value;
+  const prefix = value.slice(0, -1);
+  if (star !== value.length - 1 || prefix.length === 0 || prefix !== prefix.trim() || prefix.includes("*")) {
+    failPrice("INVALID_INPUT", wildcard);
+  }
+  return value;
+}
+
+function sourceUrl(value: unknown): string {
+  const message = "source must be an absolute http(s) URL";
+  if (typeof value !== "string" || value.length === 0 || value !== value.trim()) failPrice("INVALID_INPUT", message);
+  let url: URL;
+  try {
+    url = new URL(value);
+  } catch {
+    failPrice("INVALID_INPUT", message);
+  }
+  if ((url.protocol !== "http:" && url.protocol !== "https:") || url.hostname.length === 0) failPrice("INVALID_INPUT", message);
+  return value;
+}
+
+function asOf(value: unknown): string {
+  const message = "as_of must be a round-trippable YYYY-MM-DD date";
+  if (typeof value !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(value)) failPrice("INVALID_INPUT", message);
+  const [year, month, day] = value.split("-").map(Number);
+  const utc = new Date(Date.UTC(year, month - 1, day));
+  const monthText = String(utc.getUTCMonth() + 1).padStart(2, "0");
+  const dayText = String(utc.getUTCDate()).padStart(2, "0");
+  if (`${utc.getUTCFullYear()}-${monthText}-${dayText}` !== value) failPrice("INVALID_INPUT", message);
+  return value;
+}
+
+function parsePrice(value: unknown): Omit<PriceRow, "updated_at"> {
+  if (!isRecord(value) || PRICE_FIELDS.some(field => !Object.hasOwn(value, field)) || Object.keys(value).length !== PRICE_FIELDS.length) {
+    failPrice("INVALID_INPUT", "Each price must have exactly the price fields");
+  }
+  const reasoning = value.reasoning_per_mtok;
+  return {
+    model_pattern: modelPattern(value.model_pattern),
+    input_per_mtok: finiteRate(value.input_per_mtok, "input_per_mtok"),
+    output_per_mtok: finiteRate(value.output_per_mtok, "output_per_mtok"),
+    cache_read_per_mtok: finiteRate(value.cache_read_per_mtok, "cache_read_per_mtok"),
+    cache_write_per_mtok: finiteRate(value.cache_write_per_mtok, "cache_write_per_mtok"),
+    reasoning_per_mtok: reasoning === null ? null : finiteRate(reasoning, "reasoning_per_mtok"),
+    source: sourceUrl(value.source),
+    as_of: asOf(value.as_of),
+  };
+}
+
+/**
+ * Upserts only the supplied patterns in one transaction and returns the full snapshot, sorted by `model_pattern`.
+ * `updated_at` is the server clock. Seeding still runs on a collector; editing throws `HUB_ONLY`.
+ */
+export function putPrices(rows: Omit<PriceRow, "updated_at">[]): PriceRow[] {
+  if (isCollectorMode()) failPrice("HUB_ONLY", "Prices are read and edited on the hub");
+  if (!Array.isArray(rows) || rows.length === 0) failPrice("INVALID_INPUT", "prices must be a nonempty array");
+  const parsed = rows.map(parsePrice);
+  const seen = new Set<string>();
+  for (const row of parsed) {
+    if (seen.has(row.model_pattern)) failPrice("INVALID_INPUT", `duplicate model_pattern ${row.model_pattern}`);
+    seen.add(row.model_pattern);
+  }
+  const updated_at = Date.now();
+  const db = getDb();
+  const upsert = db.prepare(UPSERT_PRICE);
+  db.transaction(() => {
+    for (const row of parsed) upsert.run({ ...row, updated_at });
+  })();
+  return listPrices();
 }
 
 /** A call's estimated weight in USD at the current prices; null when any part of it has no price. */
