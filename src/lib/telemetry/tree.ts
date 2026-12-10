@@ -1,4 +1,5 @@
-import { getDb } from "@/lib/db";
+import { getDb, STALE_SESSION_MS } from "@/lib/db";
+import { grokHookScope } from "@/lib/monitor/grok-hook-scope";
 import { isDbProvider } from "@/lib/provider-param";
 import type { AgentLink, DbProvider, SourceRef } from "@/types";
 import {
@@ -613,15 +614,7 @@ interface TurnJoin {
   session_updated_at: number | null;
 }
 
-function joinedTurn(call: BurnCall): { tracker_hook_ms: number | null; turn: TreeTurn | null } {
-  if (call.turn_id === null) return { tracker_hook_ms: null, turn: null };
-  const row = getDb().prepare(`
-    SELECT t.ended_at AS ended_at, t.outcome AS outcome, t.tracker_hook_ms AS tracker_hook_ms,
-      s.status AS session_status, s.ended_at AS session_ended_at, s.updated_at AS session_updated_at
-    FROM turns t
-    LEFT JOIN sessions s ON s.machine_id = t.machine_id AND s.id = t.session_id
-    WHERE t.machine_id = ? AND t.provider = ? AND t.turn_id = ?
-  `).get(call.machine_id, call.provider, call.turn_id) as TurnJoin | undefined;
+function summarizeTurn(row: TurnJoin | undefined, now = Date.now()): { tracker_hook_ms: number | null; turn: TreeTurn | null } {
   if (!row) return { tracker_hook_ms: null, turn: null };
   if (row.ended_at !== null || row.outcome !== "running") {
     return {
@@ -634,7 +627,19 @@ function joinedTurn(call: BurnCall): { tracker_hook_ms: number | null; turn: Tre
     ended_at: row.session_ended_at,
     updated_at: row.session_updated_at,
   };
-  return { tracker_hook_ms: row.tracker_hook_ms, turn: openTurnBound(session, Date.now()) };
+  return { tracker_hook_ms: row.tracker_hook_ms, turn: openTurnBound(session, now) };
+}
+
+function joinedTurn(call: BurnCall): { tracker_hook_ms: number | null; turn: TreeTurn | null } {
+  if (call.turn_id === null) return { tracker_hook_ms: null, turn: null };
+  const row = getDb().prepare(`
+    SELECT t.ended_at AS ended_at, t.outcome AS outcome, t.tracker_hook_ms AS tracker_hook_ms,
+      s.status AS session_status, s.ended_at AS session_ended_at, s.updated_at AS session_updated_at
+    FROM turns t
+    LEFT JOIN sessions s ON s.machine_id = t.machine_id AND s.id = t.session_id
+    WHERE t.machine_id = ? AND t.provider = ? AND t.turn_id = ?
+  `).get(call.machine_id, call.provider, call.turn_id) as TurnJoin | undefined;
+  return summarizeTurn(row);
 }
 
 function hasChildren(ctx: Placement, ref: NodeRef): boolean {
@@ -809,4 +814,340 @@ export function readBurnTree(q: BurnQuery, parent: string | null, limit: number,
   if (!ref) return { nodes: [], next_offset: null };
   rankPage(ctx, rankFor(decoded.kind));
   return pageRefs(ctx, childrenOf(ctx, ref), parent, offset, limit);
+}
+
+export interface LiveSessionRef {
+  machine_id: string;
+  session_id: string;
+}
+
+export interface LiveCall {
+  machine_id: string;
+  provider: DbProvider;
+  call_id: string;
+  session_id: string;
+  agent_id: string;
+  turn_id: string | null;
+  model: string;
+  skill: string | null;
+  started_at: number | null;
+  ended_at: number;
+  latency_ms: number | null;
+  usage_quality: string;
+  source: SourceRef | null;
+  tracker_hook_ms: number | null;
+  turn: TreeTurn | null;
+}
+
+export interface LiveStep {
+  machine_id: string;
+  provider: DbProvider;
+  step_id: string;
+  session_id: string;
+  agent_id: string;
+  call_id: string | null;
+  turn_id: string | null;
+  tool_name: string;
+  skill: string | null;
+  started_at: number | null;
+  ended_at: number | null;
+  duration_ms: number | null;
+  outcome: string;
+  source: SourceRef | null;
+}
+
+export interface LiveAgent {
+  machine_id: string;
+  session_id: string;
+  agent_id: string;
+  parent_machine_id: string | null;
+  parent_session_id: string | null;
+  parent_agent_id: string | null;
+  kind: "work" | "approval_review";
+  launch_method: AgentLink["launch_method"] | null;
+  link_quality: AgentLink["link_quality"] | null;
+  status: string;
+  active_skill: string | null;
+  children: LiveAgent[];
+  calls: LiveCall[];
+  steps: LiveStep[];
+}
+
+export interface LiveSnapshot {
+  roots: LiveAgent[];
+  removed_sessions: LiveSessionRef[];
+}
+
+interface LiveIdentity {
+  machine_id: string;
+  agent_id: string;
+  session_id: string;
+  status: string;
+  kind: string | null;
+  launch_method: string | null;
+}
+
+interface CallSql {
+  machine_id: string;
+  provider: string;
+  call_id: string;
+  session_id: string;
+  agent_id: string;
+  turn_id: string | null;
+  model: string;
+  skill: string | null;
+  started_at: number | null;
+  ended_at: number;
+  latency_ms: number | null;
+  usage_quality: string;
+  source_ref: string | null;
+  updated_at: number;
+  turn_ended_at: number | null;
+  turn_outcome: string | null;
+  tracker_hook_ms: number | null;
+  session_status: string | null;
+  session_ended_at: number | null;
+  session_updated_at: number | null;
+}
+
+interface StepSql {
+  machine_id: string;
+  provider: string;
+  step_id: string;
+  session_id: string;
+  agent_id: string;
+  call_id: string | null;
+  turn_id: string | null;
+  tool_name: string;
+  skill: string | null;
+  started_at: number | null;
+  ended_at: number | null;
+  duration_ms: number | null;
+  outcome: string;
+  source_ref: string | null;
+  updated_at: number;
+}
+
+function compareIdDesc(left: string, right: string): number {
+  return left < right ? 1 : left > right ? -1 : 0;
+}
+
+function liveCalls(machineId: string, agentId: string, limit: number, now: number): LiveCall[] {
+  const rows = getDb().prepare(`
+    SELECT c.machine_id, c.provider, c.call_id, c.session_id, c.agent_id, c.turn_id, c.model, c.skill,
+      c.started_at, c.ended_at, c.latency_ms, c.usage_quality, c.source_ref, c.updated_at,
+      t.ended_at AS turn_ended_at, t.outcome AS turn_outcome, t.tracker_hook_ms AS tracker_hook_ms,
+      s.status AS session_status, s.ended_at AS session_ended_at, s.updated_at AS session_updated_at
+    FROM model_calls c
+    LEFT JOIN turns t ON t.machine_id = c.machine_id AND t.provider = c.provider AND t.turn_id = c.turn_id
+    LEFT JOIN sessions s ON s.machine_id = t.machine_id AND s.id = t.session_id
+    WHERE c.machine_id = ? AND c.agent_id = ?
+    ORDER BY c.ended_at DESC, c.call_id DESC
+    LIMIT ?
+  `).all(machineId, agentId, limit) as CallSql[];
+  return dedupeBurnCalls(rows).sort((a, b) => b.ended_at - a.ended_at || compareIdDesc(a.call_id, b.call_id))
+    .map((row): LiveCall => {
+      const provider = isDbProvider(row.provider) ? row.provider : "anthropic";
+      const joined = row.turn_outcome === null ? { tracker_hook_ms: null, turn: null } : summarizeTurn({
+        ended_at: row.turn_ended_at,
+        outcome: row.turn_outcome,
+        tracker_hook_ms: row.tracker_hook_ms,
+        session_status: row.session_status,
+        session_ended_at: row.session_ended_at,
+        session_updated_at: row.session_updated_at,
+      }, now);
+      return {
+        machine_id: row.machine_id,
+        provider,
+        call_id: row.call_id,
+        session_id: row.session_id,
+        agent_id: row.agent_id,
+        turn_id: row.turn_id,
+        model: row.model,
+        skill: row.skill,
+        started_at: row.started_at,
+        ended_at: row.ended_at,
+        latency_ms: row.latency_ms,
+        usage_quality: row.usage_quality,
+        source: parseSource(row.source_ref),
+        tracker_hook_ms: joined.tracker_hook_ms,
+        turn: joined.turn,
+      };
+    });
+}
+
+function liveSteps(machineId: string, agentId: string, limit: number): LiveStep[] {
+  const rows = getDb().prepare(`
+    SELECT machine_id, provider, step_id, session_id, agent_id, call_id, turn_id, tool_name, skill,
+      started_at, ended_at, duration_ms, outcome, source_ref, updated_at
+    FROM tool_steps
+    WHERE machine_id = ? AND agent_id = ?
+    ORDER BY COALESCE(started_at, ended_at, updated_at) DESC, step_id DESC
+    LIMIT ?
+  `).all(machineId, agentId, limit) as StepSql[];
+  return rows.sort((a, b) => {
+    const left = a.started_at ?? a.ended_at ?? a.updated_at;
+    const right = b.started_at ?? b.ended_at ?? b.updated_at;
+    return right - left || compareIdDesc(a.step_id, b.step_id);
+  }).map((row): LiveStep => ({
+    machine_id: row.machine_id,
+    provider: isDbProvider(row.provider) ? row.provider : "anthropic",
+    step_id: row.step_id,
+    session_id: row.session_id,
+    agent_id: row.agent_id,
+    call_id: row.call_id,
+    turn_id: row.turn_id,
+    tool_name: row.tool_name,
+    skill: row.skill,
+    started_at: row.started_at,
+    ended_at: row.ended_at,
+    duration_ms: row.duration_ms,
+    outcome: row.outcome,
+    source: parseSource(row.source_ref),
+  }));
+}
+
+function runningSkill(machineId: string, agentId: string, now: number): string | null {
+  const row = getDb().prepare(`
+    SELECT st.skill AS skill, t.ended_at AS ended_at, t.outcome AS outcome, t.tracker_hook_ms AS tracker_hook_ms,
+      s.status AS session_status, s.ended_at AS session_ended_at, s.updated_at AS session_updated_at
+    FROM tool_steps st
+    LEFT JOIN turns t ON t.machine_id = st.machine_id AND t.provider = st.provider AND t.turn_id = st.turn_id
+    LEFT JOIN sessions s ON s.machine_id = t.machine_id AND s.id = t.session_id
+    WHERE st.machine_id = ? AND st.agent_id = ? AND st.tool_name = 'Skill'
+      AND st.outcome = 'running' AND st.ended_at IS NULL
+    ORDER BY COALESCE(st.started_at, st.ended_at, st.updated_at) DESC, st.step_id DESC
+    LIMIT 1
+  `).get(machineId, agentId) as (TurnJoin & { skill: string | null }) | undefined;
+  if (!row?.skill) return null;
+  const summary = summarizeTurn(row, now);
+  return summary.turn?.status === "running" ? row.skill : null;
+}
+
+function activeSkill(machineId: string, agentId: string, now: number): string | null {
+  const explicit = runningSkill(machineId, agentId, now);
+  if (explicit) return explicit;
+  // Newest call on an ongoing turn, independent of the display limit. A null skill stays null.
+  const row = getDb().prepare(`
+    SELECT c.skill AS skill, t.ended_at AS ended_at, t.outcome AS outcome, t.tracker_hook_ms AS tracker_hook_ms,
+      s.status AS session_status, s.ended_at AS session_ended_at, s.updated_at AS session_updated_at
+    FROM model_calls c
+    JOIN turns t ON t.machine_id = c.machine_id AND t.provider = c.provider AND t.turn_id = c.turn_id
+    JOIN sessions s ON s.machine_id = t.machine_id AND s.id = t.session_id
+    WHERE c.machine_id = ? AND c.agent_id = ?
+      AND t.outcome = 'running' AND t.ended_at IS NULL
+      AND s.status = 'active' AND s.updated_at >= ?
+    ORDER BY c.ended_at DESC, c.call_id DESC
+    LIMIT 1
+  `).get(machineId, agentId, now - STALE_SESSION_MS) as (TurnJoin & { skill: string | null }) | undefined;
+  if (!row) return null;
+  const summary = summarizeTurn(row, now);
+  return summary.turn?.status === "running" ? row.skill : null;
+}
+
+function compareLiveAgents(left: LiveAgent, right: LiveAgent): number {
+  return compareText(
+    [left.machine_id, left.session_id, left.agent_id],
+    [right.machine_id, right.session_id, right.agent_id],
+  );
+}
+
+function containsSession(agent: LiveAgent, machineId: string, sessionId: string): boolean {
+  if (agent.machine_id === machineId && agent.session_id === sessionId) return true;
+  return agent.children.some(child => containsSession(child, machineId, sessionId));
+}
+
+/**
+ * Working and idle agents of fresh active sessions, plus structural ancestors of those
+ * agents, for every provider. A scoped session that is no longer in that forest is an
+ * empty tombstone the client can drop.
+ */
+export function readLiveTree(n: number, machine?: string, session?: string): LiveSnapshot {
+  if (!Number.isSafeInteger(n) || n < 1 || n > 100) reject("limit must be an integer from 1 to 100");
+  if (session !== undefined && !machine) reject("session requires a concrete machine");
+  const now = Date.now();
+  const database = getDb();
+  const grok = grokHookScope(undefined, machine);
+  const values: unknown[] = [now - STALE_SESSION_MS];
+  const machineSql = machine ? " AND a.machine_id = ?" : "";
+  if (machine) values.push(machine);
+  const current = database.prepare(`
+    SELECT a.machine_id, a.id, a.session_id, a.status, a.kind, a.launch_method
+    FROM agents a
+    JOIN sessions s ON s.machine_id = a.machine_id AND s.id = a.session_id
+    WHERE a.status IN ('working', 'idle') AND s.status = 'active' AND s.updated_at >= ?${machineSql}${grok.sql}
+  `).all(...values, ...grok.args) as {
+    machine_id: string; id: string; session_id: string; status: string; kind: string | null; launch_method: string | null;
+  }[];
+
+  const graph = readBurnGraph();
+  const identities = new Map<string, LiveIdentity>();
+  const readOne = database.prepare(`
+    SELECT machine_id, id, session_id, status, kind, launch_method FROM agents WHERE machine_id = ? AND id = ?
+  `);
+  const include = (machineId: string, agentId: string) => {
+    const key = agentOwnershipKey(machineId, agentId);
+    if (identities.has(key)) return;
+    const known = current.find(row => row.machine_id === machineId && row.id === agentId);
+    const stored = known ?? readOne.get(machineId, agentId) as {
+      machine_id: string; id: string; session_id: string; status: string; kind: string | null; launch_method: string | null;
+    } | undefined;
+    if (!stored) return;
+    identities.set(key, {
+      machine_id: stored.machine_id,
+      agent_id: stored.id,
+      session_id: stored.session_id,
+      status: stored.status,
+      kind: stored.kind,
+      launch_method: stored.launch_method,
+    });
+    const parent = graph.parent(machineId, agentId);
+    if (parent?.agent_id) include(machineId, parent.agent_id);
+  };
+  for (const row of current) include(row.machine_id, row.id);
+
+  const built = new Map<string, LiveAgent>();
+  for (const identity of identities.values()) {
+    const parent = graph.parent(identity.machine_id, identity.agent_id);
+    const node = graph.node(identity.machine_id, identity.agent_id);
+    const calls = liveCalls(identity.machine_id, identity.agent_id, n, now);
+    built.set(agentOwnershipKey(identity.machine_id, identity.agent_id), {
+      machine_id: identity.machine_id,
+      session_id: identity.session_id,
+      agent_id: identity.agent_id,
+      parent_machine_id: parent ? identity.machine_id : null,
+      parent_session_id: parent?.session_id ?? null,
+      parent_agent_id: parent?.agent_id ?? null,
+      kind: node?.kind === "approval_review" || identity.kind === "approval_review" ? "approval_review" : "work",
+      launch_method: node?.launch_method ?? (identity.launch_method as AgentLink["launch_method"] | null),
+      link_quality: parent?.link_quality ?? null,
+      status: identity.status,
+      active_skill: activeSkill(identity.machine_id, identity.agent_id, now),
+      children: [],
+      calls,
+      steps: liveSteps(identity.machine_id, identity.agent_id, n),
+    });
+  }
+
+  const roots: LiveAgent[] = [];
+  for (const agent of built.values()) {
+    const parent = agent.parent_agent_id
+      ? built.get(agentOwnershipKey(agent.machine_id, agent.parent_agent_id))
+      : undefined;
+    if (parent) parent.children.push(agent);
+    else roots.push(agent);
+  }
+  const sortTree = (agent: LiveAgent) => {
+    agent.children.sort(compareLiveAgents);
+    for (const child of agent.children) sortTree(child);
+  };
+  roots.sort(compareLiveAgents);
+  for (const root of roots) sortTree(root);
+
+  if (session === undefined || machine === undefined) return { roots, removed_sessions: [] };
+  const kept = roots.filter(root => containsSession(root, machine, session));
+  return {
+    roots: kept,
+    removed_sessions: kept.length === 0 ? [{ machine_id: machine, session_id: session }] : [],
+  };
 }

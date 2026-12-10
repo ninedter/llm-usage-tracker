@@ -3,6 +3,7 @@ import type Database from "better-sqlite3";
 import { getDb, getSessionTokenUsage, setSetting, upsertTokenUsage } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { grokHookSessionIds } from "@/lib/monitor/grok-live";
+import { broadcastEvent } from "@/lib/ws";
 import type { AgentLink, AgentRecord, DbProvider, FileIngestRow, ModelCallRow, QuotaSampleRow, ToolStepRow, TurnRow } from "@/types";
 import { deletionKeyColumns, encodeDeletionKey, type DeletionTable } from "./deletion-key";
 
@@ -41,6 +42,106 @@ export const PREVIEW_MAX_AGE_MS = 30 * 86_400_000;
 
 function contentHash(values: readonly unknown[]): string {
   return createHash("sha1").update(JSON.stringify(values)).digest("hex");
+}
+
+interface LiveNote {
+  machineId: string;
+  sessions: Set<string>;
+  confirm: () => boolean;
+}
+
+const liveNotes = new Map<string, LiveNote>();
+let liveFlushScheduled = false;
+
+function rememberLive(key: string, machineId: string, sessions: readonly string[], confirm: () => boolean) {
+  const existing = liveNotes.get(key);
+  if (existing) {
+    for (const sessionId of sessions) if (sessionId) existing.sessions.add(sessionId);
+    existing.confirm = confirm;
+  } else {
+    const set = new Set<string>();
+    for (const sessionId of sessions) if (sessionId) set.add(sessionId);
+    liveNotes.set(key, { machineId, sessions: set, confirm });
+  }
+  if (liveFlushScheduled) return;
+  liveFlushScheduled = true;
+  queueMicrotask(flushLiveNotes);
+}
+
+function flushLiveNotes() {
+  let database: Database.Database;
+  try {
+    database = getDb();
+    if (!database.open) throw new Error("closed");
+  } catch {
+    liveFlushScheduled = false;
+    liveNotes.clear();
+    return;
+  }
+  if (database.inTransaction) {
+    queueMicrotask(flushLiveNotes);
+    return;
+  }
+  liveFlushScheduled = false;
+  const notes = [...liveNotes.values()];
+  liveNotes.clear();
+  const byMachine = new Map<string, Set<string>>();
+  for (const note of notes) {
+    let committed = false;
+    try { committed = note.confirm(); } catch { committed = false; }
+    if (!committed) continue;
+    const sessions = byMachine.get(note.machineId) ?? new Set<string>();
+    for (const sessionId of note.sessions) sessions.add(sessionId);
+    byMachine.set(note.machineId, sessions);
+  }
+  for (const [machine_id, sessions] of byMachine) {
+    if (sessions.size === 0) continue;
+    broadcastEvent({ type: "telemetry_updated", data: { machine_id, session_ids: [...sessions].sort() } });
+  }
+}
+
+function noteLiveRow(
+  table: string, idColumn: string, machineId: string, provider: string, id: string, sessionId: string, hash: string,
+) {
+  rememberLive(`row\0${table}\0${machineId}\0${provider}\0${id}`, machineId, [sessionId], () => {
+    const found = prepare(getDb(),
+      `SELECT row_hash FROM ${table} WHERE machine_id = ? AND provider = ? AND ${idColumn} = ?`,
+    ).get(machineId, provider, id) as { row_hash: string } | undefined;
+    return found?.row_hash === hash;
+  });
+}
+
+function noteLiveRemoval(
+  table: string, idColumn: string, machineId: string, provider: string, id: string, sessionId: string,
+) {
+  rememberLive(`row\0${table}\0${machineId}\0${provider}\0${id}`, machineId, [sessionId], () => {
+    const found = prepare(getDb(),
+      `SELECT 1 AS present FROM ${table} WHERE machine_id = ? AND provider = ? AND ${idColumn} = ?`,
+    ).get(machineId, provider, id);
+    return found === undefined;
+  });
+}
+
+function agentSessions(machineId: string, agent: {
+  session_id: string;
+  parent_agent_id?: string | null;
+  link_parent_session_id?: string | null;
+  link_parent_agent_id?: string | null;
+}): string[] {
+  const sessions = new Set<string>();
+  if (agent.session_id) sessions.add(agent.session_id);
+  if (agent.link_parent_session_id) sessions.add(agent.link_parent_session_id);
+  for (const parentId of [agent.parent_agent_id, agent.link_parent_agent_id]) {
+    if (!parentId) continue;
+    const parent = prepare(getDb(), "SELECT session_id FROM agents WHERE machine_id = ? AND id = ?")
+      .get(machineId, parentId) as { session_id: string } | undefined;
+    if (parent?.session_id) sessions.add(parent.session_id);
+  }
+  return [...sessions];
+}
+
+function noteAgent(machineId: string, agentId: string, sessions: readonly string[], confirm: () => boolean) {
+  rememberLive(`agent\0${machineId}\0${agentId}`, machineId, sessions, confirm);
 }
 
 // Columns follow the canonical DDL order even on databases upgraded via ALTER TABLE.
@@ -128,6 +229,9 @@ function recordTable<R extends RecordRow>(
         return "unchanged";
       }
       prepare(db, upsertSql).run(...values, row.origin, row.updated_at, hash, ...(previews.length ? [clearedAt] : []));
+      if (!inbound && row.origin === "live") {
+        noteLiveRow(table, id, machineId, row.provider, String(row[id]), row.session_id, hash);
+      }
       return "written";
     }).immediate();
   }
@@ -238,6 +342,9 @@ function deleteRowsWithRoster(
     const row = prepare(db, deleteTargetSql(table) + " RETURNING provider, session_id, updated_at")
       .get(machineId, ...key) as { provider: string; session_id: string; updated_at: number } | undefined;
     if (!row) continue;
+    if (table !== "token_usage") {
+      noteLiveRemoval(table, deletionKeyColumns[table][1], machineId, String(key[0]), String(key[1]), row.session_id);
+    }
     const deletedAt = Math.max(Date.now(), row.updated_at + 1);
     prepare(db, `${insertTombstone} deleted_at = MAX(excluded.deleted_at, sync_deletions.deleted_at + 1)`)
       .run(machineId, table, encoded, deletedAt);
@@ -312,6 +419,15 @@ export function deriveTokenUsage(sessionId: string, provider: DbProvider, machin
 }
 
 export function setAgentLink(agentId: string, link: AgentLink, machineId = LOCAL_MACHINE_ID): boolean {
+  const previous = prepare(getDb(), `
+    SELECT session_id, parent_agent_id, link_parent_session_id, link_parent_agent_id
+    FROM agents WHERE id = ? AND machine_id = ?
+  `).get(agentId, machineId) as {
+    session_id: string;
+    parent_agent_id: string | null;
+    link_parent_session_id: string | null;
+    link_parent_agent_id: string | null;
+  } | undefined;
   const result = prepare(getDb(), `
     UPDATE agents SET
       launch_method = @launch_method,
@@ -323,7 +439,25 @@ export function setAgentLink(agentId: string, link: AgentLink, machineId = LOCAL
       AND (launch_method IS NOT @launch_method OR link_quality IS NOT @link_quality
         OR link_parent_session_id IS NOT @link_parent_session_id OR link_parent_agent_id IS NOT @link_parent_agent_id)
   `).run({ ...link, agentId, machineId });
-  return result.changes > 0;
+  if (result.changes === 0 || !previous) return result.changes > 0;
+  const sessions = new Set<string>([
+    ...agentSessions(machineId, previous),
+    ...agentSessions(machineId, {
+      session_id: previous.session_id, parent_agent_id: previous.parent_agent_id, ...link,
+    }),
+  ]);
+  noteAgent(machineId, agentId, [...sessions], () => {
+    const row = prepare(getDb(), `
+      SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id
+      FROM agents WHERE id = ? AND machine_id = ?
+    `).get(agentId, machineId) as AgentLink | undefined;
+    return !!row
+      && row.launch_method === link.launch_method
+      && row.link_quality === link.link_quality
+      && row.link_parent_session_id === link.link_parent_session_id
+      && row.link_parent_agent_id === link.link_parent_agent_id;
+  });
+  return true;
 }
 
 const agentFieldColumns = ["transcript_agent_id", "herdr_terminal", "model", "kind"] as const;
@@ -335,11 +469,27 @@ export function setAgentFields(agentId: string, fields: AgentFields, machineId =
 
   const assignments = columns.map(column => `${column} = @${column}`).join(", ");
   const differences = columns.map(column => `${column} IS NOT @${column}`).join(" OR ");
+  const previous = prepare(getDb(), `
+    SELECT session_id, parent_agent_id, link_parent_session_id, link_parent_agent_id
+    FROM agents WHERE id = ? AND machine_id = ?
+  `).get(agentId, machineId) as {
+    session_id: string;
+    parent_agent_id: string | null;
+    link_parent_session_id: string | null;
+    link_parent_agent_id: string | null;
+  } | undefined;
   const result = prepare(getDb(), `
     UPDATE agents SET ${assignments}
     WHERE id = @agentId AND machine_id = @machineId AND (${differences})
   `).run({ ...fields, agentId, machineId });
-  return result.changes > 0;
+  if (result.changes === 0 || !previous) return result.changes > 0;
+  noteAgent(machineId, agentId, agentSessions(machineId, previous), () => {
+    const listed = columns.join(", ");
+    const row = prepare(getDb(), `SELECT ${listed} FROM agents WHERE id = ? AND machine_id = ?`)
+      .get(agentId, machineId) as Record<string, unknown> | undefined;
+    return !!row && columns.every(column => row[column] === fields[column]);
+  });
+  return true;
 }
 
 export function getFileIngest(provider: DbProvider, filePath: string): FileIngestRow | null {
