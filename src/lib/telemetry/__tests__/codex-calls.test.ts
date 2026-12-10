@@ -225,4 +225,73 @@ describe("Codex usage", () => {
     expect(row).toMatchObject({ input_tokens: 0, cache_read_tokens: 3, output_tokens: 0, context_window: null });
     expect(validateSyncRow("model_calls", row)).toBeNull();
   });
+
+  const turnEvent = (type: string, turn_id: string, fields: object = {}) => ({
+    type: "event_msg", timestamp, payload: { type, turn_id, ...fields },
+  });
+
+  it("joins terminal events to their own start", () => {
+    let state = decoder.newCodexState("c");
+    const decode = (record: unknown) => decoder.decodeCodexTurn(record, state, "live", 50000);
+    const start = decode(turnEvent("task_started", "t", { started_at: 10 }));
+    expect(start).toMatchObject({ turn_id: "codex:c:turn:t", started_at: 10000, outcome: "running" });
+    const other = decode(turnEvent("task_started", "other", { started_at: 12 }));
+    state = JSON.parse(JSON.stringify(state));
+    const end = decode(turnEvent("task_complete", "t", {
+      completed_at: 15, duration_ms: 4766, time_to_first_token_ms: 4043,
+    }));
+    expect(end).toMatchObject({
+      turn_id: "codex:c:turn:t", session_id: "codex:c", agent_id: "codex:c", started_at: 10000,
+      ended_at: 15000, duration_ms: 4766, ttft_ms: 4043, outcome: "completed",
+    });
+    const abort = decode(turnEvent("turn_aborted", "other"));
+    expect(abort).toMatchObject({
+      started_at: 12000, ended_at: Date.parse(timestamp), outcome: "aborted", duration_ms: null, ttft_ms: null,
+    });
+    expect(abort!.turn_id).not.toBe(end!.turn_id);
+    expect(decode(turnEvent("task_complete", "unmatched"))).toBeNull();
+    for (const row of [start, other, end, abort]) expect(validateSyncRow("turns", row)).toBeNull();
+  });
+
+  it("uses embedded starts and explicit errors only for owned turn events", () => {
+    const state = decoder.newCodexState("c");
+    const decode = (record: unknown) => decoder.decodeCodexTurn(record, state, "backfill", 90000);
+    const failure = turnEvent("task_complete", "t", { started_at: 10, error: "synthetic failure" });
+    expect(decode({ ...failure, payload: { ...failure.payload, thread_id: "p" } })).toBeNull();
+    expect(decode({ ...failure, type: "response_item" })).toBeNull();
+    expect(decode(turnEvent("task_started", ""))).toBeNull();
+    expect(decode(turnEvent("task_started", "fallback"))).toMatchObject({ started_at: Date.parse(timestamp) });
+    const row = decode(failure);
+    expect(row).toMatchObject({
+      started_at: 10000, ended_at: Date.parse(timestamp), outcome: "error", ttft_ms: null, duration_ms: null,
+      provider: "openai", origin: "backfill", updated_at: 90000,
+    });
+    expect(validateSyncRow("turns_backfill", row)).toBeNull();
+  });
+
+  it("versions turn transitions and recreation while keeping stored replays unchanged", async () => {
+    const { upsertTurn, deleteSyncedRows } = await import("../store");
+    const db = (await import("@/lib/db")).getDb();
+    const read = () => db.prepare("SELECT * FROM turns WHERE machine_id = 'local' AND turn_id = 'codex:c:turn:t'").get();
+    let state = decoder.newCodexState("c");
+    const decode = (record: unknown, nowMs: number) => decoder.decodeCodexTurn(record, state, "live", nowMs)!;
+    const start = turnEvent("task_started", "t", { started_at: 10 });
+    const complete = turnEvent("task_complete", "t", { completed_at: 15 });
+    expect(upsertTurn(decode(start, 100))).toBe(true);
+    const end = decode(complete, 90);
+    expect(end.updated_at).toBe(101);
+    expect(upsertTurn(end)).toBe(true);
+    const before = read();
+    expect(before).toMatchObject({ started_at: 10000, ended_at: 15000, outcome: "completed", updated_at: 101 });
+    state = decoder.newCodexState("c");
+    for (const record of [start, complete]) {
+      expect(upsertTurn(decode(record, 200))).toBe(false);
+      expect(read()).toEqual(before);
+    }
+    expect(deleteSyncedRows("turns", [["openai", end.turn_id]])).toBe(1);
+    const tombstone = db.prepare("SELECT deleted_at FROM sync_deletions").pluck().get() as number;
+    const recreated = decode(start, 10);
+    expect(recreated.updated_at).toBe(tombstone + 1);
+    expect(upsertTurn(recreated)).toBe(true);
+  });
 });

@@ -2,7 +2,7 @@ import { getDb } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { agentIdFor, ownsCodexRecord, sessionIdFor, turnIdFor } from "@/lib/providers/codex-rollout";
 import { validateSyncRow } from "@/lib/sync/types";
-import type { ModelCallRow, RowOrigin, SourceRef } from "@/types";
+import type { ModelCallRow, RowOrigin, SourceRef, TurnRow } from "@/types";
 import { encodeDeletionKey } from "./deletion-key";
 import { recordProjections } from "./store";
 
@@ -11,6 +11,7 @@ export interface CodexState {
   activeTurn: string | null;
   activeModel: string;
   modelByTurn: Record<string, string>;
+  turnStarts: Record<string, number>;
   highWater: number;
   exactMode: boolean;
   lastResponse: ModelCallRow | null;
@@ -21,7 +22,7 @@ export interface CodexState {
 
 export function newCodexState(threadId: string): CodexState {
   return {
-    ownerThreadId: threadId, activeTurn: null, activeModel: "codex", modelByTurn: {},
+    ownerThreadId: threadId, activeTurn: null, activeModel: "codex", modelByTurn: {}, turnStarts: {},
     highWater: 0, exactMode: false, lastResponse: null, lastResponseOffset: -1,
     pendingResponseId: null, skippedUsageRecords: 0,
   };
@@ -63,10 +64,10 @@ function storedCall(id: string): ModelCallRow | undefined {
     WHERE machine_id = ? AND provider = 'openai' AND call_id = ?`).get(LOCAL_MACHINE_ID, id) as ModelCallRow | undefined;
 }
 
-function deletedVersion(id: string): number {
+function deletedVersion(id: string, table: "model_calls" | "turns" = "model_calls"): number {
   const deletedAt = getDb().prepare(`SELECT deleted_at FROM sync_deletions
-    WHERE machine_id = ? AND table_name = 'model_calls' AND row_key = ?`)
-    .pluck().get(LOCAL_MACHINE_ID, encodeDeletionKey("model_calls", ["openai", id])) as number | undefined;
+    WHERE machine_id = ? AND table_name = ? AND row_key = ?`)
+    .pluck().get(LOCAL_MACHINE_ID, table, encodeDeletionKey(table, ["openai", id])) as number | undefined;
   return deletedAt ?? -1;
 }
 
@@ -166,5 +167,58 @@ export function decodeCodexUsage(
       state.pendingResponseId = row.context_window === null ? id : null;
     }
   }
+  return row;
+}
+
+function epochMs(seconds: unknown): number | null {
+  if (typeof seconds !== "number") return null;
+  const ms = seconds * 1000;
+  return integer(ms) ? ms : null;
+}
+
+export function decodeCodexTurn(
+  record: unknown, state: CodexState, origin: RowOrigin, nowMs = Date.now(),
+): TurnRow | null {
+  const r = object(record);
+  const p = object(r?.payload);
+  if (r?.type !== "event_msg" || !p || !ownsCodexRecord(record, state.ownerThreadId, null)) return null;
+  const starting = p.type === "task_started";
+  if (!starting && p.type !== "task_complete" && p.type !== "turn_aborted") return null;
+  const nativeTurn = text(p.turn_id);
+  if (!nativeTurn) return null;
+
+  const sessionId = sessionIdFor(state.ownerThreadId);
+  const id = turnIdFor(sessionId, nativeTurn);
+  const stored = getDb().prepare(`SELECT ${recordProjections.turns} FROM turns
+    WHERE machine_id = ? AND provider = 'openai' AND turn_id = ?`).get(LOCAL_MACHINE_ID, id) as TurnRow | undefined;
+  // Older checkpoints predate turn tracking. Only open starts travel in the cursor.
+  const starts = state.turnStarts ??= {};
+  const parsed = typeof r.timestamp === "string" ? Date.parse(r.timestamp) : NaN;
+  const timestamp = integer(parsed) ? parsed : null;
+  const startedAt = stored?.started_at ?? starts[id] ?? epochMs(p.started_at) ?? (starting ? timestamp : null);
+  if (startedAt === null) return null;
+
+  const row: TurnRow = stored ? { ...stored } : {
+    provider: "openai", turn_id: id, session_id: sessionId, agent_id: agentIdFor(state.ownerThreadId),
+    started_at: startedAt, ended_at: null, duration_ms: null, ttft_ms: null, outcome: "running",
+    compact_pre_tokens: null, compact_post_tokens: null, hook_ms: null, tracker_hook_ms: null,
+    origin, updated_at: nowMs,
+  };
+  if (starting) {
+    if (row.outcome === "running") starts[id] = startedAt;
+    if (stored) return stored; // Replaying a start must not reopen a completed turn.
+  } else {
+    delete starts[id];
+    const nativeEnd = p.type === "turn_aborted" ? p.aborted_at ?? p.completed_at : p.completed_at;
+    row.ended_at = epochMs(nativeEnd) ?? timestamp ?? row.ended_at;
+    if (integer(p.duration_ms)) row.duration_ms = p.duration_ms;
+    if (integer(p.time_to_first_token_ms)) row.ttft_ms = p.time_to_first_token_ms;
+    row.outcome = p.type === "turn_aborted" ? "aborted" : "completed";
+    if (p.type === "task_complete" && p.error) row.outcome = "error";
+    if (stored && stored.ended_at === row.ended_at && stored.duration_ms === row.duration_ms &&
+        stored.ttft_ms === row.ttft_ms && stored.outcome === row.outcome) return stored;
+  }
+  row.origin = stored?.origin === "live" ? "live" : origin;
+  row.updated_at = Math.max(nowMs, (stored?.updated_at ?? -1) + 1, deletedVersion(id, "turns") + 1);
   return row;
 }
