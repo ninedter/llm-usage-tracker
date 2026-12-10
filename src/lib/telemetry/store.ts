@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type Database from "better-sqlite3";
 import { getDb } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
-import type { ModelCallRow, ToolStepRow, TurnRow } from "@/types";
+import type { AgentLink, AgentRecord, DbProvider, FileIngestRow, ModelCallRow, ToolStepRow, TurnRow } from "@/types";
 
 type RecordRow = ModelCallRow | ToolStepRow | TurnRow;
 type ContentColumn<R> = Exclude<keyof R & string, "origin" | "updated_at">;
@@ -121,6 +121,57 @@ export const applyInboundTurn = turns.applyInbound;
 export const recordProjections = {
   model_calls: calls.projection, tool_steps: steps.projection, turns: turns.projection,
 } as const;
+
+export function setAgentLink(agentId: string, link: AgentLink, machineId = LOCAL_MACHINE_ID): boolean {
+  const result = prepare(getDb(), `
+    UPDATE agents SET
+      launch_method = @launch_method,
+      link_quality = @link_quality,
+      link_parent_session_id = @link_parent_session_id,
+      link_parent_agent_id = @link_parent_agent_id
+    WHERE id = @agentId AND machine_id = @machineId
+      AND (link_quality IS NOT 'exact' OR @link_quality = 'exact')
+      AND (launch_method IS NOT @launch_method OR link_quality IS NOT @link_quality
+        OR link_parent_session_id IS NOT @link_parent_session_id OR link_parent_agent_id IS NOT @link_parent_agent_id)
+  `).run({ ...link, agentId, machineId });
+  return result.changes > 0;
+}
+
+const agentFieldColumns = ["transcript_agent_id", "herdr_terminal", "model", "kind"] as const;
+type AgentFields = Partial<Pick<AgentRecord, (typeof agentFieldColumns)[number]>>;
+
+export function setAgentFields(agentId: string, fields: AgentFields, machineId = LOCAL_MACHINE_ID): boolean {
+  const columns = agentFieldColumns.filter(column => fields[column] !== undefined);
+  if (columns.length === 0) return false;
+
+  const assignments = columns.map(column => `${column} = @${column}`).join(", ");
+  const differences = columns.map(column => `${column} IS NOT @${column}`).join(" OR ");
+  const result = prepare(getDb(), `
+    UPDATE agents SET ${assignments}
+    WHERE id = @agentId AND machine_id = @machineId AND (${differences})
+  `).run({ ...fields, agentId, machineId });
+  return result.changes > 0;
+}
+
+export function getFileIngest(provider: DbProvider, filePath: string): FileIngestRow | null {
+  const row = prepare(getDb(), "SELECT * FROM file_ingest WHERE provider = ? AND file_path = ?")
+    .get(provider, filePath) as FileIngestRow | undefined;
+  return row ?? null;
+}
+
+export function upsertFileIngest(row: FileIngestRow): void {
+  prepare(getDb(), `
+    INSERT INTO file_ingest (provider, file_path, byte_offset, file_size, mtime_ms, state, last_seen_at, status)
+    VALUES (@provider, @file_path, @byte_offset, @file_size, @mtime_ms, @state, @last_seen_at, @status)
+    ON CONFLICT (provider, file_path) DO UPDATE SET
+      byte_offset = excluded.byte_offset,
+      file_size = excluded.file_size,
+      mtime_ms = excluded.mtime_ms,
+      state = excluded.state,
+      last_seen_at = excluded.last_seen_at,
+      status = excluded.status
+  `).run(row);
+}
 
 const listCallsSql = `SELECT ${recordProjections.model_calls} FROM model_calls
   WHERE machine_id = ? AND session_id = ? ORDER BY ended_at, call_id, provider`;

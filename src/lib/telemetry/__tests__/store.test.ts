@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { ModelCallRow, ToolStepRow, TurnRow } from "@/types";
+import type { AgentLink, FileIngestRow, ModelCallRow, ToolStepRow, TurnRow } from "@/types";
 import { call, step, turn } from "./fixtures/rows";
 
 type Table = "model_calls" | "tool_steps" | "turns";
@@ -190,4 +190,85 @@ it("lists public columns in session and machine scope with stable ties", () => {
   expect(store.listSessionSteps("s")).toEqual(steps);
   expect(store.listSessionCalls("s", "edge")).toEqual([call()]);
   expect(store.listSessionSteps("s", "edge")).toEqual([step()]);
+});
+
+it("updates a child before its cross-session parent arrives", () => {
+  const { setAgentLink, setAgentFields, getFileIngest, upsertFileIngest } = store;
+  const insertSession = d.prepare("INSERT INTO sessions (id, machine_id, started_at, updated_at) VALUES ('s', ?, 100, 100)");
+  const insertAgent = d.prepare(`
+    INSERT INTO agents (id, machine_id, session_id, parent_agent_id, started_at, created_at)
+    VALUES (?, ?, 's', ?, 100, 100)
+  `);
+  insertSession.run("local");
+  insertSession.run("remote");
+  insertAgent.run("a", "local", null);
+  insertAgent.run("s:main", "remote", null);
+  insertAgent.run("a", "remote", "s:main");
+
+  const link: AgentLink = {
+    launch_method: "exec_child", link_quality: "exact", link_parent_session_id: "later", link_parent_agent_id: null,
+  };
+  expect(setAgentLink("a", { ...link, link_quality: "guess" }, "remote")).toBe(true);
+  expect(setAgentLink("a", { ...link, link_quality: "strong" }, "remote")).toBe(true);
+  expect(setAgentLink("a", link, "remote")).toBe(true);
+  const readEdge = d.prepare(`
+    SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id, sync_seq
+    FROM agents WHERE id = ? AND machine_id = ?
+  `);
+  const exact = readEdge.get("a", "remote");
+  expect(exact).toMatchObject(link);
+  for (const quality of ["strong", "guess"] as const) {
+    expect(setAgentLink("a", {
+      launch_method: "herdr_child", link_quality: quality, link_parent_session_id: "other", link_parent_agent_id: "other:a",
+    }, "remote")).toBe(false);
+    expect(readEdge.get("a", "remote")).toEqual(exact);
+  }
+  expect(setAgentLink("a", link, "remote")).toBe(false);
+  expect(readEdge.get("a", "remote")).toEqual(exact);
+  const withParent = { ...link, link_parent_agent_id: "later:main" };
+  expect(setAgentLink("a", withParent, "remote")).toBe(true);
+  expect(setAgentLink("a", withParent, "remote")).toBe(false);
+  const restated: AgentLink = { ...withParent, launch_method: "herdr_child" };
+  expect(setAgentLink("a", restated, "remote")).toBe(true);
+  expect(setAgentLink("a", restated, "remote")).toBe(false);
+
+  expect(setAgentFields("a", { kind: "approval_review", model: "m" }, "remote")).toBe(true);
+  expect(setAgentFields("a", { model: null }, "remote")).toBe(true);
+  const afterClear = counter();
+  expect(setAgentFields("a", { model: null }, "remote")).toBe(false);
+  expect(setAgentFields("a", {}, "remote")).toBe(false);
+  expect(setAgentLink("missing", link)).toBe(false);
+  expect(counter()).toBe(afterClear);
+  const readAgent = d.prepare("SELECT * FROM agents WHERE id = ? AND machine_id = ?");
+  expect(readAgent.get("a", "remote")).toMatchObject({
+    ...restated, parent_agent_id: "s:main", kind: "approval_review", model: null,
+  });
+  expect(readAgent.get("a", "local")).toMatchObject({
+    launch_method: null, link_quality: null, link_parent_session_id: null, link_parent_agent_id: null,
+    transcript_agent_id: null, herdr_terminal: null, kind: null, model: null,
+  });
+
+  const filePath = "relative/file";
+  expect(getFileIngest("google", filePath)).toBeNull();
+  const cursors: FileIngestRow[] = [
+    { provider: "google", file_path: filePath, byte_offset: 1, file_size: 2, mtime_ms: 10,
+      state: '{"pending":1}', last_seen_at: 100, status: "active" },
+    { provider: "google", file_path: filePath, byte_offset: 3, file_size: 3, mtime_ms: 20,
+      state: '{"pending":0}', last_seen_at: 200, status: "done" },
+    { provider: "google", file_path: filePath, byte_offset: 4, file_size: 5, mtime_ms: 30,
+      state: null, last_seen_at: 300, status: "missing" },
+  ];
+  for (const cursor of cursors) {
+    const other: FileIngestRow = {
+      ...cursor, provider: "openai", byte_offset: cursor.byte_offset + 10, file_size: cursor.file_size + 10,
+      mtime_ms: cursor.mtime_ms + 1, last_seen_at: cursor.last_seen_at + 1,
+    };
+    upsertFileIngest(cursor);
+    upsertFileIngest(other);
+    expect(getFileIngest("google", filePath)).toEqual(cursor);
+    expect(getFileIngest("openai", filePath)).toEqual(other);
+  }
+  expect(d.prepare("SELECT provider, COUNT(*) AS count FROM file_ingest GROUP BY provider ORDER BY provider").all())
+    .toEqual([{ provider: "google", count: 1 }, { provider: "openai", count: 1 }]);
+  expect(counter()).toBe(afterClear);
 });
