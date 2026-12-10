@@ -1,0 +1,421 @@
+import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import type Database from "better-sqlite3";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { toPreview } from "../redact";
+
+const repoRoot = fileURLToPath(new URL("../../../../", import.meta.url));
+const DAY = 86_400_000;
+const T = Date.UTC(2026, 11, 11, 12, 0, 0);
+const S16 = "a".repeat(16);
+const HOOK_ID = "b".repeat(16);
+const SESSION = `agy:${S16}`;
+const CALL = `${SESSION}:step:7`;
+const TURN = `${SESSION}:inv:${HOOK_ID}`;
+const PARENT = "a".repeat(16);
+const REFERENCE = "b".repeat(16);
+const CHILD = "c".repeat(16);
+
+let dataDir: string;
+let usageDir: string;
+let db: Database.Database;
+let ingest: typeof import("../antigravity-calls");
+let store: typeof import("../store");
+
+beforeEach(async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(T);
+  dataDir = mkdtempSync(join(tmpdir(), "agy-calls-db-"));
+  usageDir = mkdtempSync(join(tmpdir(), "agy-calls-usage-"));
+  vi.stubEnv("LLM_DATA_DIR", dataDir);
+  vi.stubEnv("ANTIGRAVITY_USAGE_DIR", usageDir);
+  vi.resetModules();
+  ingest = await import("../antigravity-calls");
+  store = await import("../store");
+  db = (await import("@/lib/db")).getDb();
+});
+
+afterEach(() => {
+  if (db?.open) db.close();
+  vi.unstubAllEnvs();
+  vi.useRealTimers();
+});
+
+function sha256(bytes: Buffer): string {
+  return createHash("sha256").update(bytes).digest("hex");
+}
+
+function writeBytes(rel: string, bytes: Buffer): Buffer {
+  const path = join(usageDir, rel);
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, bytes);
+  return bytes;
+}
+
+function writeJsonLine(rel: string, value: unknown): Buffer {
+  return writeBytes(rel, Buffer.from(`${JSON.stringify(value)}\n`));
+}
+
+function notice(rel: string, bytes: Buffer): string {
+  return `${rel} ${sha256(bytes)}`;
+}
+
+function writeJournal(name: string, lines: string[], generation = "ab".repeat(32)): void {
+  const body = [`gen ${generation}`, ...lines].join("\n") + "\n";
+  writeBytes(join("calls", name), Buffer.from(body));
+}
+
+function appendJournal(name: string, line: string): void {
+  const path = join(usageDir, "calls", name);
+  writeFileSync(path, readFileSync(path, "utf8") + (line.endsWith("\n") ? line : `${line}\n`));
+}
+
+function appendRaw(name: string, text: string): void {
+  const path = join(usageDir, "calls", name);
+  writeFileSync(path, readFileSync(path, "utf8") + text);
+}
+
+function planner(step: number, session: string, extra: Record<string, unknown> = {}) {
+  return {
+    v: 1, t: "planner", s: session, step, at: T - 1, model: "model-a", status: "DONE",
+    inputTokens: 25, outputTokens: 8, cacheReadTokens: 116, reply: "reply [REDACTED]",
+    origin: "live", sourceOffset: 40, sourceLine: 3, rev: "rev-1",
+    tools: [
+      { i: 0, name: "read_file", input: '{"a":[{"value":"[REDACTED]"}]}', inputBytes: 99, result: null, resultBytes: null },
+      { i: 1, name: "mcp__srv__list", input: '{"q":"x"}', inputBytes: 10, result: null, resultBytes: null },
+    ],
+    ...extra,
+  };
+}
+
+function hookRecord(done: boolean, extra: Record<string, unknown> = {}) {
+  return {
+    v: 1, t: "hook", s: S16, id: HOOK_ID, model: "model-a", b: T,
+    c: done ? T + 37 : null, d: done ? 37 : null, origin: "live", ...extra,
+  };
+}
+
+function turn(id = HOOK_ID): { turn_id: string; started_at: number; ended_at: number | null; outcome: string; duration_ms: number | null } {
+  return db.prepare("SELECT turn_id, started_at, ended_at, outcome, duration_ms FROM turns WHERE turn_id = ?")
+    .get(`${SESSION}:inv:${id}`) as { turn_id: string; started_at: number; ended_at: number | null; outcome: string; duration_ms: number | null };
+}
+
+function run(now = T, opts: { maxBytes?: number; maxEntries?: number } = {}) {
+  vi.setSystemTime(now);
+  return ingest.ingestAntigravityCalls({ now, ...opts });
+}
+
+describe("Antigravity call ingestion", () => {
+  it("tails bounded exports into contracted rows", () => {
+    vi.stubEnv("ANTIGRAVITY_USAGE_DIR", join(usageDir, "absent"));
+    expect(run()).toEqual({ calls: 0, steps: 0, turns: 0, skipped: 0, bytes: 0 });
+    vi.stubEnv("ANTIGRAVITY_USAGE_DIR", usageDir);
+
+    const plannerPath = `calls/planner/${S16}/7.jsonl`;
+    const hookPath = `calls/hook/${S16}/${HOOK_ID}.jsonl`;
+    const plannerBytes = writeJsonLine(plannerPath, planner(7, S16));
+    const preBytes = writeJsonLine(hookPath, hookRecord(false));
+    const oldSession = "d".repeat(16);
+    const oldPath = `calls/planner/${oldSession}/1.jsonl`;
+    const oldBytes = writeJsonLine(oldPath, planner(1, oldSession, {
+      at: T - 31 * DAY, reply: "still-on-disk", origin: "backfill", tools: [],
+    }));
+    const lateSession = "f".repeat(16);
+    const latePath = `calls/planner/${lateSession}/1.jsonl`;
+    writeJsonLine(latePath, planner(1, lateSession, { tools: [], reply: "paged-reply", origin: "backfill" }));
+    for (let i = 1; i <= ingest.ANTIGRAVITY_DIRECTORY_PAGE; i++) {
+      mkdirSync(join(usageDir, "calls", "planner", i.toString(16).padStart(16, "0")), { recursive: true });
+    }
+    writeJournal("planner-live.index", [notice(plannerPath, plannerBytes), notice(oldPath, oldBytes)]);
+    writeJournal("hook.index", [notice(hookPath, preBytes)], "cd".repeat(32));
+
+    const first = run();
+    expect(first.calls).toBeGreaterThan(0);
+    expect(first.turns).toBe(1);
+    const inputPreview = toPreview(JSON.parse('{"a":[{"value":"[REDACTED]"}]}')).preview;
+    expect(store.listSessionCalls(SESSION)).toMatchObject([{
+      call_id: CALL, agent_id: SESSION, provider: "google", input_tokens: 25,
+      output_tokens: 8, cache_read_tokens: 116, cache_write_tokens: 0, reasoning_tokens: 0,
+      request_count: null, model_usage: null, preview: "reply [REDACTED]", turn_id: null, latency_ms: null,
+    }]);
+    const call = store.listSessionCalls(SESSION)[0];
+    expect(call).toMatchObject({
+      granularity: "call", started_at: null, ended_at: T - 1, stop_reason: "done", model: "model-a",
+      usage_quality: "exact", cache_write_1h_tokens: null, context_tokens: null, context_window: null,
+      skill: null, updated_at: T, origin: "backfill",
+    });
+    expect(JSON.parse(call.source_ref!)).toEqual({ path: plannerPath, offset: 0, line: 1 });
+    expect(JSON.parse(readFileSync(join(usageDir, plannerPath), "utf8"))).toMatchObject({
+      sourceOffset: 40, sourceLine: 3, reply: "reply [REDACTED]",
+    });
+    const liveIndex = readFileSync(join(usageDir, "calls", "planner-live.index"), "utf8");
+    expect(liveIndex).toContain(plannerPath);
+    expect(liveIndex).toContain(sha256(plannerBytes));
+    expect(store.listSessionSteps(SESSION).map(row => row.step_id)).toEqual([`${CALL}:tool:0`, `${CALL}:tool:1`]);
+    expect(store.listSessionSteps(SESSION)[0]).toMatchObject({
+      outcome: "unknown", duration_ms: null, result_preview: null, input_bytes: 99,
+      input_preview: inputPreview, mcp_server: null, started_at: T - 1, updated_at: T,
+    });
+    expect(store.listSessionSteps(SESSION)[1]).toMatchObject({ mcp_server: "srv", tool_name: "mcp__srv__list" });
+    expect(turn()).toMatchObject({ turn_id: TURN, started_at: T, ended_at: null, outcome: "running" });
+    expect(store.listSessionCalls(`agy:${oldSession}`)[0]).toMatchObject({ preview: null, input_tokens: 25 });
+    expect(readFileSync(join(usageDir, oldPath), "utf8")).toContain("still-on-disk");
+    expect(store.listSessionCalls(`agy:${lateSession}`)).toEqual([]);
+    for (const row of db.prepare("SELECT state FROM file_ingest").all() as { state: string | null }[]) {
+      expect(row.state ?? "").not.toContain("reply [REDACTED]");
+      expect(row.state ?? "").not.toContain("still-on-disk");
+    }
+
+    expect(run().calls).toBe(1);
+    expect(store.listSessionCalls(`agy:${lateSession}`)).toMatchObject([{ call_id: `agy:${lateSession}:step:1`, origin: "backfill" }]);
+    const secondIdenticalRead = run();
+    expect(secondIdenticalRead).toMatchObject({ calls: 0, steps: 0, turns: 0 });
+
+    const postBytes = writeJsonLine(hookPath, hookRecord(true));
+    appendJournal("hook.index", notice(hookPath, postBytes));
+    expect(run(T + 1000).turns).toBe(1);
+    expect(turn()).toMatchObject({ turn_id: TURN, started_at: T, ended_at: T + 37, duration_ms: 37, outcome: "completed" });
+    expect(store.listSessionCalls(SESSION)[0]).toMatchObject({ turn_id: null, latency_ms: null, preview: "reply [REDACTED]" });
+
+    const replaced = planner(7, S16, { model: "model-b" });
+    const replacedBytes = writeJsonLine(plannerPath, replaced);
+    expect(replacedBytes.length).toBe(plannerBytes.length);
+    appendJournal("planner-live.index", notice(plannerPath, replacedBytes));
+    expect(run(T + 2000).calls).toBe(1);
+    expect(store.listSessionCalls(SESSION)[0]).toMatchObject({ model: "model-b", origin: "live", updated_at: T + 2000 });
+
+    const partialSession = "1".repeat(16);
+    const partialPath = `calls/planner/${partialSession}/4.jsonl`;
+    const partialBytes = writeJsonLine(partialPath, planner(4, partialSession, { tools: [], reply: "partial-reply" }));
+    const partialNotice = notice(partialPath, partialBytes);
+    appendRaw("planner-live.index", partialNotice.slice(0, -8));
+    expect(store.listSessionCalls(`agy:${partialSession}`)).toEqual([]);
+    expect(run(T + 2000).calls).toBe(0);
+    appendRaw("planner-live.index", `${partialNotice.slice(-8)}\n`);
+    expect(run(T + 2000).calls).toBe(1);
+    expect(store.listSessionCalls(`agy:${partialSession}`)).toHaveLength(1);
+
+    const hugeSession = "2".repeat(16);
+    const hugePath = `calls/planner/${hugeSession}/1.jsonl`;
+    const huge = planner(1, hugeSession, { tools: [], reply: "chunk-reply", pad: "p".repeat(8000) });
+    const hugeBytes = writeJsonLine(hugePath, huge);
+    expect(hugeBytes.length).toBeGreaterThan(4096);
+    appendJournal("planner-live.index", notice(hugePath, hugeBytes));
+    expect(run(T + 3000, { maxBytes: 5000 })).toMatchObject({ calls: 0 });
+    expect(JSON.stringify(db.prepare("SELECT state FROM file_ingest").all())).not.toContain("chunk-reply");
+    expect(run(T + 3000).calls).toBe(1);
+    expect(store.listSessionCalls(`agy:${hugeSession}`)[0]).toMatchObject({ preview: "chunk-reply", updated_at: T + 3000 });
+
+    const overSession = "3".repeat(16);
+    const overPath = `calls/planner/${overSession}/1.jsonl`;
+    const overBytes = writeJsonLine(overPath, planner(1, overSession, { tools: [], reply: "after-oversize", origin: "live" }));
+    appendJournal("planner-live.index", `${"x".repeat(5000)}\n${notice(overPath, overBytes)}`);
+    expect(run(T + 4000).calls).toBe(1);
+    expect(store.listSessionCalls(`agy:${overSession}`)[0]).toMatchObject({ preview: "after-oversize", origin: "live" });
+
+    const journalPath = join(usageDir, "calls", "planner-live.index");
+    const beforeShrink = readFileSync(journalPath);
+    const mark = JSON.parse(store.getFileIngest("google", "calls/planner-live.index")!.state!).highWater as number;
+    const shrinkSession = "4".repeat(16);
+    const shrinkPath = `calls/planner/${shrinkSession}/1.jsonl`;
+    const shrinkBytes = writeJsonLine(shrinkPath, planner(1, shrinkSession, { tools: [], reply: "shrunk", origin: "backfill" }));
+    const shrunk = Buffer.from(`gen ${"ef".repeat(32)}\n${notice(shrinkPath, shrinkBytes)}\n`);
+    expect(shrunk.length).toBeLessThan(beforeShrink.length);
+    expect(shrunk.length).toBeLessThan(mark);
+    writeFileSync(journalPath, shrunk);
+    expect(run(T + 5000).calls).toBe(1);
+    expect(store.listSessionCalls(`agy:${shrinkSession}`)[0]).toMatchObject({ origin: "backfill", preview: "shrunk" });
+    const regrowSession = "5".repeat(16);
+    const regrowPath = `calls/planner/${regrowSession}/1.jsonl`;
+    const regrowBytes = writeJsonLine(regrowPath, planner(1, regrowSession, { tools: [], reply: "regrown", origin: "live" }));
+    const header = `gen ${"ef".repeat(32)}\n`;
+    const regrowNotice = `${notice(regrowPath, regrowBytes)}\n`;
+    const gap = Math.max(0, mark - Buffer.byteLength(header));
+    const regrown = Buffer.concat([
+      Buffer.from(header),
+      Buffer.alloc(gap, 0x78),
+      Buffer.from(`\n${regrowNotice}`),
+    ]);
+    expect(regrown.length).toBeGreaterThan(mark);
+    writeFileSync(journalPath, regrown);
+    expect(run(T + 5000).calls).toBe(1);
+    expect(store.listSessionCalls(`agy:${regrowSession}`)[0]).toMatchObject({ origin: "live", preview: "regrown" });
+    expect(store.listSessionCalls(SESSION)[0].origin).toBe("live");
+
+    const badPath = `calls/planner/${S16}/9.jsonl`;
+    const badBytes = writeBytes(badPath, Buffer.from("{not-json\n"));
+    writeJournal("planner-backfill.index", [notice(badPath, badBytes)], "12".repeat(32));
+    expect(run(T + 6000).skipped).toBe(1);
+    expect(run(T + 6000).skipped).toBe(0);
+
+    const failSession = "6".repeat(16);
+    const failPath = `calls/planner/${failSession}/1.jsonl`;
+    const failBytes = writeJsonLine(failPath, planner(1, failSession, { tools: [], reply: "fail-row" }));
+    const cursorBefore = store.getFileIngest("google", "calls/planner-live.index")!.state;
+    appendJournal("planner-live.index", notice(failPath, failBytes));
+    db.exec("CREATE TEMP TRIGGER fail_call BEFORE INSERT ON model_calls BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+    expect(() => run(T + 7000)).toThrow(/injected failure/);
+    expect(store.getFileIngest("google", "calls/planner-live.index")!.state).toBe(cursorBefore);
+    expect(store.listSessionCalls(`agy:${failSession}`)).toEqual([]);
+    db.exec("DROP TRIGGER fail_call");
+    expect(run(T + 7000).calls).toBe(1);
+
+    const nonePath = `calls/planner/${failSession}/2.jsonl`;
+    const noneBytes = writeJsonLine(nonePath, planner(2, failSession, { outputTokens: null, tools: [], reply: null }));
+    appendJournal("planner-live.index", notice(nonePath, noneBytes));
+    run(T + 7000);
+    expect(store.listSessionCalls(`agy:${failSession}`).find(row => row.call_id.endsWith(":step:2")))
+      .toMatchObject({ output_tokens: 0, usage_quality: "none", request_count: null, model_usage: null });
+  });
+
+  it("links one injected native child and rejects the others", async () => {
+    const { createAgent } = await import("@/lib/db");
+    const childId = `agy:${CHILD}`;
+    createAgent({
+      id: childId, session_id: childId, parent_agent_id: null, type: "main", subagent_type: null,
+      description: "child", status: "idle", current_tool: null, started_at: T, ended_at: null, metadata: null,
+    });
+    const session = "9".repeat(16);
+    const path = `calls/planner/${session}/1.jsonl`;
+    const tools = [
+      { i: 0, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, child: CHILD },
+      { i: 1, name: "read_file", input: null, inputBytes: null, result: null, resultBytes: null, child: CHILD },
+      { i: 2, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, conversationId: CHILD },
+      { i: 3, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, child: session },
+      { i: 4, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, child: CHILD, referenceConversationId: REFERENCE },
+    ];
+    const bytes = writeJsonLine(path, planner(1, session, { s: session, tools, origin: "live" }));
+    writeJournal("planner-live.index", [notice(path, bytes)]);
+    const allow = [{ tool: "invoke_subagent", field: "child" }];
+    vi.setSystemTime(T);
+    ingest.ingestAntigravityCalls({ now: T }, allow);
+    const steps = store.listSessionSteps(`agy:${session}`);
+    expect(steps.map(row => row.child_agent_id)).toEqual([childId, null, null, null, null]);
+    const edge = db.prepare("SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id FROM agents WHERE id = ?")
+      .get(childId) as { launch_method: string; link_quality: string; link_parent_session_id: string; link_parent_agent_id: string };
+    expect(edge).toEqual({
+      launch_method: "native_subagent", link_quality: "exact",
+      link_parent_session_id: `agy:${session}`, link_parent_agent_id: `agy:${session}`,
+    });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM agents WHERE launch_method = 'native_subagent'").get()).toEqual({ n: 1 });
+    ingest.ingestAntigravityCalls({ now: T }, allow);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM agents WHERE launch_method = 'native_subagent'").get()).toEqual({ n: 1 });
+    expect(ingest.verifiedAntigravityChild(PARENT, "invoke_subagent", { child: CHILD })).toBeNull();
+  });
+
+  it("drops surplus tool steps and restamps a returning id above its tombstone", () => {
+    const session = "8".repeat(16);
+    const path = `calls/planner/${session}/3.jsonl`;
+    const callId = `agy:${session}:step:3`;
+    const both = writeJsonLine(path, planner(3, session, { tools: [
+      { i: 0, name: "read_file", input: null, inputBytes: 1, result: null, resultBytes: null },
+      { i: 1, name: "list_dir", input: null, inputBytes: 2, result: null, resultBytes: null },
+    ] }));
+    writeJournal("planner-live.index", [notice(path, both)]);
+    run();
+    expect(store.listSessionSteps(`agy:${session}`).map(row => row.step_id)).toEqual([`${callId}:tool:0`, `${callId}:tool:1`]);
+    const fewer = writeJsonLine(path, planner(3, session, { tools: [
+      { i: 0, name: "read_file", input: null, inputBytes: 1, result: null, resultBytes: null },
+    ] }));
+    appendJournal("planner-live.index", notice(path, fewer));
+    run(T + 10);
+    expect(store.listSessionSteps(`agy:${session}`).map(row => row.step_id)).toEqual([`${callId}:tool:0`]);
+    const tombstone = db.prepare("SELECT deleted_at FROM sync_deletions WHERE table_name = 'tool_steps' AND row_key = ?")
+      .get(JSON.stringify(["google", `${callId}:tool:1`])) as { deleted_at: number };
+    expect(tombstone.deleted_at).toBeGreaterThan(T);
+    const again = writeJsonLine(path, planner(3, session, { tools: [
+      { i: 0, name: "read_file", input: null, inputBytes: 1, result: null, resultBytes: null },
+      { i: 1, name: "list_dir", input: null, inputBytes: 2, result: null, resultBytes: null },
+    ] }));
+    appendJournal("planner-live.index", notice(path, again));
+    run(T + 10);
+    const returned = store.listSessionSteps(`agy:${session}`).find(row => row.step_id === `${callId}:tool:1`);
+    expect(returned!.updated_at).toBeGreaterThan(tombstone.deleted_at);
+  });
+
+  it("ingests a directory produced by the host publishers", () => {
+    const root = mkdtempSync(join(tmpdir(), "agy-produced-"));
+    const published = join(root, "published");
+    const script = `
+import datetime, json, os, subprocess, sys, time
+from pathlib import Path
+root = Path(${JSON.stringify(repoRoot)})
+sys.path.insert(0, str(root))
+os.chdir(root)
+import importlib.util
+spec = importlib.util.spec_from_file_location("collector", root / "integrations/antigravity/collector.py")
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+gemini = Path(os.environ["ANTIGRAVITY_GEMINI_DIR"])
+transcript = gemini / "antigravity-cli" / "brain" / "synthetic-conv" / ".system_generated" / "logs" / "transcript_full.jsonl"
+transcript.parent.mkdir(parents=True)
+instant = time.time() + 2
+created = datetime.datetime.fromtimestamp(instant - 1, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+row = {"type":"PLANNER_RESPONSE","step_index":7,"created_at":created,"model":"model-a","status":"DONE","input_tokens":25,"output_tokens":8,"cache_read_tokens":116,"content":"reply-marker","tool_calls":[{"name":"read_file","args":{"k":"v"}},{"name":"list_dir","args":{"n":1}}]}
+transcript.write_bytes((json.dumps(row, separators=(",", ":")) + "\\n").encode())
+print(collector.write_calls(now=instant))
+payload = json.dumps({"conversationId":"synthetic-conv","modelName":"model-a","invocationNum":1,"initialNumSteps":2}).encode()
+hook = str(root / "hooks" / "antigravity-invocation.py")
+for event in ("pre", "post"):
+    proc = subprocess.run([sys.executable, "-I", "-S", hook, event], input=payload, capture_output=True)
+    if proc.returncode != 0 or proc.stdout != b"{}\\n":
+        sys.stderr.write(proc.stderr.decode())
+        raise SystemExit(proc.returncode or 1)
+`;
+    const result = spawnSync("python3", ["-c", script], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        PYTHONDONTWRITEBYTECODE: "1",
+        ANTIGRAVITY_USAGE_DIR: published,
+        ANTIGRAVITY_STATE_DIR: join(root, "private"),
+        ANTIGRAVITY_GEMINI_DIR: join(root, "gemini"),
+      },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    expect(result.status, result.stderr).toBe(0);
+    expect(readFileSync(join(published, "calls", "planner-backfill.index"), "utf8")).toMatch(/^gen [0-9a-f]{64}\n/);
+    expect(readFileSync(join(published, "calls", "hook.index"), "utf8")).toMatch(/^gen [0-9a-f]{64}\n/);
+    vi.stubEnv("ANTIGRAVITY_USAGE_DIR", published);
+    vi.setSystemTime(T);
+    const produced = ingest.ingestAntigravityCalls({ now: T });
+    expect(produced.calls).toBeGreaterThan(0);
+    expect(produced.turns).toBeGreaterThan(0);
+    const calls = db.prepare("SELECT call_id, preview, input_tokens, output_tokens FROM model_calls WHERE provider = 'google'").all() as {
+      call_id: string; preview: string | null; input_tokens: number; output_tokens: number;
+    }[];
+    expect(calls).toEqual([expect.objectContaining({ input_tokens: 25, output_tokens: 8, preview: "reply-marker" })]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM turns WHERE provider = 'google'").get()).toEqual({ n: 1 });
+  }, 60_000);
+
+  it("refreshes only the local session this tick changed", () => {
+    const remoteSession = `agy:${"1".repeat(16)}`;
+    const idleSession = `agy:${"2".repeat(16)}`;
+    const written = "3".repeat(16);
+    const call = (sessionId: string) => ({
+      provider: "google" as const, call_id: `${sessionId}:step:1`, session_id: sessionId, agent_id: sessionId,
+      turn_id: null, granularity: "call" as const, request_count: null, model_usage: null, model: "model-a",
+      started_at: null, ended_at: T, latency_ms: null, latency_source: null, input_tokens: 1, output_tokens: 1,
+      cache_read_tokens: 0, cache_write_tokens: 0, cache_write_1h_tokens: null, reasoning_tokens: 0,
+      usage_quality: "exact" as const, stop_reason: null, skill: null, attribution_plugin: null, service_tier: null,
+      speed: null, context_tokens: null, context_window: null, preview: null, source_ref: null,
+      origin: "backfill" as const, updated_at: T,
+    });
+    store.applyInboundModelCall(call(remoteSession), "remote");
+    store.upsertModelCall(call(idleSession));
+    const path = `calls/planner/${written}/1.jsonl`;
+    const bytes = writeJsonLine(path, planner(1, written, { tools: [], reply: "touched" }));
+    writeJournal("planner-backfill.index", [notice(path, bytes)]);
+    const spy = vi.spyOn(ingest.antigravitySessionRefresh, "run");
+    run();
+    expect(spy.mock.calls.map(args => args[0])).toEqual([`agy:${written}`]);
+    spy.mockClear();
+    run();
+    expect(spy).not.toHaveBeenCalled();
+  });
+});

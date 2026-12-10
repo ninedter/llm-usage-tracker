@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """stdlib tests for the Antigravity bridge: python3 integrations/antigravity/test_collector.py"""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -1364,7 +1365,22 @@ class CallScan(TempDirs):
 
         self.assertEqual(read_step(7)["reply"], "safe-marker")
         self.assertIsNone(read_step(8)["reply"])
+        index_names = {"planner-live.index", "planner-backfill.index"}
+        index_before = {
+            path.name: path.read_bytes()
+            for path in every_file(published)
+            if path.name in index_names
+        }
+        self.assertTrue(index_before)
+        kept_rev = read_step(7)["rev"]
         self.assertEqual(collector.expire_call_exports(T+1),1)
+        index_after = {
+            path.name: path.read_bytes()
+            for path in every_file(published)
+            if path.name in index_names
+        }
+        self.assertEqual(index_after, index_before)
+        self.assertEqual(read_step(7)["rev"], kept_rev)
         self.assertFalse(any(b"safe-marker" in p.read_bytes() for p in published.rglob("*") if p.is_file()))
         self.assertEqual((read_step(7)["s"], read_step(7)["step"], read_step(7)["tools"][0]["inputBytes"]), identity_and_bytes)
         self.assertIsNone(read_step(7)["tools"][0]["input"])
@@ -1385,9 +1401,11 @@ class CallScan(TempDirs):
         names_after = sorted(str(path.relative_to(published)) for path in every_file(published))
         self.assertEqual(names_after, sorted(names_before + [str(hook_path.relative_to(published))]))
         self.assertFalse((published / ".call-stage").exists())
-        self.assertFalse((published / "calls" / "planner-live.index").exists())
-        self.assertFalse((published / "calls" / "planner-backfill.index").exists())
-        self.assertFalse(any(path.name.endswith((".tmp", ".bak")) or ".index" in path.name for path in every_file(published)))
+        allowed_indexes = {"planner-live.index", "planner-backfill.index"}
+        found_indexes = [path for path in every_file(published) if ".index" in path.name]
+        self.assertTrue(found_indexes)
+        self.assertTrue(all(path.name in allowed_indexes for path in found_indexes))
+        self.assertFalse(any(path.name.endswith((".tmp", ".bak")) for path in every_file(published)))
         if stage.exists():
             self.assertEqual([path.name for path in stage.iterdir()], [])
         with mock.patch.object(collector.time, "time", side_effect=AssertionError("wall clock")):
@@ -1462,6 +1480,55 @@ class CallScan(TempDirs):
             for needle in (b"safe-marker", b"source-gone-marker", b"race-marker", b"cutoff-minus", b"seen-31-days")
         ))
         self.assertFalse(self.transcript(fresh).exists())
+
+    def test_notice_journals(self):
+        conversation = "conv-notice"
+        marker = "notice-preview"
+        recent = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        self.transcript(conversation).write_bytes(planner_line(7, recent, content=marker))
+        now = time.time()
+        self.sweep(now)
+        backfill = self.published / "calls" / "planner-backfill.index"
+        live = self.published / "calls" / "planner-live.index"
+        self.assertTrue(backfill.is_file())
+        self.assertFalse(live.exists())
+        journal = backfill.read_bytes()
+        self.assertRegex(journal.splitlines()[0].decode(), r"^gen [0-9a-f]{64}$")
+        observed = self.read_record(conversation, 7)
+        self.assertIsNotNone(observed)
+        _record, raw, path = observed
+        digest = hashlib.sha256(raw).hexdigest()
+        rel = path.relative_to(self.published).as_posix()
+        self.assertIn(f"{rel} {digest}".encode(), journal.splitlines())
+        self.assertNotIn(marker.encode(), journal)
+        self.assertEqual(stat.S_IMODE(backfill.stat().st_mode), 0o644)
+        self.sweep(now)
+        self.assertEqual(backfill.read_bytes(), journal)
+        self.assertFalse(live.exists())
+
+        with self.transcript(conversation).open("ab") as handle:
+            handle.write(planner_line(8, recent, content="live-notice"))
+        self.sweep(now)
+        self.assertTrue(live.is_file())
+        live_bytes = live.read_bytes()
+        self.assertRegex(live_bytes.splitlines()[0].decode(), r"^gen [0-9a-f]{64}$")
+        observed_live = self.read_record(conversation, 8)
+        self.assertIsNotNone(observed_live)
+        live_record, live_raw, live_path = observed_live
+        self.assertEqual(live_record["origin"], "live")
+        live_rel = live_path.relative_to(self.published).as_posix()
+        live_digest = hashlib.sha256(live_raw).hexdigest()
+        self.assertIn(f"{live_rel} {live_digest}".encode(), live_bytes.splitlines())
+        self.assertNotIn(b"live-notice", live_bytes)
+        self.assertEqual(backfill.read_bytes(), journal)
+        rev = live_record["rev"]
+        far = int(now * 1000) + 40 * 86_400_000
+        self.assertGreater(collector.expire_call_exports(far), 0)
+        self.assertEqual(backfill.read_bytes(), journal)
+        self.assertEqual(live.read_bytes(), live_bytes)
+        expired = self.read_record(conversation, 8)[0]
+        self.assertEqual(expired["rev"], rev)
+        self.assertIsNone(expired["reply"])
 
 
 if __name__ == "__main__":

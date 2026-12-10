@@ -9,7 +9,9 @@ The collector reads:
 * CLI ``transcript_full.jsonl`` planner rows, projected to masked per-call
   records under ``calls/planner/<s16>/<step>.jsonl``. Reply and tool previews
   older than 30 days are cleared in place. Raw conversation ids are not
-  written into published names or record bodies.
+  written into published names or record bodies. Each replacement appends a
+  metadata-only notice (relative path and SHA-256 of the exact bytes) to
+  ``calls/planner-live.index`` or ``calls/planner-backfill.index``.
 * The documented CLI ``statusLine`` JSON payload on stdin.
 * Its own private ledger and the private calls checkpoint.
 
@@ -1804,6 +1806,62 @@ def _index_untracked(db: sqlite3.Connection, published: Path) -> None:
             _upsert_deadline(db, *fields)
 
 
+def _fsync_dir(path: Path) -> None:
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC
+    fd = os.open(path, flags)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def _append_planner_notice(published: Path, relpath: str, raw: bytes, origin: str) -> None:
+    """Append one path-and-digest notice. The generation header is written only for a new journal."""
+    if not raw or "\n" in relpath or " " in relpath:
+        return
+    line = f"{relpath} {hashlib.sha256(raw).hexdigest()}\n".encode("ascii")
+    name = "planner-live.index" if origin == "live" else "planner-backfill.index"
+    path = published / "calls" / name
+    ensure_dir(path.parent, PUBLIC_DIR_MODE)
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
+    fd = os.open(path, flags, PUBLIC_FILE_MODE)
+    try:
+        os.fchmod(fd, PUBLIC_FILE_MODE)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        existing = os.read(fd, info.st_size) if info.st_size else b""
+        if line[:-1] in existing.splitlines():
+            return
+        payload = line if existing else b"gen " + secrets.token_hex(32).encode("ascii") + b"\n" + line
+        if existing and not existing.endswith(b"\n"):
+            payload = b"\n" + payload
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    _fsync_dir(path.parent)
+
+
+def _ensure_planner_notice(published: Path, record: Dict[str, Any]) -> None:
+    """Repair a missing notice when the file already matches the projected record.
+
+    Preview expiry leaves different bytes and must not grow the journal.
+    """
+    relpath = _planner_relpath(record)
+    if relpath is None:
+        return
+    path = _export_path(published, relpath)
+    if path is None:
+        return
+    raw = _read_public(path)
+    if raw is None or raw != _serialize_record(record):
+        return
+    origin = record.get("origin")
+    _append_planner_notice(published, relpath, raw, origin if isinstance(origin, str) else "")
+
+
 def _publish_planner(published: Path, record: Dict[str, Any]) -> bool:
     global _calls_after_publish
     session = record.get("s")
@@ -1822,6 +1880,10 @@ def _publish_planner(published: Path, record: Dict[str, Any]) -> bool:
         return False
     if not _atomic_public_bytes(path, payload):
         return False
+    raw = _read_public(path) or payload
+    relpath = f"calls/planner/{session}/{step}.jsonl"
+    origin = record.get("origin")
+    _append_planner_notice(published, relpath, raw, origin if isinstance(origin, str) else "")
     hook = _calls_after_publish
     if hook is not None:
         hook()
@@ -2036,6 +2098,8 @@ def _scan_region(
         envelope["rev"] = _call_rev(projected, line_start, source_line)
         if _publish_planner(published, envelope):
             scan.written += 1
+        else:
+            _ensure_planner_notice(published, envelope)
         if db is not None:
             _remember_export(db, published, envelope)
     else:

@@ -23,7 +23,7 @@ cleared when the row is older than 30 days.
 
 | Directory | Default | Mode | Contents | Mount it? |
 | --- | --- | --- | --- | --- |
-| Published (`ANTIGRAVITY_USAGE_DIR`) | `~/.llm-usage-tracker/antigravity` | `0755` when the collector creates it | `history.json`, `session.json`, `analytics.json` and `quota.json`, each `0644`, sanitized aggregates only. Also `calls/planner/<s16>/<step>.jsonl` (`0644`, one masked planner envelope per step) and hook records under `calls/hook/` | Yes, read-only (`docker-compose.antigravity.yml`) |
+| Published (`ANTIGRAVITY_USAGE_DIR`) | `~/.llm-usage-tracker/antigravity` | `0755` when the collector creates it | `history.json`, `session.json`, `analytics.json` and `quota.json`, each `0644`, sanitized aggregates only. Also `calls/planner/<s16>/<step>.jsonl` (`0644`, one masked planner envelope per step), hook records under `calls/hook/`, and metadata-only journals `calls/planner-live.index`, `calls/planner-backfill.index` and `calls/hook.index` (`0644`: a `gen` line, then relative path plus SHA-256). Context observations, when published, are `calls/context/<s16>/<observedMs>.jsonl` plus a separate metadata-only context index; neither stores prompt or reply text | Yes, read-only (`docker-compose.antigravity.yml`) |
 | Private (`ANTIGRAVITY_STATE_DIR`) | `~/.llm-usage-tracker/antigravity-state` | `0700` | `ledger.db` (`0600`, rollback journal, ids stored only as HMAC-SHA256 with a local random key). Also `calls.db` and `calls.lock` (`0600`). `calls.db` is the planner checkpoint: cutover time, per-file high-water, cursors and generation. It is not the public snapshot writer | **Never** |
 
 - Snapshots are written with `mkstemp`, `fchmod 0644`, `fsync` and then
@@ -63,7 +63,11 @@ every 2 s. A slow history pass does not delay the planner worker.
 Restart continues from the private checkpoint. A crash after a planner file
 is replaced and before the cursor is saved republishes that same step; the
 bytes are compared first, so the file is not rewritten when it already
-matches. If a transcript disappears, accepted planner files stay on disk.
+matches. The notice is appended after that replacement and before the
+checkpoint. A later scan adds the notice if it is missing, and does not grow
+the journal when that line is already there. Preview expiry replaces the file
+without a notice and without a new `rev`. If a transcript disappears,
+accepted planner files stay on disk.
 `doctor` adds two count-only lines, `calls checkpoint: mode=… bytes=…` and
 `calls published: files=…`. It does not print record contents or conversation
 ids.

@@ -66,14 +66,27 @@ match `live.json`. The start and completion are integer Unix milliseconds,
 and the duration comes from the hook's measurement.
 
 ```json
-{"v":1,"t":"hook","s":"1111111111111111","id":"2222222222222222","model":null,"b":1800000000000,"c":null,"d":null}
+{"v":1,"t":"hook","s":"1111111111111111","id":"2222222222222222","model":null,"b":1800000000000,"c":null,"d":null,"origin":"live"}
 ```
 
-At completion, `c` holds the end time and `d` holds the elapsed milliseconds.
-These records survive snapshot eviction, planner refreshes and preview expiry.
-On upgrade, the hook exports pending and completed calls still in private
-state that have a session ID. Older anonymous entries stay in the snapshots.
-Already-evicted legacy timings cannot be reconstructed.
+`origin` is `live` for a new event and `backfill` for a call exported from
+private state on upgrade. At completion, `c` holds the end time and `d` holds
+the elapsed milliseconds. These records survive snapshot eviction, planner
+refreshes and preview expiry. On upgrade, the hook exports pending and
+completed calls still in private state that have a session ID. Older anonymous
+entries stay in the snapshots. Already-evicted legacy timings cannot be
+reconstructed.
+
+While the state lock is held, the hook appends `calls/hook.index` (mode
+`0644`). The first line is `gen` plus 64 hex characters. Each later line is
+the relative record path and the SHA-256 of the exact published bytes. The
+journal has no conversation id and no prompt or reply text. Publishing the
+same bytes again does not append a second copy of that line.
+
+Context observations are not written by this hook. They live at
+`calls/context/<s16>/<observedMs>.jsonl`, with a separate metadata-only
+context index in the same generation-and-notice style. Those files carry no
+prompt or reply text.
 
 ### Live view: `live.json`
 

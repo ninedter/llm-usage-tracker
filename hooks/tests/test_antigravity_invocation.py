@@ -301,7 +301,7 @@ class Matching(HookTestCase):
                 path = root / live["session"] / (live["id"] + ".jsonl")
                 pre = json.loads(path.read_bytes())
                 self.assertEqual(pre, {"v": 1, "t": "hook", "s": live["session"], "id": live["id"],
-                                       "model": doc["modelName"], "b": T, "c": None, "d": None})
+                                       "model": doc["modelName"], "b": T, "c": None, "d": None, "origin": "live"})
                 self.feed("pre", doc, start + 1_000_000)
             self.feed("post", doc, start + 37_000_000)
             if i == 0:
@@ -314,6 +314,56 @@ class Matching(HookTestCase):
         self.assertEqual(json.loads(path.read_bytes()), dict(pre, c=T + 37, d=37))
         self.assertEqual(len(list(root.glob("*/*.jsonl"))), 105)
         self.assertEqual(len(self.export()["calls"]), 100)
+
+    def test_hook_notice_under_lock(self):
+        real = hook.append_call_notice
+        codes = []
+
+        def wrapped(usage_dir, record, raw):
+            probe = (
+                "import fcntl, os, sys\n"
+                "fd = os.open(sys.argv[1], os.O_RDWR)\n"
+                "try:\n"
+                "    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)\n"
+                "except OSError:\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", probe, str(self.state_dir / hook.LOCK_FILE)],
+                capture_output=True, timeout=10,
+            )
+            codes.append(proc.returncode)
+            real(usage_dir, record, raw)
+
+        doc = payload(conversationId="synthetic-conv")
+        with mock.patch.object(hook, "append_call_notice", side_effect=wrapped):
+            self.feed("pre", doc, T0)
+        self.assertEqual(codes, [0])
+        index = self.usage_dir / "calls" / "hook.index"
+        journal = index.read_bytes()
+        self.assertRegex(journal.splitlines()[0].decode(), r"^gen [0-9a-f]{64}$")
+        self.assertEqual(stat.S_IMODE(index.stat().st_mode), 0o644)
+        records = list((self.usage_dir / "calls" / "hook").glob("*/*.jsonl"))
+        self.assertEqual(len(records), 1)
+        raw = records[0].read_bytes()
+        rel = records[0].relative_to(self.usage_dir).as_posix()
+        digest = hashlib.sha256(raw).hexdigest()
+        self.assertIn(f"{rel} {digest}".encode(), journal.splitlines())
+        self.assertEqual(json.loads(raw)["origin"], "live")
+        self.feed("post", doc, T0 + 37_000_000)
+        posted = records[0].read_bytes()
+        posted_digest = hashlib.sha256(posted).hexdigest()
+        self.assertNotEqual(posted_digest, digest)
+        journal = index.read_bytes()
+        self.assertIn(f"{rel} {posted_digest}".encode(), journal.splitlines())
+        self.assertNotEqual(hashlib.sha256(posted).hexdigest(), digest)
+        size = index.stat().st_size
+        real(str(self.usage_dir), json.loads(posted), posted)
+        self.assertEqual(index.read_bytes(), journal)
+        self.assertEqual(index.stat().st_size, size)
+        for secret in (b"synthetic-conv", FIXTURE["conversationId"].encode(), FIXTURE["lastUserInput"].encode()):
+            self.assertNotIn(secret, index.read_bytes())
 
     def test_interrupted_transition_replays_original_times(self):
         real_write = hook.atomic_write
@@ -354,8 +404,11 @@ class Matching(HookTestCase):
         legacy = hook.digest16(old["salt"], "legacy-call", c, 3)
         record = json.loads((root / q / (legacy + ".jsonl")).read_bytes())
         self.assertEqual((record["b"], record["c"], record["d"]), ((c - 3_000_000)//1_000_000, c//1_000_000, 3))
+        self.assertEqual(record["origin"], "backfill")
         pending = hook.call_id(old["salt"], key, T0)
-        self.assertIsNone(json.loads((root / q / (pending + ".jsonl")).read_bytes())["c"])
+        pending_body = json.loads((root / q / (pending + ".jsonl")).read_bytes())
+        self.assertIsNone(pending_body["c"])
+        self.assertEqual(pending_body["origin"], "backfill")
         self.assertEqual(len(self.export()["calls"]), 2)
 
     def test_unreadable_state_skips_publication(self):

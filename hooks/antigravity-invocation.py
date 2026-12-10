@@ -66,6 +66,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import sys
 import tempfile
 from datetime import datetime, timezone
@@ -446,17 +447,46 @@ def live_doc(state: dict, now_ns: int) -> dict:
     }
 
 
-def pending_record(salt: str, key: str, entry: dict) -> dict:
+def pending_record(salt: str, key: str, entry: dict, origin: str = "live") -> dict:
     return {"v": 1, "t": "hook", "s": entry.get("q"), "id": call_id(salt, key, entry["t"]),
-            "model": entry["m"], "b": entry["t"] // 1_000_000, "c": None, "d": None}
+            "model": entry["m"], "b": entry["t"] // 1_000_000, "c": None, "d": None, "origin": origin}
 
 
-def completed_record(salt: str, call: dict) -> dict:
+def completed_record(salt: str, call: dict, origin: str = "live") -> dict:
     end, duration = call["c"], call["d"]
     return {"v": 1, "t": "hook", "s": call.get("q"),
             "id": call.get("i") or digest16(salt, "legacy-call", end, duration),
             "model": call["m"], "b": call.get("b", end - duration * 1_000_000) // 1_000_000,
-            "c": end // 1_000_000, "d": duration}
+            "c": end // 1_000_000, "d": duration, "origin": origin}
+
+
+def append_call_notice(usage_dir: str, record: dict, raw: bytes) -> None:
+    """Append one path-and-digest notice while the caller holds the state lock."""
+    relpath = f"calls/hook/{record['s']}/{record['id']}.jsonl"
+    line = f"{relpath} {hashlib.sha256(raw).hexdigest()}\n".encode("ascii")
+    directory = os.path.join(usage_dir, "calls")
+    make_directory(directory)
+    path = os.path.join(directory, "hook.index")
+    flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    fd = os.open(path, flags, 0o644)
+    try:
+        if hasattr(os, "fchmod"):
+            os.fchmod(fd, 0o644)
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return
+        os.lseek(fd, 0, os.SEEK_SET)
+        existing = os.read(fd, info.st_size) if info.st_size else b""
+        if line[:-1] in existing.splitlines():
+            return
+        payload = line if existing else b"gen " + secrets.token_hex(32).encode("ascii") + b"\n" + line
+        if existing and not existing.endswith(b"\n"):
+            payload = b"\n" + payload
+        os.write(fd, payload)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    sync_directory(directory)
 
 
 def publish_record(usage_dir: str, record: dict) -> None:
@@ -464,7 +494,11 @@ def publish_record(usage_dir: str, record: dict) -> None:
         raise ValueError("invalid observation identity")
     directory = os.path.join(usage_dir, "calls", "hook", record["s"])
     make_directory(directory)
-    atomic_write(os.path.join(directory, record["id"] + ".jsonl"), record, 0o644)
+    path = os.path.join(directory, record["id"] + ".jsonl")
+    atomic_write(path, record, 0o644)
+    with open(path, "rb") as handle:
+        raw = handle.read()
+    append_call_notice(usage_dir, record, raw)
 
 
 def publish_snapshots(usage_dir: str, state: dict, now_ns: int, event: str, completed: bool) -> None:
@@ -510,10 +544,10 @@ def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
         if not state.get("hookSeeded"):
             for key, entry in state["pending"].items():
                 if entry.get("q"):
-                    publish_record(usage_dir, pending_record(state["salt"], key, entry))
+                    publish_record(usage_dir, pending_record(state["salt"], key, entry, origin="backfill"))
             for call in state["calls"]:
                 if call.get("q"):
-                    publish_record(usage_dir, completed_record(state["salt"], call))
+                    publish_record(usage_dir, completed_record(state["salt"], call, origin="backfill"))
             state["hookSeeded"] = True
 
         if now_ns is None:
