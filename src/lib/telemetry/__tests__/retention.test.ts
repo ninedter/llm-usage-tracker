@@ -161,6 +161,7 @@ it.each(["hub", "collector"])("runs before forwarding and daily without requests
   vi.stubEnv("MACHINE_ID", role === "collector" ? "edge" : "");
   vi.doMock("@/lib/providers/codex-watcher", () => ({ startCodexWatcher: vi.fn() }));
   vi.doMock("@/lib/providers/claude-watcher", () => ({ startClaudeUsageWatcher: vi.fn() }));
+  vi.doMock("@/lib/telemetry/grok-watcher", () => ({ startGrokTelemetryWatcher: vi.fn() }));
   vi.doMock("@/lib/sync/forwarder", () => ({
     startForwarder: () => expect(readCall().preview).toBeNull(),
   }));
@@ -182,6 +183,7 @@ it.each(["hub", "collector"])("runs before forwarding and daily without requests
     interval.mockRestore();
     vi.doUnmock("@/lib/providers/codex-watcher");
     vi.doUnmock("@/lib/providers/claude-watcher");
+    vi.doUnmock("@/lib/telemetry/grok-watcher");
     vi.doUnmock("@/lib/sync/forwarder");
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("llm-usage-tracker.preview-maintenance")];
   }
