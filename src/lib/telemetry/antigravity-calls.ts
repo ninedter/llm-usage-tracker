@@ -1,12 +1,13 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, type Dirent, fstatSync, openSync, readdirSync, readSync, statSync } from "node:fs";
 import { join, resolve, sep } from "node:path";
-import { getDb } from "@/lib/db";
+import { getAgent, getDb, getSession } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { antigravityUsageDirectory } from "@/lib/providers/antigravity-analytics";
+import { broadcastEvent } from "@/lib/ws";
 import type { ModelCallRow, RowOrigin, ToolStepRow, TurnRow } from "@/types";
 import { toPreview } from "./redact";
-import { closeIdleTelemetrySessions } from "./session-rows";
+import { closeIdleTelemetrySessions, ensureTelemetrySession } from "./session-rows";
 import { deleteSyncedRows, getFileIngest, PREVIEW_MAX_AGE_MS, recordProjections, setAgentLink, upsertFileIngest,
   upsertModelCall, upsertToolStep, upsertTurn } from "./store";
 import { readAppended } from "./tail";
@@ -189,10 +190,196 @@ function hex16(value: unknown): string | null {
   return typeof value === "string" && HEX16.test(value) ? value : null;
 }
 
-/** Task 8 owns the session projection. Calling the hook from ingest keeps that work in this transaction. */
+/** Inclusive window from the hook: an unmatched pre stays in flight through started + 15 min. */
+const HOOK_TTL_MS = 15 * 60_000;
+/** Fresh checks bump activity at most once a minute, so the five-minute sweep leaves a live pre working. */
+const HEARTBEAT_MS = 60_000;
+/**
+ * Earliest future heartbeat or expiry among open pres. `0` forces the next scan.
+ * `Infinity` means every open pre is already completed, so later ticks skip the history scan.
+ */
+let nextDueAt = 0;
+
+/** Counts due-scan queries. An idle tick after the last pre expires does not increment it. */
+export const antigravityDueScan = { queries: 0 };
+
+export function resetAntigravityDueForTests(): void {
+  nextDueAt = 0;
+  antigravityDueScan.queries = 0;
+}
+
+function noteHookState(rel: string): void {
+  if (/^calls\/hook\/[0-9a-f]{16}\/[0-9a-f]{16}\.jsonl$/.test(rel)) nextDueAt = 0;
+}
+
+/** Next time a live pre needs a heartbeat. A due or never-beaten pre is stamped at `now` by the refresh that follows. */
+function heartbeatDeadline(endedAt: number | null, now: number): number {
+  if (endedAt != null && now < endedAt + HEARTBEAT_MS) return endedAt + HEARTBEAT_MS;
+  return now + HEARTBEAT_MS;
+}
+
+type LifecycleNote = {
+  type: "session_created" | "session_updated" | "agent_created" | "agent_updated";
+  data: unknown;
+};
+
+let lifecycleNotes: LifecycleNote[] | null = null;
+
+function noteLifecycle(note: LifecycleNote): void {
+  if (lifecycleNotes) lifecycleNotes.push(note);
+  else broadcastEvent(note);
+}
+
+function sessionHex(sessionId: string): string | null {
+  const s16 = sessionId.startsWith("agy:") ? sessionId.slice(4) : "";
+  return HEX16.test(s16) ? s16 : null;
+}
+
+interface HookObservation {
+  b: number;
+  c: number | null;
+  model: string | null;
+}
+
+function hookObservations(sessionId: string): HookObservation[] {
+  const s16 = sessionHex(sessionId);
+  if (!s16) return [];
+  const prefix = `calls/hook/${s16}/`;
+  const rows = getDb().prepare(
+    `SELECT state FROM file_ingest
+     WHERE provider = 'google' AND file_path >= ? AND file_path < ? AND json_valid(state)`,
+  ).all(prefix, `${prefix}~`) as { state: string }[];
+  const hooks: HookObservation[] = [];
+  for (const row of rows) {
+    const state = parseState<Partial<HookState> & { skipped?: boolean }>(row.state);
+    if (!state || state.skipped || typeof state.b !== "number" || !Number.isSafeInteger(state.b)) continue;
+    if (state.c != null && (typeof state.c !== "number" || !Number.isSafeInteger(state.c))) continue;
+    hooks.push({
+      b: state.b,
+      c: typeof state.c === "number" ? state.c : null,
+      model: typeof state.model === "string" && state.model.length > 0 ? state.model : null,
+    });
+  }
+  return hooks;
+}
+
+function callObservations(sessionId: string): { started_at: number | null; ended_at: number; model: string }[] {
+  return getDb().prepare(
+    `SELECT started_at, ended_at, model FROM model_calls
+     WHERE machine_id = ? AND provider = 'google' AND session_id = ? AND ended_at IS NOT NULL`,
+  ).all(LOCAL_MACHINE_ID, sessionId) as { started_at: number | null; ended_at: number; model: string }[];
+}
+
+function livePre(started: number, now: number): boolean {
+  return started <= now && now <= started + HOOK_TTL_MS;
+}
+
+function pendingPre(hook: HookObservation, now: number): boolean {
+  return hook.c == null && livePre(hook.b, now);
+}
+
+/**
+ * Open pres that need a heartbeat, and expired pres whose display row is still live.
+ * Sessions the tick already refreshed are skipped by the caller.
+ */
+function dueAntigravitySessions(now: number): string[] {
+  antigravityDueScan.queries++;
+  const rows = getDb().prepare(
+    `SELECT json_extract(state, '$.s') AS s, json_extract(state, '$.b') AS b
+     FROM file_ingest
+     WHERE provider = 'google' AND file_path >= ? AND file_path < ?
+       AND json_valid(state) AND json_extract(state, '$.skipped') IS NOT 1
+       AND json_extract(state, '$.c') IS NULL
+       AND json_type(state, '$.b') IN ('integer', 'real')`,
+  ).all("calls/hook/", "calls/hook/~") as { s: unknown; b: unknown }[];
+  const starts = new Map<string, number[]>();
+  for (const row of rows) {
+    if (typeof row.s !== "string" || !HEX16.test(row.s)) continue;
+    if (typeof row.b !== "number" || !Number.isSafeInteger(row.b)) continue;
+    const sessionId = `agy:${row.s}`;
+    const list = starts.get(sessionId);
+    if (list) list.push(row.b);
+    else starts.set(sessionId, [row.b]);
+  }
+  let earliest = Number.POSITIVE_INFINITY;
+  const due: string[] = [];
+  for (const [sessionId, times] of starts) {
+    const liveTimes = times.filter(b => livePre(b, now));
+    const expired = times.some(b => now > b + HOOK_TTL_MS);
+    const session = getSession(sessionId, LOCAL_MACHINE_ID);
+    const agent = getAgent(sessionId, LOCAL_MACHINE_ID);
+    if (liveTimes.length > 0) {
+      const heartbeated = session?.status === "active" && agent?.status === "working"
+        && session.ended_at != null && now - session.ended_at < HEARTBEAT_MS;
+      if (!heartbeated) due.push(sessionId);
+      const nextBeat = heartbeatDeadline(session?.ended_at ?? null, now);
+      for (const b of liveTimes) {
+        const expiryAt = b + HOOK_TTL_MS + 1;
+        if (nextBeat < earliest) earliest = nextBeat;
+        if (expiryAt < earliest) earliest = expiryAt;
+      }
+    } else if (expired && (session?.status !== "completed" || agent?.status === "working" || agent?.status === "idle")) {
+      due.push(sessionId);
+    }
+    for (const b of times) if (b > now && b < earliest) earliest = b;
+  }
+  nextDueAt = earliest;
+  return due;
+}
+
+/** Project durable pre/post and planner evidence onto the local Google session row. Does not write turns. */
 export function refreshAntigravitySession(sessionId: string, now: number): void {
-  void sessionId;
-  void now;
+  if (!sessionHex(sessionId)) return;
+  const hooks = hookObservations(sessionId);
+  const calls = callObservations(sessionId);
+  if (hooks.length === 0 && calls.length === 0) return;
+
+  const starts: number[] = [];
+  for (const hook of hooks) starts.push(hook.b);
+  for (const call of calls) if (call.started_at != null) starts.push(call.started_at);
+  if (starts.length === 0) for (const call of calls) starts.push(call.ended_at);
+  const startedAt = Math.min(...starts);
+
+  const activities: number[] = [];
+  for (const hook of hooks) {
+    activities.push(hook.b);
+    if (hook.c != null) activities.push(hook.c);
+  }
+  for (const call of calls) activities.push(call.ended_at);
+  const lastObserved = activities.length === 0 ? startedAt : Math.max(...activities);
+  const pending = hooks.some(hook => pendingPre(hook, now));
+  const existing = getSession(sessionId, LOCAL_MACHINE_ID);
+  const beforeAgent = getAgent(sessionId, LOCAL_MACHINE_ID);
+
+  let agentState: "working" | "completed";
+  let lastActivityAt: number;
+  if (pending) {
+    const previous = existing?.ended_at ?? null;
+    lastActivityAt = previous != null && now - previous < HEARTBEAT_MS ? previous : now;
+    if (lastObserved > lastActivityAt) lastActivityAt = lastObserved;
+    agentState = "working";
+  } else {
+    agentState = "completed";
+    lastActivityAt = Math.max(existing?.ended_at ?? lastObserved, lastObserved);
+  }
+
+  const models: { at: number; model: string }[] = [];
+  for (const hook of hooks) if (hook.model) models.push({ at: hook.c ?? hook.b, model: hook.model });
+  for (const call of calls) if (call.model) models.push({ at: call.ended_at, model: call.model });
+  models.sort((a, b) => a.at - b.at || a.model.localeCompare(b.model));
+  const model = models.at(-1)?.model;
+
+  ensureTelemetrySession({
+    provider: "google", sessionId, project: "antigravity-cli", cwd: "", entrypoint: "agy-cli",
+    startedAt, lastActivityAt, description: "Antigravity CLI", agentState, model,
+  });
+
+  const session = getSession(sessionId, LOCAL_MACHINE_ID);
+  const agent = getAgent(sessionId, LOCAL_MACHINE_ID);
+  if (session && !existing) noteLifecycle({ type: "session_created", data: session });
+  else if (session && existing && existing.status !== session.status) noteLifecycle({ type: "session_updated", data: session });
+  if (agent && !beforeAgent) noteLifecycle({ type: "agent_created", data: agent });
+  else if (agent && beforeAgent && beforeAgent.status !== agent.status) noteLifecycle({ type: "agent_updated", data: agent });
 }
 
 /** Test seam. Production calls `refreshAntigravitySession` through this object. */
@@ -214,40 +401,48 @@ export function ingestAntigravityCalls(
 ): IngestCounts {
   const maxBytes = normalizeBudget(opts.maxBytes, DEFAULT_MAX_BYTES);
   const maxEntries = normalizeBudget(opts.maxEntries, DEFAULT_MAX_ENTRIES);
-  return getDb().transaction(() => {
-    const root = antigravityUsageDirectory();
-    if (!directoryExists(root)) {
-      finish(opts.now);
-      return { calls: 0, steps: 0, turns: 0, skipped: 0, bytes: 0 };
+  const notes: LifecycleNote[] = [];
+  const counts = getDb().transaction(() => {
+    lifecycleNotes = notes;
+    try {
+      const root = antigravityUsageDirectory();
+      if (!directoryExists(root)) {
+        finish(opts.now);
+        return { calls: 0, steps: 0, turns: 0, skipped: 0, bytes: 0 };
+      }
+      const tick: Tick = {
+        root, now: opts.now, allow: allowlist, bytesLeft: maxBytes, entriesLeft: maxEntries,
+        calls: 0, steps: 0, turns: 0, skipped: 0, bytesRead: 0, sessions: new Set(), work: new Map(),
+      };
+      const work = JOURNALS.map(journal => ({ journal, ...journalWork(root, journal.path) }));
+      const hasLive = work.some(item => item.journal.live && item.live);
+      const hasHist = work.some(item => item.hist);
+      let liveBytes = hasLive ? maxBytes : 0;
+      let histBytes = hasHist ? maxBytes : 0;
+      let liveEntries = hasLive ? maxEntries : 0;
+      let histEntries = hasHist ? maxEntries : 0;
+      if (hasLive && hasHist) {
+        histBytes = Math.min(Math.max(1, Math.floor(maxBytes / 4)), Math.max(0, maxBytes - 1));
+        liveBytes = maxBytes - histBytes;
+        histEntries = Math.min(Math.max(1, Math.floor(maxEntries / 4)), Math.max(0, maxEntries - 1));
+        liveEntries = maxEntries - histEntries;
+      }
+      const liveUsed = drainPhase(tick, "live", liveBytes, liveEntries);
+      drainPhase(tick, "hist", Math.min(tick.bytesLeft, histBytes + Math.max(0, liveBytes - liveUsed.bytes)),
+        Math.min(tick.entriesLeft, histEntries + Math.max(0, liveEntries - liveUsed.entries)));
+      walkRecords(tick);
+      reconcileTick(tick);
+      retryNativeEdges(tick.sessions);
+      finish(opts.now, tick.sessions);
+      return {
+        calls: tick.calls, steps: tick.steps, turns: tick.turns, skipped: tick.skipped, bytes: tick.bytesRead,
+      };
+    } finally {
+      lifecycleNotes = null;
     }
-    const tick: Tick = {
-      root, now: opts.now, allow: allowlist, bytesLeft: maxBytes, entriesLeft: maxEntries,
-      calls: 0, steps: 0, turns: 0, skipped: 0, bytesRead: 0, sessions: new Set(), work: new Map(),
-    };
-    const work = JOURNALS.map(journal => ({ journal, ...journalWork(root, journal.path) }));
-    const hasLive = work.some(item => item.journal.live && item.live);
-    const hasHist = work.some(item => item.hist);
-    let liveBytes = hasLive ? maxBytes : 0;
-    let histBytes = hasHist ? maxBytes : 0;
-    let liveEntries = hasLive ? maxEntries : 0;
-    let histEntries = hasHist ? maxEntries : 0;
-    if (hasLive && hasHist) {
-      histBytes = Math.min(Math.max(1, Math.floor(maxBytes / 4)), Math.max(0, maxBytes - 1));
-      liveBytes = maxBytes - histBytes;
-      histEntries = Math.min(Math.max(1, Math.floor(maxEntries / 4)), Math.max(0, maxEntries - 1));
-      liveEntries = maxEntries - histEntries;
-    }
-    const liveUsed = drainPhase(tick, "live", liveBytes, liveEntries);
-    drainPhase(tick, "hist", Math.min(tick.bytesLeft, histBytes + Math.max(0, liveBytes - liveUsed.bytes)),
-      Math.min(tick.entriesLeft, histEntries + Math.max(0, liveEntries - liveUsed.entries)));
-    walkRecords(tick);
-    reconcileTick(tick);
-    retryNativeEdges(tick.sessions);
-    finish(opts.now, tick.sessions);
-    return {
-      calls: tick.calls, steps: tick.steps, turns: tick.turns, skipped: tick.skipped, bytes: tick.bytesRead,
-    };
   }).immediate();
+  for (const note of notes) broadcastEvent(note);
+  return counts;
 }
 
 function normalizeBudget(value: number | undefined, fallback: number): number {
@@ -266,8 +461,19 @@ function directoryExists(path: string): boolean {
 }
 
 function finish(now: number, sessions?: ReadonlySet<string>): void {
+  const seen = new Set<string>();
   if (sessions) {
-    for (const sessionId of sessions) antigravitySessionRefresh.run(sessionId, now);
+    for (const sessionId of sessions) {
+      seen.add(sessionId);
+      antigravitySessionRefresh.run(sessionId, now);
+    }
+  }
+  // A hook write sets nextDueAt back to 0, so this tick still scans. Otherwise wait for the deadline.
+  if (!(now < nextDueAt)) {
+    for (const sessionId of dueAntigravitySessions(now)) {
+      if (seen.has(sessionId)) continue;
+      antigravitySessionRefresh.run(sessionId, now);
+    }
   }
   closeIdleTelemetrySessions(now);
 }
@@ -611,6 +817,7 @@ function rememberSkip(tick: Tick, rel: string, fingerprint: string): void {
     state: JSON.stringify({ fingerprint, skipped: true } satisfies RecordState),
     last_seen_at: tick.now, status: "active",
   });
+  noteHookState(rel);
   tick.skipped++;
   tick.entriesLeft--;
 }
@@ -620,6 +827,7 @@ function rememberApplied(rel: string, fingerprint: string, now: number, size: nu
     provider: "google", file_path: rel, byte_offset: size, file_size: size, mtime_ms: 0,
     state: JSON.stringify({ fingerprint, ...extra }), last_seen_at: now, status: "done",
   });
+  noteHookState(rel);
 }
 
 /** Returns the cursor fields to persist with the fingerprint, or false for a record to skip. */
@@ -952,6 +1160,7 @@ function saveState(rel: string, state: object, now: number): void {
   const row = getFileIngest("google", rel);
   if (!row) return;
   upsertFileIngest({ ...row, state: JSON.stringify(state), last_seen_at: now });
+  noteHookState(rel);
 }
 
 /** Re-evaluates every overlap a tick touched. Hooks go first: a first context observation depends on them. */

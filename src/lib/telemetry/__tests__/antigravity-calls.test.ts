@@ -36,6 +36,7 @@ beforeEach(async () => {
   vi.resetModules();
   ingest = await import("../antigravity-calls");
   store = await import("../store");
+  ingest.resetAntigravityDueForTests();
   db = (await import("@/lib/db")).getDb();
 });
 
@@ -165,6 +166,7 @@ async function reopen(fresh: boolean): Promise<void> {
   vi.resetModules();
   ingest = await import("../antigravity-calls");
   store = await import("../store");
+  ingest.resetAntigravityDueForTests();
   db = (await import("@/lib/db")).getDb();
 }
 
@@ -848,5 +850,268 @@ for event in ("pre", "post"):
     spy.mockClear();
     run();
     expect(spy).not.toHaveBeenCalled();
+  });
+
+  it("keeps a working Google agent visible exactly once", async () => {
+    const MIN = 60_000;
+    const TTL = 15 * MIN;
+    const active16 = "1".repeat(16);
+    const finished16 = "2".repeat(16);
+    const active = `agy:${active16}`;
+    const finished = `agy:${finished16}`;
+    const openId = "ab".repeat(8);
+    const doneId = "cd".repeat(8);
+    const anthropicId = "claude-session-1";
+    const dbApi = await import("@/lib/db");
+    const rows = await import("../session-rows");
+    const live = await import("@/lib/monitor/antigravity-live");
+    const monitor = await import("@/lib/monitor/current");
+    const ws = await import("@/lib/ws");
+    const notes = vi.spyOn(ws, "broadcastEvent");
+
+    dbApi.createSession({
+      id: anthropicId, status: "active", project: "claude", cwd: "/work", entrypoint: "cli",
+      started_at: T, ended_at: null, metadata: null,
+    }, "anthropic");
+    dbApi.createAgent({
+      id: "anthropic-main", session_id: anthropicId, parent_agent_id: null, type: "main", subagent_type: null,
+      description: "Claude", status: "idle", current_tool: null, started_at: T, ended_at: null, metadata: null,
+    });
+    hookAt(active16, openId, T, null);
+    hookAt(finished16, doneId, T, T + 37);
+    writeFileSync(join(usageDir, "live.json"), JSON.stringify({
+      version: 1, updatedAt: new Date(T).toISOString(), activeTtlMs: TTL,
+      active: [{
+        id: openId, session: active16, model: "model-a",
+        startedAt: new Date(T).toISOString(), expiresAt: new Date(T + TTL).toISOString(),
+      }],
+      recent: [],
+    }));
+
+    run(T);
+
+    expect(dbApi.getSession(active, "local")).toMatchObject({
+      provider: "google", status: "active", ended_at: T, project: "antigravity-cli", cwd: "", entrypoint: "agy-cli",
+    });
+    expect(dbApi.getAgent(active, "local")).toMatchObject({
+      status: "working", type: "main", description: "Antigravity CLI", model: "model-a",
+    });
+    expect(dbApi.getSession(finished, "local")).toMatchObject({
+      provider: "google", status: "completed", ended_at: T + 37, started_at: T,
+    });
+    expect(dbApi.listAgents({ current: true, provider: "google", machine_id: "local" }).map(agent => agent.id)).toEqual([active]);
+    expect(dbApi.listAgents({ current: true }).map(agent => agent.id)).not.toContain(active);
+    expect(dbApi.listSessions(50, "google", "local").map(session => session.session_id).sort()).toEqual([active, finished].sort());
+    expect(dbApi.listSessions().map(session => session.session_id)).toEqual([anthropicId]);
+    expect(dbApi.getMonitorStats()).toMatchObject({ total_sessions: 1, total_agents: 1 });
+    expect(dbApi.getMonitorStats("google", "local")).toMatchObject({
+      total_sessions: 2, active_sessions: 1, total_agents: 2, working_agents: 1,
+    });
+    expect(dbApi.getAnalyticsOverview(T - 1, T + 1000).session_count).toBe(1);
+    const liveTree = db.prepare(`
+      SELECT a.id FROM agents a
+      JOIN sessions s ON s.id = a.session_id AND s.machine_id = a.machine_id
+      WHERE a.status IN ('working', 'idle') AND s.status = 'active' AND s.updated_at >= ?
+        AND s.provider = 'google' AND a.machine_id = 'local'
+      ORDER BY a.id
+    `).all(T - dbApi.STALE_SESSION_MS) as { id: string }[];
+    expect(liveTree.map(row => row.id)).toEqual([active]);
+    expect(invocation(active)).toEqual([
+      { turn_id: `${active}:inv:${openId}`, started_at: T, ended_at: null, duration_ms: null, outcome: "running" },
+    ]);
+    expect(invocation(finished)).toEqual([
+      { turn_id: `${finished}:inv:${doneId}`, started_at: T, ended_at: T + 37, duration_ms: 37, outcome: "completed" },
+    ]);
+    const snapshotFeed = live.readAntigravityLive(T);
+    expect(snapshotFeed).toMatchObject({ state: "ready", calls: [{ kind: "started", at: T, startedAt: T }] });
+    expect(snapshotFeed.calls).toHaveLength(1);
+    const feed = monitor.readMonitorFeed("antigravity", "local", T);
+    expect(feed.agents).toHaveLength(1);
+    expect(feed.sessions).toHaveLength(1);
+    expect(notes.mock.calls.map(call => call[0].type)).toEqual([
+      "session_created", "agent_created", "session_created", "agent_created",
+    ]);
+
+    plannerAt(finished16, 1, T - 5, { model: "model-old", tools: [], reply: "older step", status: "DONE" });
+    notes.mockClear();
+    run(T);
+    expect(dbApi.getSession(finished, "local")).toMatchObject({
+      status: "completed", started_at: T, ended_at: T + 37,
+    });
+    expect(dbApi.getAgent(finished, "local")).toMatchObject({ status: "completed", model: "model-a" });
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "active", ended_at: T });
+    expect(notes).not.toHaveBeenCalled();
+
+    rows.ensureTelemetrySession({
+      provider: "google", sessionId: active, project: "antigravity-cli", cwd: "", entrypoint: "agy-cli",
+      startedAt: T, lastActivityAt: T + 86_400_000, description: "Antigravity CLI", agentState: "working", model: "model-a",
+    }, { id: "hub" });
+    rows.ensureTelemetrySession({
+      provider: "google", sessionId: finished, project: "antigravity-cli", cwd: "", entrypoint: "agy-cli",
+      startedAt: T, lastActivityAt: T + 37, description: "Antigravity CLI", agentState: "completed", model: "model-a",
+    }, { id: "hub" });
+    db.prepare("UPDATE sessions SET metadata = ? WHERE machine_id = 'local' AND id = ?")
+      .run(JSON.stringify({ launch: { host: "edge" } }), active);
+    db.prepare(`
+      UPDATE agents SET launch_method = 'native_subagent', link_quality = 'exact',
+        link_parent_session_id = ?, link_parent_agent_id = ?
+      WHERE machine_id = 'local' AND id = ?
+    `).run(finished, finished, active);
+    const replay = surface();
+    notes.mockClear();
+    run(T);
+    expect(surface()).toEqual(replay);
+    expect(notes).not.toHaveBeenCalled();
+    expect(dbApi.getSession(active, "hub")).toMatchObject({ status: "active", ended_at: T + 86_400_000 });
+    expect(JSON.parse(dbApi.getSession(active, "local")!.metadata!)).toEqual({ launch: { host: "edge" } });
+    expect(db.prepare(`
+      SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id
+      FROM agents WHERE machine_id = 'local' AND id = ?
+    `).get(active)).toEqual({
+      launch_method: "native_subagent", link_quality: "exact",
+      link_parent_session_id: finished, link_parent_agent_id: finished,
+    });
+
+    const overlap16 = "5".repeat(16);
+    const overlap = `agy:${overlap16}`;
+    const older = "d".repeat(16);
+    const newer = "e".repeat(16);
+    hookAt(overlap16, older, T, null);
+    hookAt(overlap16, newer, T + 1_000, null);
+    run(T + 2_000);
+    expect(dbApi.getAgent(overlap, "local")).toMatchObject({ status: "working", type: "main" });
+    hookAt(overlap16, older, T, T + 1_500);
+    run(T + 2_000);
+    expect(dbApi.getSession(overlap, "local")).toMatchObject({ status: "active", started_at: T });
+    expect(dbApi.getAgent(overlap, "local")).toMatchObject({ status: "working" });
+    expect(invocation(overlap)).toEqual([
+      { turn_id: `${overlap}:inv:${older}`, started_at: T, ended_at: T + 1_500, duration_ms: 1_500, outcome: "completed" },
+      { turn_id: `${overlap}:inv:${newer}`, started_at: T + 1_000, ended_at: null, duration_ms: null, outcome: "running" },
+    ]);
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "active", ended_at: T });
+
+    const historical16 = "4".repeat(16);
+    const historical = `agy:${historical16}`;
+    plannerAt(historical16, 1, T + 10, { model: "model-z", tools: [], reply: "historical step", status: "DONE" });
+    run(T + 8_000);
+    expect(dbApi.getSession(historical, "local")).toMatchObject({
+      provider: "google", status: "completed", started_at: T + 10, ended_at: T + 10,
+    });
+    expect(dbApi.getAgent(historical, "local")).toMatchObject({ status: "completed", model: "model-z" });
+    expect(invocation(historical)).toEqual([]);
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "active", ended_at: T });
+    expect(dbApi.getAnalyticsOverview(T - 1, T + 1000).session_count).toBe(1);
+
+    const refreshed = vi.spyOn(ingest.antigravitySessionRefresh, "run");
+    const hubBefore = hubRows();
+    run(T + 6 * MIN);
+    expect(refreshed.mock.calls.map(call => call[0])).toEqual(expect.arrayContaining([active, overlap]));
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "active", ended_at: T + 6 * MIN });
+    expect(dbApi.getAgent(active, "local")).toMatchObject({ status: "working" });
+    expect(invocation(active)).toEqual([
+      { turn_id: `${active}:inv:${openId}`, started_at: T, ended_at: null, duration_ms: null, outcome: "running" },
+    ]);
+    expect(dbApi.getSession(finished, "local")).toMatchObject({ status: "completed", ended_at: T + 37 });
+    expect(dbApi.getSession(overlap, "local")).toMatchObject({ status: "active" });
+    expect(dbApi.getAgent(overlap, "local")).toMatchObject({ status: "working" });
+    expect(rows.closeIdleTelemetrySessions(T + 6 * MIN)).toBe(0);
+    expect(rows.closeIdleTelemetrySessions(T + 6 * MIN)).toBe(0);
+    expect(dbApi.abandonStaleSessions()).toBe(1);
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "active", ended_at: T + 6 * MIN });
+    expect(dbApi.getAgent(active, "local")).toMatchObject({ status: "working" });
+    expect(hubRows()).toEqual(hubBefore);
+    notes.mockClear();
+    refreshed.mockClear();
+    const atMinuteSix = surface();
+    run(T + 6 * MIN);
+    expect(refreshed).not.toHaveBeenCalled();
+    expect(surface()).toEqual(atMinuteSix);
+    expect(notes).not.toHaveBeenCalled();
+
+    const boundary16 = "6".repeat(16);
+    const boundary = `agy:${boundary16}`;
+    const boundaryId = "f".repeat(16);
+    hookAt(boundary16, boundaryId, T + 1, null);
+    notes.mockClear();
+    refreshed.mockClear();
+    const expiry = T + TTL + 1;
+    run(expiry);
+    expect(refreshed.mock.calls.map(call => call[0])).toEqual(expect.arrayContaining([active, boundary]));
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "completed", ended_at: T + 6 * MIN });
+    expect(dbApi.getAgent(active, "local")).toMatchObject({ status: "completed" });
+    expect(invocation(active)).toEqual([
+      { turn_id: `${active}:inv:${openId}`, started_at: T, ended_at: null, duration_ms: null, outcome: "running" },
+    ]);
+    expect(dbApi.getSession(boundary, "local")).toMatchObject({ status: "active", ended_at: expiry });
+    expect(dbApi.getAgent(boundary, "local")).toMatchObject({ status: "working" });
+    expect(dbApi.listAgents({ current: true, provider: "google", machine_id: "local" }).map(agent => agent.id)).not.toContain(active);
+    expect(rows.closeIdleTelemetrySessions(expiry)).toBe(0);
+    expect(hubRows()).toEqual(hubBefore);
+    expect(notes.mock.calls.map(call => call[0].type)).toEqual(expect.arrayContaining([
+      "session_updated", "agent_updated", "session_created", "agent_created",
+    ]));
+    notes.mockClear();
+    refreshed.mockClear();
+    const expired = surface();
+    run(expiry);
+    expect(refreshed).not.toHaveBeenCalled();
+    expect(surface()).toEqual(expired);
+    expect(notes).not.toHaveBeenCalled();
+
+    const posted = expiry + 5_000;
+    hookAt(active16, openId, T, posted);
+    run(posted);
+    expect(invocation(active)).toEqual([
+      { turn_id: `${active}:inv:${openId}`, started_at: T, ended_at: posted, duration_ms: posted - T, outcome: "completed" },
+    ]);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM turns WHERE machine_id = 'local' AND session_id = ?").get(active)).toEqual({ n: 1 });
+    expect(dbApi.getSession(active, "local")).toMatchObject({ status: "completed", ended_at: posted });
+    expect(hubRows()).toEqual(hubBefore);
+    expect(dbApi.getAnalyticsOverview(T - 1, T + 1000).session_count).toBe(1);
+
+    function invocation(sessionId: string) {
+      return db.prepare(`
+        SELECT turn_id, started_at, ended_at, duration_ms, outcome FROM turns
+        WHERE machine_id = 'local' AND session_id = ? ORDER BY turn_id
+      `).all(sessionId);
+    }
+
+    function surface() {
+      return {
+        sessions: db.prepare("SELECT * FROM sessions ORDER BY machine_id, id").all(),
+        agents: db.prepare("SELECT * FROM agents ORDER BY machine_id, id").all(),
+        calls: db.prepare("SELECT * FROM model_calls ORDER BY machine_id, call_id").all(),
+        steps: db.prepare("SELECT * FROM tool_steps ORDER BY machine_id, step_id").all(),
+        turns: db.prepare("SELECT * FROM turns ORDER BY machine_id, turn_id").all(),
+        seq: db.prepare("SELECT seq FROM sync_counter").all(),
+      };
+    }
+
+    function hubRows() {
+      return {
+        sessions: db.prepare("SELECT * FROM sessions WHERE machine_id = 'hub' ORDER BY id").all(),
+        agents: db.prepare("SELECT * FROM agents WHERE machine_id = 'hub' ORDER BY id").all(),
+      };
+    }
+  });
+
+  it("skips the due scan after the only open pre has expired", () => {
+    const id = "7".repeat(16);
+    hookAt(id, "ab".repeat(8), T, null);
+    run(T);
+    const expiry = T + 15 * 60_000 + 1;
+    run(expiry);
+    expect(db.prepare(
+      "SELECT status, ended_at FROM sessions WHERE machine_id = 'local' AND id = ?",
+    ).get(`agy:${id}`)).toEqual({ status: "completed", ended_at: T });
+    expect(ingest.antigravityDueScan.queries).toBeGreaterThan(0);
+    const scans = ingest.antigravityDueScan.queries;
+    run(expiry + 60_000);
+    run(expiry + 120_000);
+    expect(ingest.antigravityDueScan.queries).toBe(scans);
+
+    hookAt("8".repeat(16), "cd".repeat(8), expiry + 180_000, null);
+    run(expiry + 180_000);
+    expect(ingest.antigravityDueScan.queries).toBe(scans + 1);
   });
 });
