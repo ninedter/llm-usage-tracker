@@ -6,6 +6,8 @@ import { maskSecrets } from "@/lib/telemetry/redact";
 import type { AgentLink, DbProvider, LaunchInfo, SessionRecord } from "@/types";
 
 export const LINK_SKEW_MS = 2_000;
+export const OPEN_STEP_MAX_MS = 2 * 3_600_000;
+export const HERDR_BOOT_MS = 60_000;
 export const MAX_RESUMES = 8;
 export type LaunchResult = "stored" | "unchanged" | "parked" | "conflict";
 
@@ -140,7 +142,7 @@ export const LINK_LOOKBACK_MS = 7 * 86_400_000;
 export const PARENT_QUIET_MS = 5 * 60_000;
 export const SETTLE_MS = 15_000;
 
-type SessionRow = Pick<SessionRecord, "id" | "provider" | "started_at" | "updated_at" | "ended_at" | "status" | "metadata">;
+type SessionRow = Pick<SessionRecord, "id" | "provider" | "started_at" | "updated_at" | "ended_at" | "status" | "metadata" | "cwd" | "entrypoint">;
 type LinkSession = Omit<SessionRow, "metadata"> & { observations: LaunchInfo[] };
 type MainAgent = {
   id: string;
@@ -285,12 +287,373 @@ function adoptGrokLaunches(sessions: Map<string, LinkSession>, roster: string[])
   return copies;
 }
 
+const HERDR_WORDS = ["hc", "herdr-app"];
+const CLI_NAME: Partial<Record<DbProvider, string>> = { openai: "codex", xai: "grok", google: "agy" };
+const WRAPPERS = new Set(["env", "nohup", "time", "command", "exec"]);
+const SHELLS = new Set(["bash", "sh", "zsh"]);
+
+type Step = {
+  provider: DbProvider;
+  session_id: string;
+  agent_id: string;
+  tool_name: string;
+  started_at: number | null;
+  ended_at: number | null;
+  outcome: string;
+  input_preview: string | null;
+  result_preview: string | null;
+  source_ref: string | null;
+};
+
+export function stepCommand(inputPreview: string | null): string | null {
+  if (!inputPreview) return null;
+  try {
+    const parsed: unknown = JSON.parse(inputPreview);
+    if (isObject(parsed)) return typeof parsed.command === "string" ? parsed.command : null;
+  } catch { /* A capped preview is no longer valid JSON. */ }
+  const match = /"command"\s*:\s*"/.exec(inputPreview);
+  if (!match) return null;
+  return jsonUnescape(inputPreview.slice(match.index + match[0].length));
+}
+
+function jsonUnescape(raw: string): string {
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw[i];
+    if (c === '"') break;
+    if (c !== "\\") { out += c; continue; }
+    const n = raw[i + 1];
+    if (n === undefined) break;
+    i++;
+    if (n === "u") {
+      const hex = raw.slice(i + 1, i + 5);
+      if (/^[0-9a-fA-F]{4}$/.test(hex)) {
+        out += String.fromCharCode(Number.parseInt(hex, 16));
+        i += 4;
+      } else out += n;
+      continue;
+    }
+    const simple: Record<string, string> = { '"': '"', "\\": "\\", "/": "/", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+    out += simple[n] ?? n;
+  }
+  return out;
+}
+
+function mentions(text: string | null, words: readonly string[]): boolean {
+  if (!text) return false;
+  const edge = (ch: string) => ch === "" || !/[A-Za-z0-9_]/.test(ch);
+  return words.some(word => {
+    if (!word) return false;
+    let from = 0;
+    while (from <= text.length - word.length) {
+      const at = text.indexOf(word, from);
+      if (at < 0) return false;
+      const before = at === 0 ? "" : text[at - 1] ?? "";
+      const after = text[at + word.length] ?? "";
+      if (edge(before) && edge(after)) return true;
+      from = at + 1;
+    }
+    return false;
+  });
+}
+
+function basename(word: string): string {
+  const slash = Math.max(word.lastIndexOf("/"), word.lastIndexOf("\\"));
+  return slash >= 0 ? word.slice(slash + 1) : word;
+}
+
+function shellWords(segment: string): string[] {
+  const words: string[] = [];
+  let i = 0;
+  while (i < segment.length) {
+    while (i < segment.length && /\s/.test(segment[i])) i++;
+    if (i >= segment.length) break;
+    let word = "";
+    let quote: "'" | '"' | null = null;
+    while (i < segment.length) {
+      const c = segment[i];
+      if (quote === "'") {
+        if (c === "'") quote = null;
+        else word += c;
+        i++;
+        continue;
+      }
+      if (quote === '"') {
+        if (c === "\\") {
+          const n = segment[i + 1];
+          if (n === undefined) { word += c; i++; break; }
+          word += n;
+          i += 2;
+          continue;
+        }
+        if (c === '"') quote = null;
+        else word += c;
+        i++;
+        continue;
+      }
+      if (c === "'" || c === '"') { quote = c; i++; continue; }
+      if (c === "\\") {
+        const n = segment[i + 1];
+        if (n === undefined) { word += c; i++; break; }
+        word += n;
+        i += 2;
+        continue;
+      }
+      if (/\s/.test(c)) break;
+      word += c;
+      i++;
+    }
+    words.push(word);
+  }
+  return words;
+}
+
+function extractSubst(input: string, at: number): { body: string; end: number } {
+  if (input[at] === "`") {
+    let body = "";
+    let j = at + 1;
+    while (j < input.length) {
+      if (input[j] === "\\" && j + 1 < input.length) { body += input[j + 1]; j += 2; continue; }
+      if (input[j] === "`") return { body, end: j + 1 };
+      body += input[j++];
+    }
+    return { body, end: input.length };
+  }
+  let j = at + 2;
+  let depth = 1;
+  let quote: "'" | '"' | null = null;
+  const start = j;
+  while (j < input.length && depth > 0) {
+    const c = input[j];
+    if (quote) {
+      if (c === "\\" && quote === '"') { j += j + 1 < input.length ? 2 : 1; continue; }
+      if (c === quote) quote = null;
+      j++;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; j++; continue; }
+    if (c === "\\") { j += j + 1 < input.length ? 2 : 1; continue; }
+    if (c === "$" && input[j + 1] === "(") { depth++; j += 2; continue; }
+    if (c === "(") { depth++; j++; continue; }
+    if (c === ")") { depth--; j++; continue; }
+    j++;
+  }
+  return { body: input.slice(start, depth === 0 ? j - 1 : input.length), end: j };
+}
+
+function splitCommand(input: string): { segments: string[]; inners: string[] } {
+  const segments: string[] = [];
+  const inners: string[] = [];
+  let current = "";
+  let quote: "'" | '"' | null = null;
+  for (let i = 0; i < input.length; i++) {
+    const c = input[i];
+    if (quote === "'") {
+      current += c;
+      if (c === "'") quote = null;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === "\\") { current += c + (input[i + 1] ?? ""); i += input[i + 1] === undefined ? 0 : 1; continue; }
+      if (c === "`" || (c === "$" && input[i + 1] === "(")) {
+        const extracted = extractSubst(input, i);
+        inners.push(extracted.body);
+        current += " ";
+        i = extracted.end - 1;
+        continue;
+      }
+      current += c;
+      if (c === '"') quote = null;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; current += c; continue; }
+    if (c === "\\") { current += c + (input[i + 1] ?? ""); i += input[i + 1] === undefined ? 0 : 1; continue; }
+    if (c === "`" || (c === "$" && input[i + 1] === "(")) {
+      const extracted = extractSubst(input, i);
+      inners.push(extracted.body);
+      current += " ";
+      i = extracted.end - 1;
+      continue;
+    }
+    if (c === "\n" || c === ";") { segments.push(current); current = ""; continue; }
+    if ((c === "&" || c === "|") && input[i + 1] === c) { segments.push(current); current = ""; i++; continue; }
+    if (c === "|") { segments.push(current); current = ""; continue; }
+    current += c;
+  }
+  segments.push(current);
+  return { segments, inners };
+}
+
+function segmentInvokes(segment: string, names: readonly string[]): boolean {
+  const words = shellWords(segment);
+  let i = 0;
+  while (i < words.length && (/^[A-Za-z_][A-Za-z0-9_]*=/.test(words[i]) || WRAPPERS.has(basename(words[i])))) i++;
+  const command = words[i];
+  if (command === undefined) return false;
+  const cmd = basename(command);
+  if (names.includes(cmd)) return true;
+  if (!SHELLS.has(cmd)) return false;
+  for (let j = i + 1; j < words.length; j++) {
+    const flag = words[j];
+    if (!flag || !/^-[A-Za-z]*c[A-Za-z]*$/.test(flag)) continue;
+    const script = words[j + 1];
+    if (script !== undefined && invokesCli(script, names)) return true;
+  }
+  return false;
+}
+
+export function invokesCli(command: string | null, names: readonly string[]): boolean {
+  if (command === null) return false;
+  const { segments, inners } = splitCommand(command);
+  return inners.some(inner => invokesCli(inner, names)) || segments.some(segment => segmentInvokes(segment, names));
+}
+
+function containsStart(step: Step, t: number, graceMs: number): boolean {
+  if (step.started_at === null || step.started_at > t + LINK_SKEW_MS) return false;
+  if (step.ended_at !== null) return step.ended_at >= t - graceMs;
+  return (step.outcome === "running" || step.outcome === "unknown") && t - step.started_at <= OPEN_STEP_MAX_MS;
+}
+
+function fallbackEligible(child: Child): boolean {
+  const session = child.session;
+  if (session.provider === "openai") return session.entrypoint === "codex-exec";
+  if (session.provider === "xai") return session.entrypoint === "headless";
+  if (session.provider === "google") return /^agy:[0-9a-f]{16}$/.test(session.id);
+  return false;
+}
+
+function childCwd(child: Child): string {
+  return (child.session.observations[0]?.cwd ?? child.session.cwd).trim();
+}
+
+function latestStep(rows: Step[]): Step | null {
+  let best: Step | null = null;
+  for (const step of rows) {
+    if (!best) { best = step; continue; }
+    const started = step.started_at ?? -Infinity;
+    const bestStarted = best.started_at ?? -Infinity;
+    if (started > bestStarted || (started === bestStarted && step.session_id < best.session_id)) best = step;
+  }
+  return best;
+}
+
+function guessFrom(step: Step): Proposal {
+  return {
+    launch_method: "exec_child", link_quality: "guess", link_parent_session_id: step.session_id,
+    link_parent_agent_id: step.source_ref ? step.agent_id : null,
+  };
+}
+
+function place(child: Child, proposal: Proposal, steps: Step[], sessions: Map<string, LinkSession>): Proposal {
+  const parent = sessions.get(proposal.link_parent_session_id);
+  if (!parent) return proposal;
+  const herdr = proposal.launch_method === "herdr_child";
+  if (!herdr && parent.provider !== "anthropic") return proposal;
+  const grace = herdr ? HERDR_BOOT_MS : LINK_SKEW_MS;
+  const agents = new Set<string>();
+  for (const step of steps) {
+    if (step.session_id !== parent.id || !step.source_ref) continue;
+    if (!containsStart(step, child.start, grace)) continue;
+    if (herdr) {
+      if (!mentions(step.input_preview, HERDR_WORDS)) continue;
+    } else if (step.provider !== "anthropic" || step.tool_name !== "Bash") continue;
+    agents.add(step.agent_id);
+  }
+  const only = agents.size === 1 ? [...agents][0] ?? null : null;
+  return { ...proposal, link_parent_agent_id: only };
+}
+
+function fallbackPropose(child: Child, steps: Step[], copies: Set<string>, sessions: Map<string, LinkSession>): Proposal | null {
+  const cli = CLI_NAME[child.session.provider];
+  if (!cli || !fallbackEligible(child)) return null;
+  const cwd = childCwd(child);
+  const classified: { step: Step; kind: "match" | "unknown" | "mismatch" }[] = [];
+  for (const step of steps) {
+    if (step.provider !== "anthropic" || step.tool_name !== "Bash") continue;
+    if (step.session_id === child.session.id || copies.has(step.session_id)) continue;
+    if (!containsStart(step, child.start, LINK_SKEW_MS)) continue;
+    if (!invokesCli(stepCommand(step.input_preview), [cli])) continue;
+    const parent = sessions.get(step.session_id);
+    if (!parent || parent.provider !== "anthropic") continue;
+    const parentCwd = parent.cwd.trim();
+    let kind: "match" | "unknown" | "mismatch" = "mismatch";
+    if (!cwd || !parentCwd) kind = "unknown";
+    else if (parentCwd === cwd) kind = "match";
+    classified.push({ step, kind });
+  }
+  const matches = classified.filter(row => row.kind === "match");
+  if (matches.length) {
+    const sessionIds = new Set(matches.map(row => row.step.session_id));
+    if (sessionIds.size === 1) {
+      const parentId = [...sessionIds][0];
+      if (!parentId) return null;
+      return place(child, {
+        launch_method: "exec_child", link_quality: "strong",
+        link_parent_session_id: parentId, link_parent_agent_id: null,
+      }, steps, sessions);
+    }
+    const picked = latestStep(matches.map(row => row.step));
+    return picked ? guessFrom(picked) : null;
+  }
+  const picked = latestStep(classified.filter(row => row.kind === "unknown").map(row => row.step));
+  return picked ? guessFrom(picked) : null;
+}
+
+function oneSided(child: Child, steps: Step[], copies: Set<string>): Proposal | null {
+  const terminal = child.session.observations[0]?.hc_terminal_id;
+  if (!terminal) return null;
+  const hits = steps.filter(step => step.session_id !== child.session.id && !copies.has(step.session_id)
+    && containsStart(step, child.start, HERDR_BOOT_MS)
+    && mentions(step.input_preview, HERDR_WORDS)
+    && (mentions(step.input_preview, [terminal]) || mentions(step.result_preview, [terminal])));
+  const sessionIds = new Set(hits.map(step => step.session_id));
+  if (sessionIds.size !== 1) return null;
+  const parentId = [...sessionIds][0];
+  if (!parentId) return null;
+  const agents = new Set(hits.filter(step => step.source_ref).map(step => step.agent_id));
+  return {
+    launch_method: "herdr_child", link_quality: "strong", link_parent_session_id: parentId,
+    link_parent_agent_id: agents.size === 1 ? [...agents][0] ?? null : null,
+  };
+}
+
+function childNeedsSteps(child: Child, proposal: Proposal | null): boolean {
+  if (proposal) {
+    const same = child.agent.link_parent_session_id === proposal.link_parent_session_id;
+    return !(same && child.agent.link_parent_agent_id !== null);
+  }
+  return fallbackEligible(child) || Boolean(child.session.observations[0]?.hc_terminal_id);
+}
+
+function stillUnplaced(child: Child, proposal: Proposal | null): boolean {
+  if (child.agent.link_parent_agent_id === null) return true;
+  return proposal !== null && proposal.link_parent_session_id !== child.agent.link_parent_session_id;
+}
+
+function readSteps(db: ReturnType<typeof getDb>, group: Child[]): Step[] {
+  if (!group.length) return [];
+  let minT = Infinity;
+  let maxT = -Infinity;
+  for (const child of group) {
+    minT = Math.min(minT, child.start);
+    maxT = Math.max(maxT, child.start);
+  }
+  return db.prepare(`SELECT provider, session_id, agent_id, tool_name, started_at, ended_at, outcome,
+      input_preview, result_preview, source_ref
+    FROM tool_steps
+    WHERE machine_id = ?
+      AND started_at IS NOT NULL
+      AND started_at <= ?
+      AND (ended_at >= ? OR (ended_at IS NULL AND outcome IN ('running', 'unknown') AND started_at >= ?))`)
+    .all(LOCAL_MACHINE_ID, maxT + LINK_SKEW_MS, minT - HERDR_BOOT_MS, minT - OPEN_STEP_MAX_MS) as Step[];
+}
+
 export function runLinker(nowMs: number): number {
   const db = getDb();
   drainPendingLaunches(nowMs, LOCAL_MACHINE_ID);
   const roster = grokHookSessionIds();
   return db.transaction(() => {
-    const rows = db.prepare(`SELECT id, provider, started_at, updated_at, ended_at, status, metadata
+    const rows = db.prepare(`SELECT id, provider, started_at, updated_at, ended_at, status, cwd, entrypoint, metadata
       FROM sessions WHERE machine_id = ? AND updated_at >= ?`)
       .all(LOCAL_MACHINE_ID, nowMs - LINK_LOOKBACK_MS - PARENT_QUIET_MS) as SessionRow[];
     const sessions = new Map<string, LinkSession>();
@@ -319,12 +682,27 @@ export function runLinker(nowMs: number): number {
       earliest = Math.min(earliest, start);
     }
     const parents = parentIndex(sessions.values(), copies, earliest);
-    let written = 0;
+    const pending: { child: Child; proposal: Proposal | null }[] = [];
     for (const child of children) {
       const terminal = child.session.observations[0]?.hc_terminal_id;
       if (terminal) setAgentFields(child.agent.id, { herdr_terminal: terminal }, LOCAL_MACHINE_ID);
-      const proposal = propose(child, parents);
-      if (proposal && applyProposal(child.agent, proposal, mains)) written++;
+      pending.push({ child, proposal: propose(child, parents) });
+    }
+    // One bounded read. Children that still lack an agent, a child whose parent session is
+    // about to change, and a guess that a later step can still outrank.
+    const needingSteps = pending.filter(item => {
+      if (!childNeedsSteps(item.child, item.proposal)) return false;
+      if (stillUnplaced(item.child, item.proposal)) return true;
+      const quality = item.child.agent.link_quality;
+      return quality === null || quality === "guess";
+    });
+    const steps = readSteps(db, needingSteps.map(item => item.child));
+    let written = 0;
+    for (const item of pending) {
+      const proposal = item.proposal
+        ? place(item.child, item.proposal, steps, sessions)
+        : fallbackPropose(item.child, steps, copies, sessions) ?? oneSided(item.child, steps, copies);
+      if (proposal && applyProposal(item.child.agent, proposal, mains)) written++;
     }
     return written;
   }).immediate();
