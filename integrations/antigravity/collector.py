@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import importlib.util
 import json
 import os
 import re
@@ -56,6 +57,31 @@ PUBLIC_FILE_MODE = 0o644
 PRIVATE_DIR_MODE = 0o700
 PRIVATE_FILE_MODE = 0o600
 MODEL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/()+\-]{0,63}")
+HEX16_RE = re.compile(r"[0-9a-f]{16}")
+TOOL_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:\-]{0,127}")
+STATUS_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._\-]{0,63}")
+ISO_TIME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ Tt](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|z|[+-]\d{2}:?\d{2})?")
+EPOCH_UTC = datetime(1970, 1, 1, tzinfo=timezone.utc)
+MAX_EPOCH_MS = 4_102_444_800_000  # 2100-01-01T00:00:00Z
+PREVIEW_MAX_CHARS = 2000
+PREVIEW_MAX_AGE_MS = 30 * 86_400_000
+KNOWN_NON_PLANNER_TYPES = frozenset({"USER_INPUT", "GENERIC", "SYSTEM_MESSAGE"})
+REJECTION_REASONS = frozenset({
+    "invalid_row",
+    "unknown_type",
+    "invalid_session",
+    "invalid_now",
+    "invalid_step",
+    "invalid_time",
+    "invalid_model",
+    "invalid_counter",
+    "invalid_status",
+    "invalid_content",
+    "invalid_tool_calls",
+    "invalid_tool",
+    "other",
+})
+HOOK_MASKER_PATH = Path(__file__).resolve().parents[2] / "hooks" / "agent-monitor-hook.py"
 
 Conversation = Tuple[int, float, Optional[str]]  # (steps, epoch seconds, normalized ISO)
 
@@ -170,6 +196,24 @@ def parse_time(value: object) -> Tuple[float, Optional[str]]:
     return (instant.timestamp(), instant.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
 
 
+def parse_time_ms(value: object) -> Optional[int]:
+    if not isinstance(value, str) or not value or len(value) > 64 or "\n" in value or "\r" in value:
+        return None
+    match = ISO_TIME_RE.fullmatch(value.strip())
+    if not match:
+        return None
+    day, clock, fraction, zone = match.groups()
+    micros = (fraction or "0")[:6].ljust(6, "0")
+    zone = "+00:00" if zone in (None, "Z", "z") else (zone if ":" in zone else zone[:3] + ":" + zone[3:])
+    try:
+        instant = datetime.fromisoformat(f"{day}T{clock}.{micros}{zone}").astimezone(timezone.utc)
+    except ValueError:
+        return None
+    delta = instant - EPOCH_UTC
+    ms = (delta.days * 86_400 + delta.seconds) * 1000 + delta.microseconds // 1000
+    return ms if 0 < ms <= MAX_EPOCH_MS else None
+
+
 def finite_number(value: object, minimum: float = 0, maximum: float = MAX_TOKENS) -> Optional[float]:
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
@@ -186,11 +230,29 @@ def counter(value: object, maximum: int = MAX_TOKENS) -> Optional[int]:
     return int(number)
 
 
+def strict_counter(value: object, maximum: int = MAX_TOKENS) -> Optional[int]:
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    return value if 0 <= value <= maximum else None
+
+
 def clean_model(value: object) -> Optional[str]:
-    if not isinstance(value, str):
+    if not isinstance(value, str) or "\n" in value or "\r" in value:
         return None
     value = value.strip()
     return value if MODEL_PATTERN.fullmatch(value) else None
+
+
+def clean_tool_name(value: object) -> Optional[str]:
+    if not isinstance(value, str) or ".." in value:
+        return None
+    return value if TOOL_PATTERN.fullmatch(value) else None
+
+
+def clean_status(value: object) -> Optional[str]:
+    if not isinstance(value, str):
+        return None
+    return value if STATUS_PATTERN.fullmatch(value) else None
 
 
 def local_day(instant: float) -> str:
@@ -464,6 +526,229 @@ def parse_statusline(payload: object) -> Dict[str, Any]:
         "lastCall": last_call,
         "context": {"usedPercent": used, "windowSize": size} if used is not None or size is not None else None,
         "estimatedCostUsd": estimated_cost,
+    }
+
+
+# --------------------------------------------------------------------------
+# Planner call projection (host privacy boundary)
+# --------------------------------------------------------------------------
+
+_PLANNER_REJECTIONS: Dict[str, int] = {}
+_masker_cache: Optional[Tuple[Path, Optional[Tuple[int, int, int, int]], Optional[Tuple[int, int, int, int]], Any]] = None
+
+
+def _reject(reason: str) -> None:
+    key = reason if reason in REJECTION_REASONS else "other"
+    _PLANNER_REJECTIONS[key] = _PLANNER_REJECTIONS.get(key, 0) + 1
+
+
+def planner_rejections() -> Dict[str, int]:
+    return dict(_PLANNER_REJECTIONS)
+
+
+def planner_rejection_total() -> int:
+    return sum(_PLANNER_REJECTIONS.values())
+
+
+def reset_planner_rejections() -> Dict[str, int]:
+    snapshot = dict(_PLANNER_REJECTIONS)
+    _PLANNER_REJECTIONS.clear()
+    return snapshot
+
+
+def reset_masker_cache() -> None:
+    global _masker_cache
+    _masker_cache = None
+
+
+def _file_sig(path: Path) -> Optional[Tuple[int, int, int, int]]:
+    try:
+        info = path.stat()
+        return (info.st_ino, info.st_size, info.st_mtime_ns, info.st_mode)
+    except OSError:
+        return None
+
+
+def _load_hook_masker(hook_path: Path) -> Optional[Any]:
+    """Path-load hooks/agent-monitor-hook.py and verify its Plan 1 patterns loaded.
+
+    Fails closed (returns None) if the hook script or hooks/secret-patterns.json
+    is missing, unreadable, invalid, or empty.
+    """
+    try:
+        if not hook_path.is_file():
+            return None
+        spec = importlib.util.spec_from_file_location("_antigravity_hook_masker", str(hook_path))
+        if spec is None or spec.loader is None:
+            return None
+        module = importlib.util.module_from_spec(spec)
+        previous_no_bytecode = sys.dont_write_bytecode
+        sys.dont_write_bytecode = True
+        try:
+            spec.loader.exec_module(module)
+        finally:
+            sys.dont_write_bytecode = previous_no_bytecode
+        patterns = getattr(module, "SECRET_PATTERNS", None)
+        if not patterns or not callable(getattr(module, "mask_secrets", None)) or not callable(getattr(module, "redact_value", None)):
+            return None
+        return module
+    except Exception:
+        return None
+
+
+def _get_hook_masker() -> Optional[Any]:
+    global _masker_cache
+    target = HOOK_MASKER_PATH
+    hook_sig = _file_sig(target)
+    patterns_sig = _file_sig(target.parent / "secret-patterns.json")
+    if _masker_cache is not None and _masker_cache[:3] == (target, hook_sig, patterns_sig):
+        module = _masker_cache[3]
+    else:
+        module = _load_hook_masker(target) if hook_sig is not None and patterns_sig is not None else None
+        _masker_cache = (target, hook_sig, patterns_sig, module)
+    if module is None or not getattr(module, "SECRET_PATTERNS", None):
+        return None
+    return module
+
+
+def _project_tool_args(args: object, masker: Optional[Any], allow_preview: bool) -> Tuple[Optional[str], Optional[int]]:
+    if args is None:
+        return None, None
+    if isinstance(args, str):
+        try:
+            raw_bytes = len(args.encode("utf-8"))
+        except UnicodeEncodeError:
+            return None, None
+        if not allow_preview or masker is None:
+            return None, raw_bytes
+        try:
+            return masker.mask_secrets(args)[:PREVIEW_MAX_CHARS], raw_bytes
+        except (ValueError, TypeError, RecursionError):
+            return None, raw_bytes
+    try:
+        original_json = json.dumps(args, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        raw_bytes = len(original_json.encode("utf-8"))
+    except (TypeError, ValueError, RecursionError):
+        return None, None
+    if not allow_preview or masker is None:
+        return None, raw_bytes
+    try:
+        redacted = masker.redact_value(json.loads(original_json))
+        serialized = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+        return serialized[:PREVIEW_MAX_CHARS], raw_bytes
+    except (ValueError, TypeError, RecursionError):
+        return None, raw_bytes
+
+
+def planner_record(row: object, s16: str, now_ms: int) -> Optional[Dict[str, Any]]:
+    """Project one Antigravity CLI PLANNER_RESPONSE transcript row to the wire v1 body.
+
+    Masking, field dropping, environment allowlisting, 2,000-code-point capping,
+    and 30-day preview expiry all happen here at the host privacy boundary.
+    """
+    if not isinstance(row, dict):
+        _reject("invalid_row")
+        return None
+    row_type = row.get("type")
+    if isinstance(row_type, str) and row_type in KNOWN_NON_PLANNER_TYPES:
+        return None
+    if row_type != "PLANNER_RESPONSE":
+        _reject("unknown_type")
+        return None
+    if not isinstance(s16, str) or not HEX16_RE.fullmatch(s16):
+        _reject("invalid_session")
+        return None
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        _reject("invalid_now")
+        return None
+    step = strict_counter(row.get("step_index"), MAX_STEPS)
+    if step is None:
+        _reject("invalid_step")
+        return None
+    at_ms = parse_time_ms(row.get("created_at"))
+    if at_ms is None:
+        _reject("invalid_time")
+        return None
+    model = clean_model(row.get("model"))
+    if model is None:
+        _reject("invalid_model")
+        return None
+
+    counters: Dict[str, Optional[int]] = {}
+    for source_key, wire_key in (
+        ("input_tokens", "inputTokens"),
+        ("output_tokens", "outputTokens"),
+        ("cache_read_tokens", "cacheReadTokens"),
+    ):
+        raw_value = row.get(source_key)
+        if raw_value is None:
+            counters[wire_key] = None
+        else:
+            parsed = strict_counter(raw_value, MAX_TOKENS)
+            if parsed is None:
+                _reject("invalid_counter")
+                return None
+            counters[wire_key] = parsed
+
+    raw_status = row.get("status")
+    status: Optional[str] = None
+    if raw_status is not None and raw_status != "":
+        status = clean_status(raw_status)
+        if status is None:
+            _reject("invalid_status")
+
+    masker = _get_hook_masker()
+    allow_preview = (now_ms - at_ms) <= PREVIEW_MAX_AGE_MS and masker is not None
+
+    reply: Optional[str] = None
+    raw_content = row.get("content")
+    if raw_content is not None:
+        if isinstance(raw_content, str):
+            if raw_content and allow_preview and masker is not None:
+                try:
+                    reply = masker.mask_secrets(raw_content)[:PREVIEW_MAX_CHARS]
+                except (ValueError, TypeError, RecursionError):
+                    reply = None
+        else:
+            _reject("invalid_content")
+
+    tools: List[Dict[str, Any]] = []
+    raw_tools = row.get("tool_calls")
+    if raw_tools is not None:
+        if not isinstance(raw_tools, list):
+            _reject("invalid_tool_calls")
+        else:
+            for index, item in enumerate(raw_tools):
+                if not isinstance(item, dict):
+                    _reject("invalid_tool")
+                    continue
+                tool_name = clean_tool_name(item.get("name"))
+                if tool_name is None:
+                    _reject("invalid_tool")
+                    continue
+                input_preview, input_bytes = _project_tool_args(item.get("args"), masker, allow_preview)
+                tools.append({
+                    "i": index,
+                    "name": tool_name,
+                    "input": input_preview,
+                    "inputBytes": input_bytes,
+                    "result": None,
+                    "resultBytes": None,
+                })
+
+    return {
+        "v": SCHEMA_VERSION,
+        "t": "planner",
+        "s": s16,
+        "step": step,
+        "at": at_ms,
+        "model": model,
+        "status": status,
+        "inputTokens": counters["inputTokens"],
+        "outputTokens": counters["outputTokens"],
+        "cacheReadTokens": counters["cacheReadTokens"],
+        "reply": reply,
+        "tools": tools,
     }
 
 

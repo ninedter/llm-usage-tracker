@@ -9,7 +9,7 @@ import sqlite3
 import stat
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest import mock
 
@@ -625,6 +625,307 @@ class RunAgyTests(TempDirs):
         self.assertLess(clock.monotonic() - started, 10)
         self.assertEqual(self.cli(agy=self.tmp / "missing-agy").returncode, 2)
         self.assertFalse((self.published / "quota.json").exists())
+
+
+class Planner(TempDirs):
+    def test_project_planner(self):
+        T = int(datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
+        DAY30 = 30 * 86_400_000
+
+        row = dict(
+            type="PLANNER_RESPONSE",
+            step_index=7,
+            created_at="2026-12-10T00:00:00Z",
+            model="model-a",
+            status="DONE",
+            input_tokens=25,
+            output_tokens=8,
+            cache_read_tokens=116,
+            content="reply password=FAKEPASS",
+            thinking="PRIVATE_THOUGHT",
+            prompt="PRIVATE_PROMPT",
+            unknown_row_key="RAW_ROW_EXTRA",
+            tool_calls=[
+                {
+                    "name": "read_file",
+                    "args": {"a": [{"instructions": "DROP_ME", "value": "token=FAKEKEY"}]},
+                    "result": "UNVERIFIED_INLINE_RESULT",
+                    "unknown_tool_key": "RAW_TOOL_EXTRA",
+                }
+            ],
+        )
+        r = collector.planner_record(row, "a" * 16, T)
+        self.assertIsNotNone(r)
+        self.assertEqual(
+            set(r),
+            {
+                "v", "t", "s", "step", "at", "model", "status",
+                "inputTokens", "outputTokens", "cacheReadTokens", "reply", "tools",
+            },
+        )
+        self.assertEqual(r["v"], 1)
+        self.assertEqual(r["t"], "planner")
+        self.assertEqual(r["s"], "a" * 16)
+        self.assertEqual(r["step"], 7)
+        self.assertIs(type(r["at"]), int)
+        self.assertEqual(r["at"], T)
+        self.assertEqual(r["model"], "model-a")
+        self.assertEqual(r["status"], "DONE")
+        self.assertEqual((r["inputTokens"], r["outputTokens"], r["cacheReadTokens"]), (25, 8, 116))
+        self.assertEqual(r["reply"], "reply [REDACTED]")
+        self.assertEqual(len(r["tools"]), 1)
+        tool = r["tools"][0]
+        self.assertEqual(set(tool), {"i", "name", "input", "inputBytes", "result", "resultBytes"})
+        self.assertEqual(tool["i"], 0)
+        self.assertEqual(tool["name"], "read_file")
+        self.assertEqual(tool["input"], '{"a":[{"value":"[REDACTED]"}]}')
+        self.assertEqual(json.loads(tool["input"]), {"a": [{"value": "[REDACTED]"}]})
+        expected_bytes = len(
+            json.dumps(row["tool_calls"][0]["args"], ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        )
+        self.assertEqual(tool["inputBytes"], expected_bytes)
+        self.assertIsNone(tool["result"])
+        self.assertIsNone(tool["resultBytes"])
+        serialized = json.dumps(r, ensure_ascii=False)
+        for forbidden in (
+            "PRIVATE_THOUGHT", "PRIVATE_PROMPT", "FAKEPASS", "FAKEKEY",
+            "DROP_ME", "RAW_ROW_EXTRA", "RAW_TOOL_EXTRA", "UNVERIFIED_INLINE_RESULT",
+        ):
+            self.assertNotIn(forbidden, serialized)
+
+        # Non-planner rows and null / non-string content.
+        self.assertIsNone(collector.planner_record(dict(row, type="GENERIC"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, type="USER_INPUT"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, type="SYSTEM_MESSAGE"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, content=None), "a" * 16, T)["reply"])
+        self.assertIsNone(collector.planner_record(dict(row, content=""), "a" * 16, T)["reply"])
+        self.assertIsNone(collector.planner_record(dict(row, content={"text": "PRIVATE_OBJ"}), "a" * 16, T)["reply"])
+
+        # Subsequent generic row with content, error, or media supplies no result without a verified join.
+        generic_after = {
+            "type": "GENERIC",
+            "step_index": 8,
+            "created_at": "2026-12-10T00:00:01Z",
+            "content": "GENERIC_TOOL_OUTPUT",
+            "error": "GENERIC_ERROR_TEXT",
+            "media": [{"mime_type": "image/png", "data": "GENERIC_MEDIA_BYTES"}],
+        }
+        self.assertIsNone(collector.planner_record(generic_after, "a" * 16, T + 1000))
+        self.assertIsNone(r["tools"][0]["result"])
+        self.assertIsNone(r["tools"][0]["resultBytes"])
+
+        # Structured args: multiline synthetic PEM, out-of-allowlist env values, all four dropped fields,
+        # compact UTF-8 ensure_ascii=False output, original compact UTF-8 byte length, and preserved tool indices.
+        pem = "pre\n-----BEGIN PRIVATE KEY-----\nSYNTHETIC_PEM_LINE_1\nSYNTHETIC_PEM_LINE_2\n-----END PRIVATE KEY-----\npost"
+        structured_args = {
+            "session-owner": "DROP_OWNER",
+            "session_context": "DROP_CTX",
+            "instructions": "DROP_INST",
+            "wireToolInputs": "DROP_WIRE",
+            "env": {
+                "CLAUDE_CODE_SESSION_ID": "sess-1",
+                "CLAUDE_PID": "42",
+                "HC_TERMINAL_ID": "t7",
+                "CLAUDE_CODE_ENTRYPOINT": "cli",
+                "CLAUDE_CODE_MESSAGING_TOKEN": "SECRET_MSG_TOKEN",
+                "OUT_OF_ALLOWLIST": "SECRET_ENV_VAL",
+            },
+            "nested": {
+                "environment": {"HC_TERMINAL_ID": "t8", "OTHER_ENV": "DROP_ENV2"},
+                "envVars": {"CLAUDE_PID": "99", "SECRET_VAR": "DROP_ENV3"},
+                "session-owner": "DROP_NESTED_OWNER",
+                "session_context": "DROP_NESTED_CTX",
+                "instructions": "DROP_NESTED_INST",
+                "wireToolInputs": "DROP_NESTED_WIRE",
+                "pem": pem,
+                "label": "café ☕",
+            },
+        }
+        structured_row = dict(
+            row,
+            tool_calls=[
+                {"name": "/Users/bad/path", "args": {"x": 1}},  # index 0 rejected
+                "not-a-dict",                                   # index 1 rejected
+                {"name": "default_api:run_command", "args": structured_args},  # index 2 kept
+                {"name": "list_dir"},                           # index 3 kept, no args
+            ],
+        )
+        sr = collector.planner_record(structured_row, "b" * 16, T)
+        self.assertIsNotNone(sr)
+        self.assertEqual([t["i"] for t in sr["tools"]], [2, 3])
+        kept = sr["tools"][0]
+        self.assertEqual(kept["name"], "default_api:run_command")
+        expected_structured_input = {
+            "env": {
+                "CLAUDE_CODE_SESSION_ID": "sess-1",
+                "CLAUDE_PID": "42",
+                "HC_TERMINAL_ID": "t7",
+                "CLAUDE_CODE_ENTRYPOINT": "cli",
+            },
+            "nested": {
+                "environment": {"HC_TERMINAL_ID": "t8"},
+                "envVars": {"CLAUDE_PID": "99"},
+                "pem": "pre\n[REDACTED]\npost",
+                "label": "café ☕",
+            },
+        }
+        expected_serialized = json.dumps(expected_structured_input, ensure_ascii=False, separators=(",", ":"))
+        self.assertEqual(kept["input"], expected_serialized)
+        self.assertIn("café ☕", kept["input"])  # ensure_ascii=False
+        self.assertEqual(json.loads(kept["input"]), expected_structured_input)
+        self.assertEqual(
+            kept["inputBytes"],
+            len(json.dumps(structured_args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+        )
+        self.assertIsNone(kept["result"])
+        self.assertIsNone(kept["resultBytes"])
+        for secret in (
+            "SYNTHETIC_PEM_LINE_1", "SYNTHETIC_PEM_LINE_2",
+            "SECRET_MSG_TOKEN", "SECRET_ENV_VAL", "DROP_ENV2", "DROP_ENV3",
+            "DROP_OWNER", "DROP_CTX", "DROP_INST", "DROP_WIRE",
+            "DROP_NESTED_OWNER", "DROP_NESTED_CTX", "DROP_NESTED_INST", "DROP_NESTED_WIRE",
+        ):
+            self.assertNotIn(secret, kept["input"])
+        no_args_tool = sr["tools"][1]
+        self.assertEqual((no_args_tool["i"], no_args_tool["name"]), (3, "list_dir"))
+        self.assertIsNone(no_args_tool["input"])
+        self.assertIsNone(no_args_tool["inputBytes"])
+
+        # 2,001-code-point reply (non-BMP emoji) and secret spanning the 2,000-code-point cap.
+        long_reply = collector.planner_record(dict(row, content="😀" * 2001), "a" * 16, T)
+        self.assertEqual(len(long_reply["reply"]), 2000)
+        self.assertEqual(long_reply["reply"], "😀" * 2000)
+        boundary_secret = "sk-ant-" + "Z" * 32
+        boundary_reply = collector.planner_record(dict(row, content=("a" * 1995) + " " + boundary_secret), "a" * 16, T)
+        self.assertEqual(len(boundary_reply["reply"]), 2000)
+        self.assertNotIn("Z" * 8, boundary_reply["reply"])
+        self.assertEqual(boundary_reply["reply"], (("a" * 1995) + " [REDACTED]")[:2000])
+
+        # 30-day preview retention boundary: retain at exact day 30, NULL 1 ms past it.
+        at_day_30 = collector.planner_record(row, "a" * 16, T + DAY30)
+        self.assertEqual(at_day_30["reply"], "reply [REDACTED]")
+        self.assertEqual(at_day_30["tools"][0]["input"], '{"a":[{"value":"[REDACTED]"}]}')
+        self.assertEqual(at_day_30["tools"][0]["inputBytes"], expected_bytes)
+
+        past_day_30 = collector.planner_record(row, "a" * 16, T + DAY30 + 1)
+        self.assertIsNone(past_day_30["reply"])
+        self.assertIsNone(past_day_30["tools"][0]["input"])
+        self.assertEqual(
+            (past_day_30["inputTokens"], past_day_30["outputTokens"], past_day_30["cacheReadTokens"]),
+            (25, 8, 116),
+        )
+        self.assertEqual(past_day_30["tools"][0]["inputBytes"], expected_bytes)
+
+        # Missing, unreadable, and invalid patterns suppress all previews while keeping counts.
+        real_hook = HERE.parents[1] / "hooks" / "agent-monitor-hook.py"
+        hooks_tmp = self.tmp / "hooks-fail-closed"
+        hooks_tmp.mkdir()
+        hook_copy = hooks_tmp / "agent-monitor-hook.py"
+        shutil.copyfile(real_hook, hook_copy)
+        patterns_copy = hooks_tmp / "secret-patterns.json"
+
+        def assert_suppressed():
+            out = collector.planner_record(row, "a" * 16, T)
+            self.assertIsNotNone(out)
+            self.assertIsNone(out["reply"])
+            self.assertIsNone(out["tools"][0]["input"])
+            self.assertEqual((out["inputTokens"], out["outputTokens"], out["cacheReadTokens"]), (25, 8, 116))
+            self.assertEqual(out["tools"][0]["inputBytes"], expected_bytes)
+
+        # 1. Missing hook file.
+        with mock.patch.object(collector, "HOOK_MASKER_PATH", hooks_tmp / "missing-hook.py"):
+            assert_suppressed()
+        # 2. Missing secret-patterns.json.
+        with mock.patch.object(collector, "HOOK_MASKER_PATH", hook_copy):
+            assert_suppressed()
+            # 3. Invalid secret-patterns.json (malformed JSON, empty list, bad regex).
+            for bad_patterns in ("{not json", "[]", '[{"pattern":"[unclosed","flags":"g","replacement":"[REDACTED]"}]'):
+                patterns_copy.write_text(bad_patterns, encoding="utf-8")
+                collector.reset_masker_cache()
+                assert_suppressed()
+            # 4. Unreadable secret-patterns.json (chmod 0o000 + fallback open PermissionError).
+            shutil.copyfile(real_hook.parent / "secret-patterns.json", patterns_copy)
+            os.chmod(patterns_copy, 0o000)
+            try:
+                collector.reset_masker_cache()
+                if os.geteuid() != 0:
+                    assert_suppressed()
+                else:
+                    real_open = open
+                    def deny_patterns(path, *a, **kw):
+                        if str(path).endswith("secret-patterns.json"):
+                            raise PermissionError(path)
+                        return real_open(path, *a, **kw)
+                    with mock.patch("builtins.open", side_effect=deny_patterns):
+                        collector.reset_masker_cache()
+                        assert_suppressed()
+            finally:
+                os.chmod(patterns_copy, 0o644)
+                collector.reset_masker_cache()
+
+        # Missing counters stay nullable; real zeros are preserved.
+        missing_counters = {k: v for k, v in row.items() if k not in ("input_tokens", "output_tokens", "cache_read_tokens")}
+        mc = collector.planner_record(missing_counters, "a" * 16, T)
+        self.assertEqual((mc["inputTokens"], mc["outputTokens"], mc["cacheReadTokens"]), (None, None, None))
+        zero_counters = collector.planner_record(
+            dict(row, input_tokens=0, output_tokens=0, cache_read_tokens=0), "a" * 16, T
+        )
+        self.assertEqual((zero_counters["inputTokens"], zero_counters["outputTokens"], zero_counters["cacheReadTokens"]), (0, 0, 0))
+
+        # Validation rejections & bounded rejection counts without raw text.
+        collector.reset_planner_rejections()
+        # Known non-planner rows and empty/missing status are normal, not rejections.
+        self.assertIsNone(collector.planner_record(dict(row, type="GENERIC"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, type="USER_INPUT"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, type="SYSTEM_MESSAGE"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, status=None), "a" * 16, T)["status"])
+        self.assertIsNone(collector.planner_record(dict(row, status=""), "a" * 16, T)["status"])
+        # Go nanosecond + timezone offset timestamp converts to exact integer epoch ms.
+        tz_row = collector.planner_record(dict(row, created_at="2026-12-10T08:00:00.123456789+08:00"), "a" * 16, T + 500)
+        self.assertEqual(tz_row["at"], T + 123)
+        # Oversized structured args cap at 2,000 code points while keeping full original compact UTF-8 bytes.
+        big_args = {"blob": "😀" * 2005}
+        big_row = collector.planner_record(dict(row, tool_calls=[{"name": "write_file", "args": big_args}]), "a" * 16, T)
+        self.assertEqual(len(big_row["tools"][0]["input"]), 2000)
+        self.assertEqual(
+            big_row["tools"][0]["inputBytes"],
+            len(json.dumps(big_args, ensure_ascii=False, separators=(",", ":")).encode("utf-8")),
+        )
+        # Non-JSON-serializable args (NaN) keep tool metadata with null input and inputBytes.
+        nan_row = collector.planner_record(dict(row, tool_calls=[{"name": "write_file", "args": {"x": float("nan")}}]), "a" * 16, T)
+        self.assertIsNone(nan_row["tools"][0]["input"])
+        self.assertIsNone(nan_row["tools"][0]["inputBytes"])
+        self.assertEqual(collector.planner_rejections(), {})
+
+        self.assertIsNone(collector.planner_record("not-a-dict", "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, type="RAW_UNKNOWN_TYPE_SENTINEL"), "a" * 16, T))
+        self.assertIsNone(collector.planner_record(dict(row, type=["PLANNER_RESPONSE"]), "a" * 16, T))
+        for bad_now in (True, False, -1, 1.5, "1000"):
+            self.assertIsNone(collector.planner_record(row, "a" * 16, bad_now))
+        for bad_step in (None, True, False, -1, 7.0, "7"):
+            self.assertIsNone(collector.planner_record(dict(row, step_index=bad_step), "a" * 16, T))
+        for bad_time in (None, "", "not-a-time", "2026-12-10", "1970-01-01T00:00:00Z", 12345, True):
+            self.assertIsNone(collector.planner_record(dict(row, created_at=bad_time), "a" * 16, T))
+        for bad_model in (None, "", "/Users/secret/path", "~/private", "bad\nmodel", "person@example.com", 42):
+            self.assertIsNone(collector.planner_record(dict(row, model=bad_model), "a" * 16, T))
+        for bad_counter in (True, False, -1, 1.5, 3.0, "25"):
+            self.assertIsNone(collector.planner_record(dict(row, input_tokens=bad_counter), "a" * 16, T))
+        for bad_s16 in ("short", "A" * 16, "g" * 16, 123):
+            self.assertIsNone(collector.planner_record(row, bad_s16, T))
+        bad_status_row = collector.planner_record(dict(row, status="secret=BAD_STATUS_TEXT"), "a" * 16, T)
+        self.assertIsNotNone(bad_status_row)
+        self.assertIsNone(bad_status_row["status"])
+        bad_tools_row = collector.planner_record(dict(row, tool_calls="not-a-list"), "a" * 16, T)
+        self.assertIsNotNone(bad_tools_row)
+        self.assertEqual(bad_tools_row["tools"], [])
+
+        rejections = collector.planner_rejections()
+        self.assertGreater(sum(rejections.values()), 0)
+        self.assertEqual(collector.planner_rejection_total(), sum(rejections.values()))
+        self.assertLessEqual(len(rejections), len(collector.REJECTION_REASONS))
+        rej_blob = json.dumps(rejections)
+        for raw in ("RAW_UNKNOWN_TYPE_SENTINEL", "/Users/secret/path", "BAD_STATUS_TEXT", "person@example.com"):
+            self.assertNotIn(raw, rej_blob)
 
 
 if __name__ == "__main__":
