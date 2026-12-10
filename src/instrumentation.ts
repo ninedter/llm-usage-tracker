@@ -8,6 +8,9 @@
 export async function register(): Promise<void> {
   if (process.env.NEXT_RUNTIME !== "nodejs") return; // skip edge/browser runtimes
 
+  const { startPreviewMaintenance } = await import("@/lib/telemetry/retention");
+  startPreviewMaintenance();
+
   const { startCodexWatcher } = await import("@/lib/providers/codex-watcher");
   startCodexWatcher();
 

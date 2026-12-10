@@ -37,18 +37,25 @@ function capPreview(text: string): string {
   return text.slice(0, end);
 }
 
+export const PREVIEW_MAX_AGE_MS = 30 * 86_400_000;
+
+function contentHash(values: readonly unknown[]): string {
+  return createHash("sha1").update(JSON.stringify(values)).digest("hex");
+}
+
 // Columns follow the canonical DDL order even on databases upgraded via ALTER TABLE.
 function recordTable<R extends RecordRow>(
   table: string, id: ContentColumn<R>, fields: readonly ContentColumn<R>[],
-  previews: readonly ContentColumn<R>[],
+  previews: readonly ContentColumn<R>[], ageSql = "NULL",
 ) {
   const keys = ["machine_id", "provider", id];
   const content = ["machine_id", "provider", id, ...fields];
   const projection = ["provider", id, ...fields, "origin", "updated_at"].join(", ");
   const columns = [...content, "origin", "updated_at", "row_hash"];
+  if (previews.length) columns.push("previews_cleared_at");
   const whereKey = keys.map(key => `${key} = ?`).join(" AND ");
   const clearance = previews.length ? "previews_cleared_at" : "NULL AS previews_cleared_at";
-  const lookupSql = `SELECT row_hash, updated_at, ${clearance} FROM ${table} WHERE ${whereKey}`;
+  const lookupSql = `SELECT rowid, row_hash, updated_at, ${ageSql} AS preview_time, ${clearance} FROM ${table} WHERE ${whereKey}`;
   const versionSql = `UPDATE ${table} SET updated_at = ? WHERE ${whereKey}`;
   const assignments = [...fields, "updated_at", "row_hash"].map(name => `${name} = excluded.${name}`);
   assignments.push(`origin = CASE WHEN ${table}.origin = 'live' THEN 'live' ELSE excluded.origin END`);
@@ -57,22 +64,62 @@ function recordTable<R extends RecordRow>(
     ON CONFLICT (${keys.join(", ")}) DO UPDATE SET ${assignments.join(", ")}
     WHERE ${table}.row_hash IS NOT excluded.row_hash`;
 
+  type StoredRow = R & { rowid: number; machine_id: string };
+  function contentValues(row: R, machineId: string, cleared: boolean) {
+    return [machineId, row.provider, row[id], ...fields.map(field => {
+      const value = row[field];
+      if (!previews.includes(field)) return value;
+      if (cleared) return null;
+      return typeof value === "string" ? capPreview(value) : value;
+    })];
+  }
+
+  const nullPreviews = previews.map(column => `${column} = NULL`);
+  const clearSql = `UPDATE ${table} SET ${[...nullPreviews, "previews_cleared_at = ?", "row_hash = ?"].join(", ")}
+    WHERE rowid = ?`;
+  function clearRow(db: Database.Database, stored: StoredRow, nowMs: number) {
+    const hash = contentHash(contentValues(stored, stored.machine_id, true));
+    prepare(db, clearSql).run(nowMs, hash, stored.rowid);
+    return hash;
+  }
+
+  function clearExpired(db: Database.Database, nowMs: number, cutoff: number): number {
+    const page = prepare(db, `SELECT rowid, * FROM ${table}
+      WHERE rowid > ? AND previews_cleared_at IS NULL AND ${ageSql} < ? ORDER BY rowid LIMIT 500`);
+    let after = 0;
+    let count = 0;
+    for (;;) {
+      const rows = page.all(after, cutoff) as StoredRow[];
+      if (!rows.length) return count;
+      for (const row of rows) clearRow(db, row, nowMs);
+      count += rows.length;
+      after = rows[rows.length - 1].rowid;
+    }
+  }
+
   function write(row: R, machineId: string, inbound: boolean): WriteOutcome {
     const db = getDb();
     return db.transaction((): WriteOutcome => {
       const key = [machineId, row.provider, row[id]];
       const previous = prepare(db, lookupSql).get(...key) as {
-        updated_at: number; row_hash: string; previews_cleared_at: number | null;
+        rowid: number; preview_time: number | null; updated_at: number; row_hash: string; previews_cleared_at: number | null;
       } | undefined;
       if (inbound && previous && row.updated_at < previous.updated_at) return "stale";
 
-      const values = [...key, ...fields.map(field => {
-        const value = row[field];
-        if (!previews.includes(field)) return value;
-        if (previous && previous.previews_cleared_at !== null) return null;
-        return typeof value === "string" ? capPreview(value) : value;
-      })];
-      const hash = createHash("sha1").update(JSON.stringify(values)).digest("hex");
+      const nowMs = Date.now();
+      const cutoff = nowMs - PREVIEW_MAX_AGE_MS;
+      const incomingExpired = previews.length > 0 && (row.ended_at ?? row.started_at ?? row.updated_at) < cutoff;
+      let clearedAt = previous?.previews_cleared_at ?? (incomingExpired ? nowMs : null);
+      if (previous && previous.previews_cleared_at === null && previous.preview_time !== null &&
+          (previous.preview_time < cutoff || incomingExpired)) {
+        // Only changing the marker suppresses the sync trigger. Apply real edits afterward.
+        const stored = prepare(db, `SELECT rowid, * FROM ${table} WHERE rowid = ?`).get(previous.rowid) as StoredRow;
+        previous.row_hash = clearRow(db, stored, nowMs);
+        clearedAt = nowMs;
+      }
+
+      const values = contentValues(row, machineId, clearedAt !== null);
+      const hash = contentHash(values);
       if (hash === previous?.row_hash) {
         if (inbound && row.updated_at > previous.updated_at) {
           prepare(db, versionSql).run(row.updated_at, ...key);
@@ -80,12 +127,13 @@ function recordTable<R extends RecordRow>(
         }
         return "unchanged";
       }
-      prepare(db, upsertSql).run(...values, row.origin, row.updated_at, hash);
+      prepare(db, upsertSql).run(...values, row.origin, row.updated_at, hash, ...(previews.length ? [clearedAt] : []));
       return "written";
     }).immediate();
   }
 
   return {
+    clearExpired,
     projection,
     upsert: (row: R, machineId = LOCAL_MACHINE_ID): boolean => write(row, machineId, false) === "written",
     applyInbound: (row: R, machineId: string): WriteOutcome => write(row, machineId, true),
@@ -98,19 +146,22 @@ const calls = recordTable<ModelCallRow>("model_calls", "call_id", [
   "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens", "usage_quality",
   "request_count", "model_usage", "stop_reason", "skill", "attribution_plugin", "service_tier",
   "speed", "context_tokens", "context_window", "preview", "source_ref",
-], ["preview"]);
+], ["preview"], "ended_at");
 
 const steps = recordTable<ToolStepRow>("tool_steps", "step_id", [
   "session_id", "agent_id", "call_id", "turn_id", "tool_name", "mcp_server", "skill",
   "child_agent_id", "started_at", "ended_at", "duration_ms", "duration_source", "outcome",
   "exit_code", "input_preview", "result_preview", "input_bytes", "result_bytes",
   "files_affected", "source_ref",
-], ["input_preview", "result_preview"]);
+], ["input_preview", "result_preview"], "COALESCE(ended_at, started_at, updated_at)");
 
 const turns = recordTable<TurnRow>("turns", "turn_id", [
   "session_id", "agent_id", "started_at", "ended_at", "duration_ms", "ttft_ms", "outcome",
   "compact_pre_tokens", "compact_post_tokens", "hook_ms", "tracker_hook_ms",
 ], []);
+
+export const clearExpiredCallPreviews = calls.clearExpired;
+export const clearExpiredStepPreviews = steps.clearExpired;
 
 export const upsertModelCall = calls.upsert;
 export const upsertToolStep = steps.upsert;

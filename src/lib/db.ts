@@ -7,6 +7,8 @@ import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, 
 import { extractExecCommand, classifyCommand } from "@/lib/exec-classify";
 import { LOCAL_MACHINE_ID, LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
 import { hasColumn, migrateTelemetryStorage } from "@/lib/telemetry/schema";
+import { maskLegacyEvents } from "@/lib/telemetry/event-mask";
+import { clearPreviewsIfDue } from "@/lib/telemetry/retention";
 
 let db: Database.Database | null = null;
 
@@ -223,7 +225,18 @@ function migrateSyncStorage(d: Database.Database): void {
 export function getDb(): Database.Database {
   if (db) return db;
 
-  db = new Database(getDbPath());
+  const connection = new Database(getDbPath());
+  try {
+    initializeDb(connection);
+    db = connection;
+    return connection;
+  } catch (error) {
+    connection.close();
+    throw error;
+  }
+}
+
+function initializeDb(db: Database.Database): void {
   db.pragma("journal_mode = WAL");
   db.pragma("foreign_keys = ON");
   // WAL + NORMAL is durable against corruption (a crash can only lose the
@@ -334,7 +347,7 @@ export function getDb(): Database.Database {
     CREATE UNIQUE INDEX IF NOT EXISTS idx_events_machine_source_id ON agent_events(machine_id, source_id) WHERE source_id IS NOT NULL;
   `);
 
-  return db;
+  maskLegacyEvents(db);
 }
 
 // --- Session CRUD ---
@@ -1216,6 +1229,7 @@ const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
 // it ran, or null when disabled/throttled/misconfigured. Called from the stats
 // maintenance path; skips VACUUM to stay off the hot path's lock.
 export function runRetentionIfDue(nowMs: number): import("@/types").PurgeResult | null {
+  clearPreviewsIfDue(nowMs);
   if (getSetting("retention_enabled") !== "1") return null;
   const days = parseInt(getSetting("retention_days") || "30", 10);
   if (!Number.isFinite(days) || days <= 0) return null;
