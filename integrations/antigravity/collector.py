@@ -12,7 +12,10 @@ The collector reads:
   written into published names or record bodies. Each replacement appends a
   metadata-only notice (relative path and SHA-256 of the exact bytes) to
   ``calls/planner-live.index`` or ``calls/planner-backfill.index``.
-* The documented CLI ``statusLine`` JSON payload on stdin.
+* The documented CLI ``statusLine`` JSON payload on stdin. A payload with the
+  full last-call token tuple and a context window size also publishes a
+  context observation under ``calls/context/<s16>/<observedMs>.jsonl`` with a
+  notice in ``calls/context.index``.
 * Its own private ledger and the private calls checkpoint.
 
 Published output (``ANTIGRAVITY_USAGE_DIR``) is sanitized JSON snapshots plus
@@ -925,6 +928,42 @@ class Ledger:
             self._record_cost(parsed)
         return outcome
 
+    def next_context(self, parsed: Dict[str, Any], now: float) -> Optional[Dict[str, Any]]:
+        """The context observation to publish for this payload, or None.
+
+        Only a session with a model, the full fresh/output/cache-read tuple and a
+        positive window qualifies. An observation identical to the session's
+        previous one is dropped. ``prev`` is that previous observation's time.
+        Call ``remember_context`` once the observation is published.
+        """
+        session, model, last, context = parsed["sessionId"], parsed["model"], parsed["lastCall"], parsed["context"]
+        if session is None or model is None or not isinstance(last, dict) or not isinstance(context, dict):
+            return None
+        tokens = [last.get(key) for key in ("inputTokens", "outputTokens", "cacheReadTokens")]
+        window = context.get("windowSize")
+        if any(value is None for value in tokens) or not isinstance(window, int) or isinstance(window, bool) or window <= 0:
+            return None
+        at = int(round(now * 1000))
+        signature = [model, *tokens, window]
+        try:
+            stored = json.loads(self.meta(f"context:{self.key('cli-session', session)}") or "null")
+        except ValueError:
+            stored = None
+        prev = stored.get("at") if isinstance(stored, dict) else None
+        if not isinstance(prev, int) or isinstance(prev, bool):
+            prev = None
+        if isinstance(stored, dict) and stored.get("sig") == signature:
+            return None
+        if prev is not None and prev >= at:
+            return None
+        return {"v": 1, "t": "context", "at": at, "prev": prev, "model": model, "inputTokens": tokens[0],
+                "outputTokens": tokens[1], "cacheReadTokens": tokens[2], "windowSize": window}
+
+    def remember_context(self, session: str, observation: Dict[str, Any]) -> None:
+        signature = [observation["model"], observation["inputTokens"], observation["outputTokens"],
+                     observation["cacheReadTokens"], observation["windowSize"]]
+        self.set_meta(f"context:{self.key('cli-session', session)}", json.dumps({"at": observation["at"], "sig": signature}))
+
     def _record_cost(self, parsed: Dict[str, Any]) -> None:
         """Keep the CLI's own cost estimate for the latest session only.
 
@@ -1816,11 +1855,14 @@ def _fsync_dir(path: Path) -> None:
 
 
 def _append_planner_notice(published: Path, relpath: str, raw: bytes, origin: str) -> None:
+    _append_notice(published, "planner-live.index" if origin == "live" else "planner-backfill.index", relpath, raw)
+
+
+def _append_notice(published: Path, name: str, relpath: str, raw: bytes) -> None:
     """Append one path-and-digest notice. The generation header is written only for a new journal."""
     if not raw or "\n" in relpath or " " in relpath:
         return
     line = f"{relpath} {hashlib.sha256(raw).hexdigest()}\n".encode("ascii")
-    name = "planner-live.index" if origin == "live" else "planner-backfill.index"
     path = published / "calls" / name
     ensure_dir(path.parent, PUBLIC_DIR_MODE)
     flags = os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC
@@ -2807,6 +2849,38 @@ def run_quota(run_agy: bool = False, agy: Optional[str] = None, timeout: float =
     return 0
 
 
+def _publish_context(published: Path, observation: Dict[str, Any]) -> bool:
+    """Write one context observation and its notice. Holds the ledger lock, so notices stay serialized."""
+    relpath = f"calls/context/{observation['s']}/{observation['at']}.jsonl"
+    path = published / relpath
+    payload = _serialize_record(observation)
+    if _read_public(path) != payload and not _atomic_public_bytes(path, payload):
+        return False
+    _append_notice(published, "context.index", relpath, _read_public(path) or payload)
+    return True
+
+
+def publish_context_observation(ledger: Ledger, parsed: Dict[str, Any], now: float, published: Path) -> bool:
+    """Publish this payload's context observation under the hook's HMAC session id.
+
+    The record holds the session, the observation time, the previous distinct
+    observation time and the counters only. Failures leave the ledger's last
+    observation unchanged and never block the snapshots.
+    """
+    observation = ledger.next_context(parsed, now)
+    if observation is None:
+        return False
+    try:
+        hook = invocation_hook()
+        observation["s"] = hook.session_id(invocation_salt(), parsed["sessionId"])
+        if not _publish_context(published, observation):
+            return False
+    except (OSError, ConfigError, ValueError, KeyError, TypeError):
+        return False
+    ledger.remember_context(parsed["sessionId"], observation)
+    return True
+
+
 def record_statusline_payload(payload: object, now: Optional[float] = None) -> str:
     """Classify, then publish session.json + analytics.json in the same locked step.
 
@@ -2820,8 +2894,10 @@ def record_statusline_payload(payload: object, now: Optional[float] = None) -> s
     with Ledger(private, published) as ledger:
         ledger.begin()
         try:
-            outcome = ledger.record_statusline(parse_statusline(payload), instant)
+            parsed = parse_statusline(payload)
+            outcome = ledger.record_statusline(parsed, instant)
             if outcome != "replay":
+                publish_context_observation(ledger, parsed, instant, published)
                 snapshot = status_snapshot(payload)
                 if usable_session_snapshot(snapshot):
                     # Every field, quotas included, is exactly what this payload

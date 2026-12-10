@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -107,6 +107,65 @@ function turn(id = HOOK_ID): { turn_id: string; started_at: number; ended_at: nu
 function run(now = T, opts: { maxBytes?: number; maxEntries?: number } = {}) {
   vi.setSystemTime(now);
   return ingest.ingestAntigravityCalls({ now, ...opts });
+}
+
+/** Write one record and add its notice to the journal, creating the journal on first use. */
+function publish(rel: string, value: unknown, journal: string): Buffer {
+  const bytes = writeJsonLine(rel, value);
+  if (existsSync(join(usageDir, "calls", journal))) appendJournal(journal, notice(rel, bytes));
+  else writeJournal(journal, [notice(rel, bytes)]);
+  return bytes;
+}
+
+function plannerAt(session: string, step: number, at: number, extra: Record<string, unknown> = {}) {
+  return publish(`calls/planner/${session}/${step}.jsonl`, planner(step, session, { at, ...extra }), "planner-live.index");
+}
+
+function hookAt(session: string, id: string, b: number, c: number | null, model: string | null = "model-a") {
+  const record = { v: 1, t: "hook", s: session, id, model, b, c, d: c === null ? null : c - b, origin: "live" };
+  return publish(`calls/hook/${session}/${id}.jsonl`, record, "hook.index");
+}
+
+function contextAt(
+  session: string, at: number, prev: number | null,
+  tuple: [number, number, number] = [25, 8, 116], windowSize = 1_000_000,
+) {
+  const record = {
+    v: 1, t: "context", s: session, at, prev, model: "Model A", inputTokens: tuple[0], outputTokens: tuple[1],
+    cacheReadTokens: tuple[2], windowSize,
+  };
+  return publish(`calls/context/${session}/${at}.jsonl`, record, "context.index");
+}
+
+function callOf(session: string, step: number) {
+  return db.prepare("SELECT * FROM model_calls WHERE call_id = ?").get(`agy:${session}:step:${step}`) as Record<string, unknown>;
+}
+
+function cursor(rel: string): Record<string, unknown> {
+  return JSON.parse(store.getFileIngest("google", rel)!.state!) as Record<string, unknown>;
+}
+
+function snapshot() {
+  return {
+    calls: db.prepare("SELECT * FROM model_calls ORDER BY call_id").all(),
+    steps: db.prepare("SELECT * FROM tool_steps ORDER BY step_id").all(),
+    turns: db.prepare("SELECT * FROM turns ORDER BY turn_id").all(),
+    seq: db.prepare("SELECT seq FROM sync_counter").all(),
+  };
+}
+
+async function reopen(fresh: boolean): Promise<void> {
+  db.close();
+  if (fresh) {
+    dataDir = mkdtempSync(join(tmpdir(), "agy-calls-db-"));
+    usageDir = mkdtempSync(join(tmpdir(), "agy-calls-usage-"));
+    vi.stubEnv("LLM_DATA_DIR", dataDir);
+    vi.stubEnv("ANTIGRAVITY_USAGE_DIR", usageDir);
+  }
+  vi.resetModules();
+  ingest = await import("../antigravity-calls");
+  store = await import("../store");
+  db = (await import("@/lib/db")).getDb();
 }
 
 describe("Antigravity call ingestion", () => {
@@ -392,6 +451,188 @@ for event in ("pre", "post"):
     expect(calls).toEqual([expect.objectContaining({ input_tokens: 25, output_tokens: 8, preview: "reply-marker" })]);
     expect(db.prepare("SELECT COUNT(*) AS n FROM turns WHERE provider = 'google'").get()).toEqual({ n: 1 });
   }, 60_000);
+
+  it("reconciles in either order across restart", async () => {
+    const hookPath = `calls/hook/${S16}/${HOOK_ID}.jsonl`;
+    const plannerPath = `calls/planner/${S16}/7.jsonl`;
+    const check = () => {
+      const call = callOf(S16, 7);
+      expect(call).toMatchObject({ turn_id: TURN, started_at: T, latency_ms: 37, latency_source: "hook", ended_at: T + 10 });
+      expect(call).toMatchObject({ preview: "reply [REDACTED]", input_tokens: 25, output_tokens: 8, cache_read_tokens: 116 });
+      const storedTurn = db.prepare("SELECT * FROM turns WHERE turn_id = ?").get(TURN);
+      expect(storedTurn).toMatchObject({ turn_id: TURN, started_at: T, ended_at: T + 37, duration_ms: 37 });
+      const hookCursorState = cursor(hookPath);
+      expect(hookCursorState).toMatchObject({ id: HOOK_ID, disposition: "matched", step: 7 });
+      expect(hookCursorState).toMatchObject({ s: S16, model: "model-a", b: T, c: T + 37, d: 37 });
+      const steps = store.listSessionSteps(SESSION);
+      expect(steps.map(x => x.turn_id)).toEqual([TURN, TURN]);
+      return { call, steps };
+    };
+    const content = (row: Record<string, unknown>) => {
+      const copy = { ...row };
+      delete copy.sync_seq;
+      return copy;
+    };
+
+    hookAt(S16, HOOK_ID, T, T + 37);
+    run(T + 1000);
+    expect(cursor(hookPath)).toMatchObject({ disposition: "unmatched", step: null });
+    plannerAt(S16, 7, T + 10);
+    run(T + 2000);
+    const hookFirst = check();
+    expect(hookFirst.call.updated_at).toBe(T + 2000);
+
+    // Close, reopen, lose the record cursors and deliver identical bytes again.
+    const beforeReplay = snapshot();
+    await reopen(false);
+    db.prepare("DELETE FROM file_ingest WHERE file_path IN (?, ?)").run(hookPath, plannerPath);
+    const hookBytes = writeBytes(hookPath, readFileSync(join(usageDir, hookPath)));
+    const plannerBytes = writeBytes(plannerPath, readFileSync(join(usageDir, plannerPath)));
+    writeJournal("hook.index", [notice(hookPath, hookBytes)], "ee".repeat(32));
+    writeJournal("planner-live.index", [notice(plannerPath, plannerBytes)], "ef".repeat(32));
+    run(T + 5000);
+    const afterReplay = snapshot();
+    expect(afterReplay).toEqual(beforeReplay);
+    check();
+
+    // Reverse order in a new database, with a failure before commit.
+    await reopen(true);
+    plannerAt(S16, 7, T + 10);
+    run(T + 1000);
+    expect(callOf(S16, 7)).toMatchObject({ turn_id: null, started_at: null, latency_ms: null, latency_source: null });
+    hookAt(S16, HOOK_ID, T, T + 37);
+    db.exec("CREATE TEMP TRIGGER fail_patch BEFORE UPDATE ON model_calls BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+    const journalBefore = store.getFileIngest("google", "calls/hook.index");
+    expect(() => run(T + 2000)).toThrow(/injected failure/);
+    expect(store.getFileIngest("google", hookPath)).toBeNull();
+    expect(store.getFileIngest("google", "calls/hook.index")).toEqual(journalBefore);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM turns").get()).toEqual({ n: 0 });
+    expect(callOf(S16, 7)).toMatchObject({ turn_id: null, latency_ms: null });
+    db.exec("DROP TRIGGER fail_patch");
+    run(T + 2000);
+    const plannerFirst = check();
+    expect(content(plannerFirst.call)).toEqual(content(hookFirst.call));
+    expect(plannerFirst.steps).toEqual(hookFirst.steps);
+    const settled = snapshot();
+    run(T + 3000);
+    expect(snapshot()).toEqual(settled);
+  });
+
+  it("withdraws contested invocation timing and restores it on correction", () => {
+    const ids = ["1", "2", "3", "4", "5", "6", "7"].map(digit => digit.repeat(16));
+    const [h1, h2, h3, h4, h5, h6, h7] = ids;
+    const turnOf = (id: string) => `${SESSION}:inv:${id}`;
+    const hookState = (id: string) => cursor(`calls/hook/${S16}/${id}.jsonl`);
+    const cleared = { turn_id: null, started_at: null, latency_ms: null, latency_source: null };
+
+    hookAt(S16, h1, T, T + 37);
+    plannerAt(S16, 7, T + 10);
+    run(T + 1000);
+    expect(callOf(S16, 7)).toMatchObject({ turn_id: turnOf(h1), latency_ms: 37, started_at: T });
+
+    // A second compatible planner makes the invocation ambiguous.
+    plannerAt(S16, 8, T + 20);
+    run(T + 2000);
+    expect(callOf(S16, 7)).toMatchObject({ ...cleared, ended_at: T + 10, preview: "reply [REDACTED]", input_tokens: 25 });
+    expect(callOf(S16, 8)).toMatchObject(cleared);
+    expect(store.listSessionSteps(SESSION).map(row => row.turn_id)).toEqual([null, null, null, null]);
+    expect(hookState(h1)).toMatchObject({ disposition: "ambiguous", step: null });
+
+    // A correction moves that planner out of the interval, so the edge returns.
+    plannerAt(S16, 8, T + 50);
+    run(T + 3000);
+    expect(callOf(S16, 7)).toMatchObject({ turn_id: turnOf(h1), latency_ms: 37, started_at: T, latency_source: "hook" });
+    expect(callOf(S16, 8)).toMatchObject(cleared);
+    expect(hookState(h1)).toMatchObject({ disposition: "matched", step: 7 });
+
+    // Two overlapping invocations claim one planner: neither keeps it.
+    hookAt(S16, h2, T + 5, T + 40);
+    run(T + 4000);
+    expect(callOf(S16, 7)).toMatchObject(cleared);
+    expect(hookState(h1)).toMatchObject({ disposition: "ambiguous", step: null });
+    expect(hookState(h2)).toMatchObject({ disposition: "ambiguous", step: null });
+
+    hookAt(S16, h3, T + 100, T + 150);
+    plannerAt(S16, 9, T + 99);
+    hookAt(S16, h4, T + 200, T + 250, "model-b");
+    plannerAt(S16, 10, T + 210);
+    hookAt(S16, h5, T + 300, T + 350, null);
+    plannerAt(S16, 11, T + 310);
+    hookAt(S16, h6, T + 400, T + 450);
+    plannerAt(S16, 12, T + 410, { model: null });
+    hookAt(S16, h7, T + 500, null);
+    plannerAt(S16, 13, T + 510);
+    run(T + 5000);
+    for (const id of [h3, h4, h5, h6]) expect(hookState(id)).toMatchObject({ disposition: "unmatched", step: null });
+    expect(hookState(h7)).toMatchObject({ disposition: "pending", step: null });
+    for (const step of [7, 8, 9, 10, 11, 12, 13]) expect(callOf(S16, step)).toMatchObject(cleared);
+    expect(store.listSessionSteps(SESSION).every(row => row.turn_id === null)).toBe(true);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM model_calls").get()).toEqual({ n: 7 });
+    const turns = db.prepare("SELECT turn_id, started_at FROM turns ORDER BY started_at").all();
+    expect(turns).toEqual([
+      { turn_id: turnOf(h1), started_at: T }, { turn_id: turnOf(h2), started_at: T + 5 },
+      { turn_id: turnOf(h3), started_at: T + 100 }, { turn_id: turnOf(h4), started_at: T + 200 },
+      { turn_id: turnOf(h5), started_at: T + 300 }, { turn_id: turnOf(h6), started_at: T + 400 },
+      { turn_id: turnOf(h7), started_at: T + 500 },
+    ]);
+  });
+
+  it("attributes statusline context only to a unique same-session call", () => {
+    const [a, b, c, d, e, f, g] = ["a1", "b1", "c1", "d1", "e1", "f1", "01"].map(pair => pair.repeat(8));
+    const ctx = (session: string, at: number) => `calls/context/${session}/${at}.jsonl`;
+    plannerAt(a, 1, T + 10);
+    plannerAt(b, 1, T + 10);
+    plannerAt(c, 1, T + 10);
+    plannerAt(c, 2, T + 20);
+    contextAt(a, T + 1000, T);
+    contextAt(c, T + 1000, T);
+    contextAt(d, T + 1000, T);
+    run(T + 2000);
+    expect(callOf(a, 1)).toMatchObject({ context_window: 1_000_000, context_tokens: null, updated_at: T + 2000 });
+    for (const [session, step] of [[b, 1], [c, 1], [c, 2]] as const) {
+      expect(callOf(session, step)).toMatchObject({ context_window: null });
+    }
+    expect(db.prepare("SELECT COUNT(*) AS n FROM model_calls WHERE context_window IS NOT NULL").get()).toEqual({ n: 1 });
+    expect(cursor(ctx(a, T + 1000))).toMatchObject({ disposition: "matched", step: 1 });
+    expect(cursor(ctx(c, T + 1000))).toMatchObject({ disposition: "ambiguous", step: null });
+    expect(cursor(ctx(d, T + 1000))).toMatchObject({ disposition: "unmatched", step: null });
+
+    // A replayed notice and a later observation whose interval excludes the call change nothing.
+    const before = snapshot();
+    const replayed = readFileSync(join(usageDir, ctx(a, T + 1000)));
+    writeJournal("context.index", [notice(ctx(a, T + 1000), replayed)], "fe".repeat(32));
+    contextAt(a, T + 3000, T + 1000);
+    run(T + 4000);
+    expect(snapshot()).toEqual(before);
+    expect(cursor(ctx(a, T + 3000))).toMatchObject({ disposition: "unmatched", step: null });
+
+    // A planner revision keeps the attributed window.
+    plannerAt(a, 1, T + 10, { reply: "revised reply" });
+    run(T + 5000);
+    expect(callOf(a, 1)).toMatchObject({ context_window: 1_000_000, preview: "revised reply" });
+
+    // A tie discovered later withdraws it.
+    plannerAt(a, 2, T + 500);
+    run(T + 6000);
+    expect(callOf(a, 1)).toMatchObject({ context_window: null, updated_at: T + 6000 });
+    expect(callOf(a, 2)).toMatchObject({ context_window: null });
+    expect(cursor(ctx(a, T + 1000))).toMatchObject({ disposition: "ambiguous", step: null });
+
+    // A first observation needs a uniquely matched invocation that ended by the observation.
+    hookAt(e, HOOK_ID, T, T + 37);
+    plannerAt(e, 7, T + 10);
+    contextAt(e, T + 1000, null);
+    plannerAt(f, 1, T + 10);
+    contextAt(f, T + 1000, null);
+    hookAt(g, HOOK_ID, T, T + 37);
+    plannerAt(g, 7, T + 10);
+    contextAt(g, T + 20, null);
+    run(T + 7000);
+    expect(callOf(e, 7)).toMatchObject({ context_window: 1_000_000, latency_ms: 37 });
+    expect(callOf(f, 1)).toMatchObject({ context_window: null });
+    expect(callOf(g, 7)).toMatchObject({ context_window: null, latency_ms: 37 });
+    expect(cursor(ctx(g, T + 20))).toMatchObject({ disposition: "unmatched", step: null });
+  });
 
   it("refreshes only the local session this tick changed", () => {
     const remoteSession = `agy:${"1".repeat(16)}`;

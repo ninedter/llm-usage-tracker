@@ -288,6 +288,64 @@ class CliLedgerTests(TempDirs):
             cli = ledger.analytics(local(2026, 11, 28))["cli"]
         self.assertEqual((cli["totals"]["inputTokens"], cli["sessions"], cli["quality"]["untrackedPayloads"]), (0, 0, 1))
 
+    def test_context_observation_published(self):
+        usage = {"input_tokens": 25, "output_tokens": 8, "cache_read_input_tokens": 116, "cache_creation_input_tokens": 0}
+        newer = {"input_tokens": 30, "output_tokens": 9, "cache_read_input_tokens": 200}
+        t = 1_800_000_000.0
+        t_ms = int(t * 1000)
+        conversation = "synthetic-context-conversation"
+        self.assertEqual(collector.record_statusline_payload(status(conversation, "m", 0, 0, usage=usage), t), "first")
+        salt = collector.invocation_salt()
+        s16 = collector.invocation_hook().session_id(salt, conversation)
+        folder = self.published / "calls" / "context" / s16
+        first = folder / f"{t_ms}.jsonl"
+        raw = first.read_bytes()
+        self.assertEqual(json.loads(raw), {
+            "v": 1, "t": "context", "s": s16, "at": t_ms, "prev": None, "model": "m",
+            "inputTokens": 25, "outputTokens": 8, "cacheReadTokens": 116, "windowSize": 1_000_000,
+        })
+        self.assertTrue(raw.endswith(b"\n") and raw.count(b"\n") == 1)
+        self.assertEqual(stat.S_IMODE(first.stat().st_mode), 0o644)
+        for forbidden in (conversation, "secret prompt", "/Users/someone"):
+            self.assertNotIn(forbidden, raw.decode())
+
+        # An identical observation (here a duplicate statusline) publishes nothing new.
+        self.assertEqual(collector.record_statusline_payload(status(conversation, "m", 0, 0, usage=usage), t + 1), "duplicate")
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), [first.name])
+        # A changed tuple carries the previous distinct observation time.
+        self.assertEqual(collector.record_statusline_payload(status(conversation, "m", 100, 10, usage=newer), t + 2), "delta")
+        second = folder / f"{t_ms + 2000}.jsonl"
+        self.assertEqual(json.loads(second.read_bytes())["prev"], t_ms)
+        # A recognised stale replay publishes nothing, even with a different tuple.
+        self.assertEqual(collector.record_statusline_payload(status(conversation, "m", 0, 0, usage=usage), t + 3), "replay")
+        # Incomplete tuples, a missing or zero window, and a missing model publish nothing.
+        partial = {"input_tokens": 1, "output_tokens": 2}
+        self.assertEqual(collector.record_statusline_payload(status(conversation, "m", 200, 20, usage=partial), t + 4), "delta")
+        no_window = status(conversation, "m", 300, 30, usage={**newer, "output_tokens": 99})
+        no_window["context_window"]["context_window_size"] = 0
+        collector.record_statusline_payload(no_window, t + 5)
+        no_model = status(conversation, None, 400, 40, usage={**newer, "output_tokens": 98})
+        no_model["model"] = None
+        collector.record_statusline_payload(no_model, t + 6)
+        self.assertEqual(sorted(path.name for path in folder.iterdir()), [first.name, second.name])
+        # Another session starts its own chain.
+        collector.record_statusline_payload(status("other-conversation", "m", 0, 0, usage=usage), t + 7)
+        other = collector.invocation_hook().session_id(salt, "other-conversation")
+        other_file, = (self.published / "calls" / "context" / other).iterdir()
+        self.assertIsNone(json.loads(other_file.read_bytes())["prev"])
+
+        index = (self.published / "calls" / "context.index").read_text()
+        header, *notices = index.splitlines()
+        self.assertRegex(header, r"^gen [0-9a-f]{64}$")
+        expected = []
+        for path in (first, second, other_file):
+            rel = path.relative_to(self.published).as_posix()
+            expected.append(f"{rel} {hashlib.sha256(path.read_bytes()).hexdigest()}")
+        self.assertEqual(notices, expected)
+        self.assertEqual(stat.S_IMODE((self.published / "calls" / "context.index").stat().st_mode), 0o644)
+        for line in notices:
+            self.assertRegex(line, r"^calls/context/[0-9a-f]{16}/[0-9]+\.jsonl [0-9a-f]{64}$")
+
 
 class HistoryLedgerTests(TempDirs):
     def test_baseline_then_observed_step_deltas(self):
@@ -415,7 +473,16 @@ class PublishingTests(TempDirs):
             for forbidden in PRIVATE_STRINGS + ("session_id", "transcript", "cwd"):
                 self.assertNotIn(forbidden, text, f"{forbidden!r} leaked into {name}")
             self.assertLess(len(text), 64 * 1024)
-        self.assertEqual(sorted(os.listdir(self.published)), ["analytics.json", "history.json", "session.json"])
+        self.assertEqual(sorted(os.listdir(self.published)), ["analytics.json", "calls", "history.json", "session.json"])
+        published_calls = sorted(path.relative_to(self.published).as_posix()
+                                 for path in (self.published / "calls").rglob("*") if path.is_file())
+        self.assertEqual(len(published_calls), 2)
+        self.assertEqual(published_calls[0], "calls/context.index")
+        self.assertRegex(published_calls[1], r"^calls/context/[0-9a-f]{16}/[0-9]+\.jsonl$")
+        for name in published_calls:
+            text = (self.published / name).read_text()
+            for forbidden in PRIVATE_STRINGS + ("session_id", "transcript", "cwd"):
+                self.assertNotIn(forbidden, text, f"{forbidden!r} leaked into {name}")
         ledger_bytes = (self.private / "ledger.db").read_bytes()
         self.assertNotIn(SECRET_ID.encode(), ledger_bytes, "raw ids must be HMAC'd even in the private ledger")
 

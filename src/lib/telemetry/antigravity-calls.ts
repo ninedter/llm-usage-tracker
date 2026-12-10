@@ -7,7 +7,7 @@ import { antigravityUsageDirectory } from "@/lib/providers/antigravity-analytics
 import type { ModelCallRow, RowOrigin, ToolStepRow, TurnRow } from "@/types";
 import { toPreview } from "./redact";
 import { closeIdleTelemetrySessions } from "./session-rows";
-import { deleteSyncedRows, getFileIngest, PREVIEW_MAX_AGE_MS, setAgentLink, upsertFileIngest,
+import { deleteSyncedRows, getFileIngest, PREVIEW_MAX_AGE_MS, recordProjections, setAgentLink, upsertFileIngest,
   upsertModelCall, upsertToolStep, upsertTurn } from "./store";
 import { readAppended } from "./tail";
 
@@ -21,14 +21,16 @@ const RECORD_MAX_BYTES = 4 * 1024 * 1024;
 const KEY_CHUNK = 64;
 const HEX16 = /^[0-9a-f]{16}$/;
 const STATUS = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
-const RECORD_PATH = /^calls\/(?:planner\/[0-9a-f]{16}\/[0-9]+|hook\/[0-9a-f]{16}\/[0-9a-f]{16})\.jsonl$/;
-const NOTICE = /^(calls\/(?:planner\/[0-9a-f]{16}\/[0-9]+|hook\/[0-9a-f]{16}\/[0-9a-f]{16})\.jsonl) ([0-9a-f]{64})$/;
+const RECORD_NAME = "calls/(?:planner/[0-9a-f]{16}/[0-9]+|hook/[0-9a-f]{16}/[0-9a-f]{16}|context/[0-9a-f]{16}/[0-9]+)\\.jsonl";
+const RECORD_PATH = new RegExp(`^${RECORD_NAME}$`);
+const NOTICE = new RegExp(`^(${RECORD_NAME}) ([0-9a-f]{64})$`);
 const OPEN_READ = constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW;
 
 const JOURNALS = [
   { path: "calls/planner-live.index", live: true },
   { path: "calls/hook.index", live: true },
   { path: "calls/planner-backfill.index", live: false },
+  { path: "calls/context.index", live: true },
 ] as const;
 
 export interface ChildAllowRule {
@@ -62,6 +64,43 @@ interface RecordState {
   skipped?: boolean;
 }
 
+type Disposition = "pending" | "unmatched" | "ambiguous" | "matched";
+
+/** Cursor of one hook file: its observation (no text) and the reconciliation outcome. */
+interface HookState extends RecordState {
+  id: string;
+  s: string;
+  model: string | null;
+  b: number;
+  c: number | null;
+  d: number | null;
+  disposition: Disposition;
+  step: number | null;
+}
+
+/** Cursor of one statusline context file: the observed tuple and its attribution. */
+interface ContextState extends RecordState {
+  s: string;
+  at: number;
+  prev: number | null;
+  input: number;
+  output: number;
+  cache: number;
+  window: number;
+  disposition: Disposition;
+  step: number | null;
+}
+
+/** What one tick changed in one session, so reconciliation re-evaluates only affected overlaps. */
+interface SessionWork {
+  hooks: Set<string>;
+  spans: [number, number][];
+  times: number[];
+  contexts: Set<string>;
+}
+
+type RecordExtra = Partial<HookState> | Partial<ContextState> | Record<string, never>;
+
 interface WalkState {
   after: string | null;
   done: boolean;
@@ -79,6 +118,7 @@ interface Tick {
   skipped: number;
   bytesRead: number;
   sessions: Set<string>;
+  work: Map<string, SessionWork>;
 }
 
 interface Header {
@@ -137,7 +177,7 @@ export function ingestAntigravityCalls(
     }
     const tick: Tick = {
       root, now: opts.now, allow: allowlist, bytesLeft: maxBytes, entriesLeft: maxEntries,
-      calls: 0, steps: 0, turns: 0, skipped: 0, bytesRead: 0, sessions: new Set(),
+      calls: 0, steps: 0, turns: 0, skipped: 0, bytesRead: 0, sessions: new Set(), work: new Map(),
     };
     const work = JOURNALS.map(journal => ({ journal, ...journalWork(root, journal.path) }));
     const hasLive = work.some(item => item.journal.live && item.live);
@@ -156,6 +196,7 @@ export function ingestAntigravityCalls(
     drainPhase(tick, "hist", Math.min(tick.bytesLeft, histBytes + Math.max(0, liveBytes - liveUsed.bytes)),
       Math.min(tick.entriesLeft, histEntries + Math.max(0, liveEntries - liveUsed.entries)));
     walkRecords(tick);
+    reconcileTick(tick);
     finish(opts.now, tick.sessions);
     return {
       calls: tick.calls, steps: tick.steps, turns: tick.turns, skipped: tick.skipped, bytes: tick.bytesRead,
@@ -424,11 +465,12 @@ function takeNotice(
   const stored = loadJson<RecordState>(rel);
   if (stored?.fingerprint === fingerprint) return "advance";
   const origin = classify(outcome.bytes, noticeStart, highWater, liveJournal, rel);
-  if (!applyRecord(tick, rel, outcome.bytes, origin)) {
+  const extra = applyRecord(tick, rel, outcome.bytes, origin);
+  if (!extra) {
     rememberSkip(tick, rel, fingerprint);
     return "advance";
   }
-  rememberApplied(rel, fingerprint, tick.now, outcome.bytes.length);
+  rememberApplied(rel, fingerprint, tick.now, outcome.bytes.length, extra);
   tick.entriesLeft--;
   return "advance";
 }
@@ -527,19 +569,21 @@ function rememberSkip(tick: Tick, rel: string, fingerprint: string): void {
   tick.entriesLeft--;
 }
 
-function rememberApplied(rel: string, fingerprint: string, now: number, size: number): void {
+function rememberApplied(rel: string, fingerprint: string, now: number, size: number, extra: RecordExtra = {}): void {
   upsertFileIngest({
     provider: "google", file_path: rel, byte_offset: size, file_size: size, mtime_ms: 0,
-    state: JSON.stringify({ fingerprint } satisfies RecordState), last_seen_at: now, status: "done",
+    state: JSON.stringify({ fingerprint, ...extra }), last_seen_at: now, status: "done",
   });
 }
 
-function applyRecord(tick: Tick, rel: string, bytes: Buffer, origin: RowOrigin): boolean {
+/** Returns the cursor fields to persist with the fingerprint, or false for a record to skip. */
+function applyRecord(tick: Tick, rel: string, bytes: Buffer, origin: RowOrigin): RecordExtra | false {
   const value = parseRecord(bytes);
   const body = plain(value);
   if (!body || body.v !== 1) return false;
-  if (body.t === "planner") return applyPlanner(tick, rel, body, origin);
+  if (body.t === "planner") return applyPlanner(tick, rel, body, origin) ? {} : false;
   if (body.t === "hook") return applyHook(tick, rel, body, origin);
+  if (body.t === "context") return applyContext(tick, rel, body);
   return false;
 }
 
@@ -567,14 +611,21 @@ function applyPlanner(tick: Tick, rel: string, body: Record<string, unknown>, or
     touchSession(tick, sessionId);
   }
   const preview = aged(tick.now, at) ? null : textPreview(body.reply);
+  // Keep the reconciled timing and context on the rebuilt row, so an identical record changes nothing.
+  // Reconciliation at the end of the tick corrects them when this revision moved or retimed the call.
+  const prior = loadCall(callId);
+  const work = workOf(tick, body.s);
+  if (prior?.ended_at != null) work.times.push(prior.ended_at);
+  work.times.push(at);
   const call: ModelCallRow = {
-    provider: "google", call_id: callId, session_id: sessionId, agent_id: sessionId, turn_id: null,
+    provider: "google", call_id: callId, session_id: sessionId, agent_id: sessionId, turn_id: prior?.turn_id ?? null,
     granularity: "call", request_count: null, model_usage: null, model: modelOf(body.model),
-    started_at: null, ended_at: at, latency_ms: null, latency_source: null,
+    started_at: prior?.started_at ?? null, ended_at: at, latency_ms: prior?.latency_ms ?? null,
+    latency_source: prior?.latency_source ?? null,
     input_tokens: tokens.input, output_tokens: tokens.output, cache_read_tokens: tokens.cache,
     cache_write_tokens: 0, cache_write_1h_tokens: null, reasoning_tokens: 0, usage_quality: tokens.quality,
     stop_reason: stopOf(body.status), skill: null, attribution_plugin: null, service_tier: null, speed: null,
-    context_tokens: null, context_window: null, preview,
+    context_tokens: null, context_window: prior?.context_window ?? null, preview,
     source_ref: JSON.stringify({ path: rel, offset: 0, line: 1 }),
     origin: columnOrigin("model_calls", "call_id", callId) === "live" ? "live" : origin,
     updated_at: stamped(tick.now, "model_calls", JSON.stringify(["google", callId])),
@@ -591,7 +642,7 @@ function applyPlanner(tick: Tick, rel: string, body: Record<string, unknown>, or
     const child = verifiedAntigravityChild(body.s, tool.name, tool.raw, tick.allow);
     const row: ToolStepRow = {
       provider: "google", step_id: stepId, session_id: sessionId, agent_id: sessionId, call_id: callId,
-      turn_id: null, tool_name: tool.name, mcp_server: mcpOf(tool.name), skill: null, child_agent_id: child,
+      turn_id: call.turn_id, tool_name: tool.name, mcp_server: mcpOf(tool.name), skill: null, child_agent_id: child,
       started_at: at, ended_at: null, duration_ms: null, duration_source: null, outcome: "unknown",
       exit_code: null, input_preview: aged(tick.now, at) ? null : inputPreview(tool.input), result_preview: null,
       input_bytes: tool.inputBytes, result_bytes: null, files_affected: null, source_ref: ref,
@@ -614,7 +665,7 @@ function applyPlanner(tick: Tick, rel: string, body: Record<string, unknown>, or
   return true;
 }
 
-function applyHook(tick: Tick, rel: string, body: Record<string, unknown>, origin: RowOrigin): boolean {
+function applyHook(tick: Tick, rel: string, body: Record<string, unknown>, origin: RowOrigin): Partial<HookState> | false {
   const match = /^calls\/hook\/([0-9a-f]{16})\/([0-9a-f]{16})\.jsonl$/.exec(rel);
   const started = whole(body.b);
   if (!match || body.s !== match[1] || body.id !== match[2] || started === null) return false;
@@ -638,7 +689,325 @@ function applyHook(tick: Tick, rel: string, body: Record<string, unknown>, origi
   } else if (origin === "live" && promote("turns", "turn_id", turnId, tick.now)) {
     touchSession(tick, sessionId);
   }
-  return true;
+  const prior = loadJson<Partial<HookState>>(rel);
+  const work = workOf(tick, match[1]);
+  work.hooks.add(match[2]);
+  if (typeof prior?.b === "number") work.spans.push([prior.b, typeof prior.c === "number" ? prior.c : prior.b]);
+  work.spans.push([started, open || ended === null ? started : ended]);
+  return {
+    id: match[2], s: match[1], model: hookModelOf(body.model), b: started,
+    c: open ? null : ended, d: open ? null : duration, disposition: prior?.disposition ?? "pending",
+    step: prior?.step ?? null,
+  };
+}
+
+function applyContext(tick: Tick, rel: string, body: Record<string, unknown>): Partial<ContextState> | false {
+  const match = /^calls\/context\/([0-9a-f]{16})\/([0-9]+)\.jsonl$/.exec(rel);
+  const at = whole(body.at);
+  const prev = body.prev == null ? null : whole(body.prev);
+  const input = whole(body.inputTokens);
+  const output = whole(body.outputTokens);
+  const cache = whole(body.cacheReadTokens);
+  const window = whole(body.windowSize);
+  if (!match || body.s !== match[1] || at === null || String(at) !== match[2]) return false;
+  if ((body.prev != null && (prev === null || prev >= at)) || input === null || output === null || cache === null) return false;
+  if (window === null || window <= 0) return false;
+  const prior = loadJson<Partial<ContextState>>(rel);
+  const work = workOf(tick, match[1]);
+  work.contexts.add(rel);
+  return {
+    s: match[1], at, prev, input, output, cache, window,
+    disposition: prior?.disposition ?? "pending", step: prior?.step ?? null,
+  };
+}
+
+function hookModelOf(value: unknown): string | null {
+  return typeof value === "string" && value.length > 0 && value.length <= 128 ? value : null;
+}
+
+function workOf(tick: Tick, s16: string): SessionWork {
+  let work = tick.work.get(s16);
+  if (!work) {
+    work = { hooks: new Set(), spans: [], times: [], contexts: new Set() };
+    tick.work.set(s16, work);
+  }
+  return work;
+}
+
+// ---------------------------------------------------------------------------
+// Reconciliation: hook bounds and statusline context, in either arrival order
+// ---------------------------------------------------------------------------
+
+interface CallLite {
+  call_id: string;
+  model: string;
+  at: number;
+  turn_id: string | null;
+}
+
+interface ContextCandidate extends CallLite {
+  latency_source: string | null;
+  turn_end: number | null;
+}
+
+interface Timing {
+  turnId: string;
+  started: number;
+  latency: number | null;
+}
+
+function loadCall(callId: string): ModelCallRow | null {
+  const row = getDb().prepare(
+    `SELECT ${recordProjections.model_calls} FROM model_calls WHERE machine_id = ? AND provider = 'google' AND call_id = ?`,
+  ).get(LOCAL_MACHINE_ID, callId) as ModelCallRow | undefined;
+  return row ?? null;
+}
+
+function loadSteps(callId: string): ToolStepRow[] {
+  return getDb().prepare(
+    `SELECT ${recordProjections.tool_steps} FROM tool_steps WHERE machine_id = ? AND provider = 'google' AND call_id = ? ORDER BY step_id`,
+  ).all(LOCAL_MACHINE_ID, callId) as ToolStepRow[];
+}
+
+function stepOf(callId: string): number {
+  return Number(callId.slice(callId.lastIndexOf(":") + 1));
+}
+
+function parseState<T>(text: string | null | undefined): T | null {
+  if (!text) return null;
+  try {
+    return plain(JSON.parse(text)) as T | null;
+  } catch {
+    return null;
+  }
+}
+
+/** Planner calls of one local session whose provider timestamp lies in [lo, hi]. */
+function callsWithin(sessionId: string, lo: number, hi: number): CallLite[] {
+  return getDb().prepare(
+    `SELECT call_id, model, ended_at AS at, turn_id FROM model_calls
+     WHERE machine_id = ? AND provider = 'google' AND session_id = ? AND granularity = 'call'
+       AND ended_at BETWEEN ? AND ? ORDER BY ended_at, call_id`,
+  ).all(LOCAL_MACHINE_ID, sessionId, lo, hi) as CallLite[];
+}
+
+/** Cursor states under one session folder, filtered in SQL on their JSON fields. */
+function statesUnder<T>(kind: "hook" | "context", s16: string, where: string, params: unknown[]): { path: string; state: T }[] {
+  const prefix = `calls/${kind}/${s16}/`;
+  const rows = getDb().prepare(
+    `SELECT file_path, state FROM file_ingest
+     WHERE provider = 'google' AND file_path >= ? AND file_path < ? AND json_valid(state) AND (${where})
+     ORDER BY file_path`,
+  ).all(prefix, `${prefix}~`, ...params) as { file_path: string; state: string }[];
+  const out: { path: string; state: T }[] = [];
+  for (const row of rows) {
+    const state = parseState<T>(row.state);
+    if (state) out.push({ path: row.file_path, state });
+  }
+  return out;
+}
+
+/** Completed hook observations of one session whose interval contains `t`. */
+function hooksContaining(s16: string, t: number): HookState[] {
+  return statesUnder<HookState>("hook", s16,
+    "json_extract(state, '$.b') <= ? AND json_extract(state, '$.c') >= ?", [t, t])
+    .map(item => item.state)
+    .filter(state => typeof state.id === "string" && typeof state.b === "number" && typeof state.c === "number");
+}
+
+/** Context observations of one session whose interval (prev, at] contains `t`. A first observation has no lower bound. */
+function contextsContaining(s16: string, t: number): { path: string; state: ContextState }[] {
+  return statesUnder<ContextState>("context", s16,
+    "json_extract(state, '$.at') >= ? AND (json_extract(state, '$.prev') IS NULL OR json_extract(state, '$.prev') < ?) AND json_extract(state, '$.window') IS NOT NULL",
+    [t, t]);
+}
+
+function hookRel(s16: string, hookId: string): string {
+  return `calls/hook/${s16}/${hookId}.jsonl`;
+}
+
+function saveState(rel: string, state: object, now: number): void {
+  const row = getFileIngest("google", rel);
+  if (!row) return;
+  upsertFileIngest({ ...row, state: JSON.stringify(state), last_seen_at: now });
+}
+
+/** Re-evaluates every overlap a tick touched. Hooks go first: a first context observation depends on them. */
+function reconcileTick(tick: Tick): void {
+  const sessions = [...tick.work.keys()].sort();
+  for (const s16 of sessions) {
+    const work = tick.work.get(s16)!;
+    const sessionId = `agy:${s16}`;
+    const times = new Set(work.times);
+    for (const [lo, hi] of work.spans) {
+      for (const call of callsWithin(sessionId, lo, hi)) times.add(call.at);
+    }
+    const hookIds = new Set(work.hooks);
+    for (const t of times) {
+      for (const hook of hooksContaining(s16, t)) hookIds.add(hook.id);
+    }
+    const contextTimes = new Set(times);
+    let changed = false;
+    for (const hookId of [...hookIds].sort()) {
+      const state = loadJson<Partial<HookState>>(hookRel(s16, hookId));
+      if (typeof state?.b === "number" && typeof state.c === "number") {
+        for (const call of callsWithin(sessionId, state.b, state.c)) contextTimes.add(call.at);
+      }
+      if (reconcileAntigravityInvocation(sessionId, hookId, tick.now)) changed = true;
+    }
+    const contexts = new Set(work.contexts);
+    for (const rel of work.contexts) {
+      const state = loadJson<ContextState>(rel);
+      if (state) for (const call of contextCandidates(sessionId, state)) contextTimes.add(call.at);
+    }
+    for (const t of contextTimes) {
+      for (const item of contextsContaining(s16, t)) contexts.add(item.path);
+    }
+    for (const rel of [...contexts].sort()) {
+      if (reconcileAntigravityContext(sessionId, rel, tick.now)) changed = true;
+    }
+    if (changed) touchSession(tick, sessionId);
+  }
+}
+
+/**
+ * Binds one completed, known-model invocation to the single planner call of the same local
+ * session and model whose timestamp lies in [b, c], when that call has no other such invocation.
+ * Otherwise any timing it held is withdrawn. Cursor, call and step patches share the ingest transaction.
+ */
+function reconcileAntigravityInvocation(sessionId: string, hookId: string, now: number): boolean {
+  const s16 = sessionId.slice("agy:".length);
+  const rel = hookRel(s16, hookId);
+  const state = loadJson<HookState>(rel);
+  if (!state || state.id !== hookId || typeof state.b !== "number") return false;
+  const turnId = `${sessionId}:inv:${hookId}`;
+  let disposition: Disposition = "unmatched";
+  let target: CallLite | null = null;
+  if (typeof state.c !== "number") {
+    disposition = "pending";
+  } else if (state.model !== null) {
+    const candidates = callsWithin(sessionId, state.b, state.c)
+      .filter(call => call.model === state.model && call.model !== "unknown");
+    if (candidates.length > 0) disposition = "ambiguous";
+    if (candidates.length === 1) {
+      const rivals = hooksContaining(s16, candidates[0].at).filter(hook => hook.model === state.model);
+      if (rivals.length === 1 && rivals[0].id === hookId) {
+        target = candidates[0];
+        disposition = "matched";
+      }
+    }
+  }
+  let changed = false;
+  const bound = getDb().prepare(
+    "SELECT call_id FROM model_calls WHERE machine_id = ? AND provider = 'google' AND session_id = ? AND turn_id = ?",
+  ).all(LOCAL_MACHINE_ID, sessionId, turnId) as { call_id: string }[];
+  for (const row of bound) {
+    if (row.call_id !== target?.call_id && setTiming(row.call_id, null, now)) changed = true;
+  }
+  if (target && setTiming(target.call_id, { turnId, started: state.b, latency: state.d }, now)) changed = true;
+  const step = target ? stepOf(target.call_id) : null;
+  if (state.disposition !== disposition || state.step !== step) saveState(rel, { ...state, disposition, step }, now);
+  return changed;
+}
+
+/** The planner keeps its own timestamp in ended_at. The measured hook end stays on the turn. */
+function setTiming(callId: string, timing: Timing | null, now: number): boolean {
+  const call = loadCall(callId);
+  if (!call) return false;
+  const next = {
+    turn_id: timing?.turnId ?? null,
+    started_at: timing?.started ?? null,
+    latency_ms: timing?.latency ?? null,
+    latency_source: timing ? "hook" as const : null,
+  };
+  let changed = false;
+  if (call.turn_id !== next.turn_id || call.started_at !== next.started_at
+    || call.latency_ms !== next.latency_ms || call.latency_source !== next.latency_source) {
+    changed = upsertModelCall({
+      ...call, ...next, updated_at: stamped(now, "model_calls", JSON.stringify(["google", callId])),
+    });
+  }
+  for (const step of loadSteps(callId)) {
+    if (step.turn_id === next.turn_id) continue;
+    const row = { ...step, turn_id: next.turn_id, updated_at: stamped(now, "tool_steps", JSON.stringify(["google", step.step_id])) };
+    if (upsertToolStep(row)) changed = true;
+  }
+  return changed;
+}
+
+/**
+ * Same-session calls with the observation's exact fresh/output/cache-read tuple in (prev, at].
+ * Model equality is not required: the statusline reports a display label, not the transcript id.
+ * A first observation (no prev) only admits a call bound to an invocation that ended by the observation.
+ */
+function contextCandidates(sessionId: string, state: ContextState): ContextCandidate[] {
+  if (typeof state.at !== "number" || typeof state.input !== "number" || typeof state.output !== "number"
+    || typeof state.cache !== "number") return [];
+  const rows = getDb().prepare(
+    `SELECT c.call_id, c.model, c.ended_at AS at, c.turn_id, c.latency_source, t.ended_at AS turn_end
+     FROM model_calls c
+     LEFT JOIN turns t ON t.machine_id = c.machine_id AND t.provider = c.provider AND t.turn_id = c.turn_id
+     WHERE c.machine_id = ? AND c.provider = 'google' AND c.session_id = ? AND c.granularity = 'call'
+       AND c.usage_quality = 'exact' AND c.input_tokens = ? AND c.output_tokens = ? AND c.cache_read_tokens = ?
+       AND c.ended_at <= ? AND c.ended_at > ?
+     ORDER BY c.ended_at, c.call_id`,
+  ).all(LOCAL_MACHINE_ID, sessionId, state.input, state.output, state.cache, state.at, state.prev ?? -1) as ContextCandidate[];
+  return state.prev == null ? rows.filter(row => firstObservable(row, state.at)) : rows;
+}
+
+function firstObservable(call: ContextCandidate, at: number): boolean {
+  return call.turn_id !== null && call.latency_source === "hook" && call.turn_end !== null && call.turn_end <= at;
+}
+
+function sameTuple(a: ContextState, b: ContextState): boolean {
+  return a.input === b.input && a.output === b.output && a.cache === b.cache;
+}
+
+/**
+ * Attributes one statusline observation's window to the single candidate call, when no other
+ * observation of the session also claims that call. A tie found later withdraws the window.
+ */
+function reconcileAntigravityContext(sessionId: string, rel: string, now: number): boolean {
+  const s16 = sessionId.slice("agy:".length);
+  const state = loadJson<ContextState>(rel);
+  if (!state || state.s !== s16 || typeof state.window !== "number") return false;
+  const candidates = contextCandidates(sessionId, state);
+  let disposition: Disposition = candidates.length > 0 ? "ambiguous" : "unmatched";
+  let target: ContextCandidate | null = null;
+  if (candidates.length === 1) {
+    const call = candidates[0];
+    const claims = contextsContaining(s16, call.at)
+      .filter(item => sameTuple(item.state, state) && (item.state.prev != null || firstObservable(call, item.state.at)));
+    if (claims.length === 1 && claims[0].path === rel) {
+      target = call;
+      disposition = "matched";
+    }
+  }
+  const release = new Set(candidates.map(call => call.call_id));
+  if (typeof state.step === "number") release.add(`${sessionId}:step:${state.step}`);
+  if (target) release.delete(target.call_id);
+  let changed = false;
+  for (const callId of release) {
+    if (!heldByOther(s16, rel, stepOf(callId)) && setWindow(callId, null, now)) changed = true;
+  }
+  if (target && setWindow(target.call_id, state.window, now)) changed = true;
+  const step = target ? stepOf(target.call_id) : null;
+  if (state.disposition !== disposition || state.step !== step) saveState(rel, { ...state, disposition, step }, now);
+  return changed;
+}
+
+function heldByOther(s16: string, rel: string, step: number): boolean {
+  return statesUnder<ContextState>("context", s16,
+    "json_extract(state, '$.disposition') = 'matched' AND json_extract(state, '$.step') = ? AND file_path != ?", [step, rel])
+    .length > 0;
+}
+
+function setWindow(callId: string, window: number | null, now: number): boolean {
+  const call = loadCall(callId);
+  if (!call || call.context_window === window) return false;
+  return upsertModelCall({
+    ...call, context_window: window, updated_at: stamped(now, "model_calls", JSON.stringify(["google", callId])),
+  });
 }
 
 function tokenFields(body: Record<string, unknown>): { input: number; output: number; cache: number; quality: "exact" | "none" } | null {
@@ -757,7 +1126,7 @@ function promote(table: "model_calls" | "tool_steps" | "turns", column: string, 
 
 function pendingNoticePaths(root: string): Set<string> {
   const pending = new Set<string>();
-  const pathInTail = /calls\/(?:planner\/[0-9a-f]{16}\/[0-9]+|hook\/[0-9a-f]{16}\/[0-9a-f]{16})\.jsonl/g;
+  const pathInTail = new RegExp(RECORD_NAME, "g");
   for (const journal of JOURNALS) {
     const abs = join(root, journal.path);
     const header = readHeader(abs);
@@ -803,7 +1172,7 @@ function readSuffix(abs: string, from: number, max: number): string {
 function walkRecords(tick: Tick): void {
   const pages = { left: ANTIGRAVITY_DIRECTORY_PAGE };
   const pending = pendingNoticePaths(tick.root);
-  for (const kind of ["planner", "hook"] as const) {
+  for (const kind of ["planner", "hook", "context"] as const) {
     if (pages.left <= 0 || tick.bytesLeft <= 0 || tick.entriesLeft <= 0) return;
     const cursorPath = `calls/${kind}`;
     let state = loadJson<WalkState>(cursorPath) ?? { after: null, done: false };
@@ -842,11 +1211,12 @@ function walkRecords(tick: Tick): void {
           continue;
         }
         const origin: RowOrigin = storedOrigin(rel, parseRecord(outcome.bytes)) === "live" ? "live" : "backfill";
-        if (!applyRecord(tick, rel, outcome.bytes, origin)) {
+        const extra = applyRecord(tick, rel, outcome.bytes, origin);
+        if (!extra) {
           rememberSkip(tick, rel, fingerprint);
           continue;
         }
-        rememberApplied(rel, fingerprint, tick.now, outcome.bytes.length);
+        rememberApplied(rel, fingerprint, tick.now, outcome.bytes.length, extra);
         tick.entriesLeft--;
       }
       if (stalled) {
