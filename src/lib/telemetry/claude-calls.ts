@@ -14,6 +14,72 @@
 import type { ModelCallRow, SourceRef, ToolStepRow, TurnRow } from "@/types";
 import { toPreview } from "@/lib/telemetry/redact";
 
+// ── Transcript nudge (Task 10) ──────────────────────────────────────────────
+// A Claude hook event carries `transcript_path` (a host path). The events route
+// registers it here so the watcher tails that file on its next 2 s tick instead
+// of waiting for the 60 s discovery scan. Only a main transcript inside the
+// projects dir is accepted; in Docker the host path is mapped onto the mount.
+import { homedir } from "os";
+import { join, relative, resolve } from "path";
+
+const MAX_NUDGE_PATH = 1024;
+const MAX_NUDGES = 256;
+const HOST_PROJECTS_MARK = "/.claude/projects/";
+const MAIN_TRANSCRIPT_RE = /^[^/]+\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\.jsonl$/i;
+
+// One registry per server process: a route bundle and instrumentation can load separate copies of this module.
+const nudgeKey = Symbol.for("llm-usage-tracker.claude-nudges");
+const nudgeGlobals = globalThis as typeof globalThis & Record<symbol, Set<string> | undefined>;
+const nudges = nudgeGlobals[nudgeKey] ??= new Set<string>();
+
+/** Claude Code's transcript root: CLAUDE_PROJECTS_DIR, else ~/.claude/projects (no existence check). */
+export function claudeProjectsRoot(): string {
+  return process.env.CLAUDE_PROJECTS_DIR || join(homedir(), ".claude", "projects");
+}
+
+/** The main transcript `hostPath` names, as a path under `projectsDir`; null for anything else. */
+export function resolveTranscriptPath(hostPath: unknown, projectsDir: string): string | null {
+  if (typeof hostPath !== "string" || hostPath === "" || hostPath.length > MAX_NUDGE_PATH || hostPath.includes("\0")) return null;
+  const root = resolve(projectsDir);
+  let rel: string;
+  if (hostPath.startsWith(root + "/")) rel = hostPath.slice(root.length + 1);
+  else {
+    const at = hostPath.lastIndexOf(HOST_PROJECTS_MARK);
+    if (at < 0) return null;
+    rel = hostPath.slice(at + HOST_PROJECTS_MARK.length);
+  }
+  const full = resolve(root, rel);
+  if (!full.startsWith(root + "/") || !MAIN_TRANSCRIPT_RE.test(relative(root, full))) return null;
+  return full;
+}
+
+/** The lower-cased session id of a main transcript path under claudeProjectsRoot(); null otherwise. */
+export function claudeTranscriptSession(hostPath: unknown): string | null {
+  const root = claudeProjectsRoot();
+  const full = resolveTranscriptPath(hostPath, root);
+  if (full === null) return null;
+  return MAIN_TRANSCRIPT_RE.exec(relative(resolve(root), full))?.[1].toLowerCase() ?? null;
+}
+
+/** Registers a hook's transcript path for the next watcher tick. Ignores anything that is not a main transcript; never throws. */
+export function nudgeClaudeTranscript(path: string): void {
+  try {
+    const full = resolveTranscriptPath(path, claudeProjectsRoot());
+    if (full === null) return;
+    nudges.delete(full);                    // a repeat moves to the newest end
+    nudges.add(full);
+    if (nudges.size > MAX_NUDGES) nudges.delete(nudges.values().next().value as string);
+  } catch { /* a nudge is only a hint: the discovery scan still finds the file */ }
+}
+
+/** Returns the registered transcript paths, oldest first, and clears the registry. */
+export function drainNudgedTranscripts(): string[] {
+  const out = [...nudges];
+  nudges.clear();
+  return out;
+}
+// ── end transcript nudge ────────────────────────────────────────────────────
+
 export interface ClaudeFileCtx {
   sessionId: string; agentId: string; relPath: string; sidechain: boolean;
   cutoverAt: number; previewSince: number; now: number;
