@@ -707,3 +707,46 @@ export function runLinker(nowMs: number): number {
     return written;
   }).immediate();
 }
+
+// One scheduler per process, including when instrumentation and another bundle load separate copies.
+const linkerKey = Symbol.for("llm-usage-tracker.linker");
+const linkerGlobals = globalThis as typeof globalThis & Record<symbol, (() => void) | undefined>;
+
+export function startLinker(opts?: {
+  intervalMs?: number;
+  firstDelayMs?: number;
+  run?: (nowMs: number) => number;
+}): () => void {
+  const existing = linkerGlobals[linkerKey];
+  if (existing) return existing;
+
+  const intervalMs = opts?.intervalMs ?? 60_000;
+  const firstDelayMs = opts?.firstDelayMs ?? 15_000;
+  const run = opts?.run ?? runLinker;
+  const tick = (): void => {
+    try {
+      run(Date.now());
+    } catch (error) {
+      console.error("[linker]", error);
+    }
+  };
+
+  let interval: ReturnType<typeof setInterval> | undefined;
+  let stopped = false;
+  const first = setTimeout(() => {
+    tick();
+    if (stopped) return;
+    interval = setInterval(tick, intervalMs);
+    interval.unref?.();
+  }, firstDelayMs);
+  first.unref?.();
+  const stop = (): void => {
+    if (stopped) return;
+    stopped = true;
+    clearTimeout(first);
+    if (interval) clearInterval(interval);
+    if (linkerGlobals[linkerKey] === stop) delete linkerGlobals[linkerKey];
+  };
+  linkerGlobals[linkerKey] = stop;
+  return stop;
+}

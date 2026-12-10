@@ -47,6 +47,7 @@ afterEach(() => {
   vi.doUnmock("@/lib/providers/codex-watcher");
   vi.doUnmock("@/lib/providers/claude-watcher");
   vi.doUnmock("@/lib/telemetry/grok-watcher");
+  vi.doUnmock("@/lib/telemetry/linker");
   vi.doUnmock("@/lib/sync/forwarder");
   vi.unstubAllEnvs();
   vi.useRealTimers();
@@ -64,6 +65,9 @@ function stopStartupTimers(): void {
   if (watcher?.callsTimer) clearInterval(watcher.callsTimer);
   if (watcher?.quotaTimer) clearInterval(watcher.quotaTimer);
   delete globals[Symbol.for("llm-usage-tracker.antigravity-watcher")];
+  const linker = globals[Symbol.for("llm-usage-tracker.linker")];
+  if (typeof linker === "function") (linker as () => void)();
+  delete globals[Symbol.for("llm-usage-tracker.linker")];
 }
 
 function stubStartup(): void {
@@ -71,6 +75,7 @@ function stubStartup(): void {
   vi.doMock("@/lib/providers/codex-watcher", () => ({ startCodexWatcher: () => undefined }));
   vi.doMock("@/lib/providers/claude-watcher", () => ({ startClaudeUsageWatcher: () => undefined }));
   vi.doMock("@/lib/telemetry/grok-watcher", () => ({ startGrokTelemetryWatcher: () => undefined }));
+  vi.doMock("@/lib/telemetry/linker", () => ({ startLinker: () => () => undefined }));
   vi.doMock("@/lib/sync/forwarder", () => ({ startForwarder: () => undefined }));
 }
 
