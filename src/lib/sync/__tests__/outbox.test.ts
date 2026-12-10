@@ -216,7 +216,10 @@ describe("collector outbox", () => {
     expect(visible.more).toBe(false);
   });
 
-  it("expires live and historical previews at read time using one page cutoff", () => {
+  it("expires live and historical previews at read time using one page cutoff", ({ onTestFinished }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    onTestFinished(() => { vi.useRealTimers(); });
+    vi.setSystemTime(100);
     const now = 30 * 86_400_000 + 100;
     for (const origin of ["live", "backfill"] as const) {
       store.upsertModelCall(call({ origin, call_id: origin, ended_at: 100, preview: "reply" }));
