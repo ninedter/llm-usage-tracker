@@ -184,17 +184,18 @@ export function recordQuotaSample(
 ): boolean {
   const db = getDb();
   return db.transaction(() => {
-    const latest = prepare(db, `
+    const predecessor = prepare(db, `
       SELECT used_percent, resets_at, observed_at FROM quota_samples
       WHERE provider = @provider AND account_key = @account_key AND window_key = @window_key
+        AND observed_at <= @observed_at
       ORDER BY observed_at DESC, machine_id ASC LIMIT 1
     `).get(s) as Pick<QuotaSampleRow, "used_percent" | "resets_at" | "observed_at"> | undefined;
 
     let source = s.source;
-    if (latest && latest.used_percent === s.used_percent && resetMinute(latest.resets_at) === resetMinute(s.resets_at)) {
+    if (predecessor && predecessor.used_percent === s.used_percent && resetMinute(predecessor.resets_at) === resetMinute(s.resets_at)) {
       const heartbeatMs = opts?.heartbeatMs;
       const isHeartbeat = s.source === "poll" && (s.provider === "anthropic" || s.provider === "openai") &&
-        heartbeatMs !== undefined && s.observed_at - latest.observed_at > heartbeatMs;
+        heartbeatMs !== undefined && s.observed_at - predecessor.observed_at > heartbeatMs;
       if (!isHeartbeat) return false;
       source = "heartbeat";
     }
