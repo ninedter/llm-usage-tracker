@@ -132,22 +132,61 @@ type Take = "advance" | "stall";
 
 /**
  * The production allowlist is empty, so this returns null and no child edge is written.
- * A test injects the mapping. The allowed field must be a 16-hex id other than the parent,
- * and no other property may carry a different 16-hex id.
+ * A test injects the mapping. The allowed field is either a 16-hex property or
+ * `child: {field, id}` naming that exact path. The id must be a different 16-hex
+ * agent, and no other property may carry a different 16-hex id.
  */
 export function verifiedAntigravityChild(
-  parent16: string, toolName: string, evidence: object, allowlist: readonly ChildAllowRule[] = [],
+  parent16: string, toolName: string, evidence: unknown, allowlist: readonly ChildAllowRule[] = [],
 ): string | null {
-  const rule = allowlist.find(item => item.tool === toolName);
-  if (!rule) return null;
-  const record = evidence as Record<string, unknown>;
-  const value = record[rule.field];
-  if (typeof value !== "string" || !HEX16.test(value) || value === parent16) return null;
-  for (const [key, other] of Object.entries(record)) {
-    if (key === rule.field) continue;
-    if (typeof other === "string" && HEX16.test(other) && other !== value) return null;
+  const record = plain(evidence);
+  if (!record || !HEX16.test(parent16)) return null;
+  const rules = allowlist.filter(item => item.tool === toolName);
+  if (rules.length === 0) return null;
+  let id: string | null = null;
+  const matched = new Set<string>();
+  for (const rule of rules) {
+    const candidate = childIdFor(record, rule.field);
+    if (candidate === "conflict") return null;
+    if (!candidate) continue;
+    if (id && id !== candidate) return null;
+    id = candidate;
+    matched.add(rule.field);
   }
-  return `agy:${value}`;
+  if (!id || id === parent16) return null;
+  if (conflictingChildHex(record, id, matched)) return null;
+  return `agy:${id}`;
+}
+
+function childIdFor(record: Record<string, unknown>, field: string): string | null | "conflict" {
+  const direct = hex16(record[field]);
+  const envelope = plain(record.child);
+  const wrapped = envelope && envelope.field === field ? hex16(envelope.id) : null;
+  if (direct && wrapped && direct !== wrapped) return "conflict";
+  return direct ?? wrapped;
+}
+
+function conflictingChildHex(record: Record<string, unknown>, id: string, matched: ReadonlySet<string>): boolean {
+  for (const [key, value] of Object.entries(record)) {
+    if (matched.has(key)) continue;
+    const envelope = key === "child" ? plain(value) : null;
+    if (envelope) {
+      const carrier = matched.has(String(envelope.field)) && hex16(envelope.id) === id;
+      for (const [inner, innerValue] of Object.entries(envelope)) {
+        if (inner === "field" || (carrier && inner === "id")) continue;
+        const other = hex16(innerValue);
+        if (other && other !== id) return true;
+      }
+      continue;
+    }
+    const other = hex16(value);
+    if (other && other !== id) return true;
+  }
+  return false;
+}
+
+function hex16(value: unknown): string | null {
+  return typeof value === "string" && HEX16.test(value) ? value : null;
 }
 
 /** Task 8 owns the session projection. Calling the hook from ingest keeps that work in this transaction. */
@@ -161,6 +200,12 @@ export const antigravitySessionRefresh = {
   run(sessionId: string, now: number): void {
     refreshAntigravitySession(sessionId, now);
   },
+};
+
+/** Test seam. Counts retry lookups and link writes. An idle tick does neither. */
+export const antigravityNativeRetry = {
+  queries: 0,
+  links: 0,
 };
 
 export function ingestAntigravityCalls(
@@ -197,6 +242,7 @@ export function ingestAntigravityCalls(
       Math.min(tick.entriesLeft, histEntries + Math.max(0, liveEntries - liveUsed.entries)));
     walkRecords(tick);
     reconcileTick(tick);
+    retryNativeEdges(tick.sessions);
     finish(opts.now, tick.sessions);
     return {
       calls: tick.calls, steps: tick.steps, turns: tick.turns, skipped: tick.skipped, bytes: tick.bytesRead,
@@ -655,14 +701,90 @@ function applyPlanner(tick: Tick, rel: string, body: Record<string, unknown>, or
     } else if (origin === "live" && promote("tool_steps", "step_id", stepId, tick.now)) {
       touchSession(tick, sessionId);
     }
-    if (child) {
-      setAgentLink(child, {
-        launch_method: "native_subagent", link_quality: "exact",
-        link_parent_session_id: sessionId, link_parent_agent_id: sessionId,
-      });
-    }
+    if (child) linkNativeChild(child, sessionId);
   }
   return true;
+}
+
+/** Persist the exact native edge once the child agent row exists. A later tick retries. */
+function linkNativeChild(childId: string, parentId: string): void {
+  if (childId === parentId) return;
+  setAgentLink(childId, {
+    launch_method: "native_subagent", link_quality: "exact",
+    link_parent_session_id: parentId, link_parent_agent_id: parentId,
+  });
+}
+
+interface PendingChild {
+  child: string;
+  parent: string;
+  agent_id: string | null;
+  launch_method: string | null;
+  link_quality: string | null;
+  link_parent_session_id: string | null;
+  link_parent_agent_id: string | null;
+}
+
+/**
+ * Steps record a verified child before that agent row exists. A later tick retries
+ * only for sessions it touched: the parent step's session, or the child session
+ * when that side arrives. Children that already have this exact native edge are
+ * skipped in SQL. Disagreeing parents, or an exact native link to a different
+ * parent, are left alone.
+ */
+function retryNativeEdges(touched: ReadonlySet<string>): void {
+  if (touched.size === 0) return;
+  const ids = [...touched];
+  const marks = ids.map(() => "?").join(", ");
+  antigravityNativeRetry.queries++;
+  const db = getDb();
+  const pending = db.prepare(`
+    SELECT step.child_agent_id AS child, step.session_id AS parent,
+      agent.id AS agent_id,
+      agent.launch_method AS launch_method, agent.link_quality AS link_quality,
+      agent.link_parent_session_id AS link_parent_session_id,
+      agent.link_parent_agent_id AS link_parent_agent_id
+    FROM tool_steps AS step
+    LEFT JOIN agents AS agent
+      ON agent.machine_id = step.machine_id AND agent.id = step.child_agent_id
+    WHERE step.machine_id = ?
+      AND step.provider = 'google'
+      AND step.child_agent_id IS NOT NULL
+      AND (step.session_id IN (${marks}) OR step.child_agent_id IN (${marks}))
+      AND (
+        agent.id IS NULL
+        OR agent.launch_method IS NOT 'native_subagent'
+        OR agent.link_quality IS NOT 'exact'
+        OR agent.link_parent_session_id IS NOT step.session_id
+        OR agent.link_parent_agent_id IS NOT step.session_id
+      )
+  `).all(LOCAL_MACHINE_ID, ...ids, ...ids) as PendingChild[];
+  const children = [...new Set(pending.map(row => row.child))].filter(id => id.startsWith("agy:"));
+  if (children.length === 0) return;
+  const childMarks = children.map(() => "?").join(", ");
+  const claimed = db.prepare(`
+    SELECT child_agent_id AS child, session_id AS parent
+    FROM tool_steps
+    WHERE machine_id = ? AND provider = 'google' AND child_agent_id IN (${childMarks})
+  `).all(LOCAL_MACHINE_ID, ...children) as { child: string; parent: string }[];
+  const parents = new Map<string, string | null>();
+  for (const row of claimed) {
+    if (row.child === row.parent) continue;
+    const previous = parents.get(row.child);
+    if (previous === undefined) parents.set(row.child, row.parent);
+    else if (previous !== row.parent) parents.set(row.child, null);
+  }
+  const byChild = new Map(pending.map(row => [row.child, row]));
+  for (const [child, parent] of parents) {
+    if (!parent) continue;
+    const row = byChild.get(child);
+    if (!row?.agent_id) continue;
+    const otherExact = row.link_quality === "exact" && row.launch_method === "native_subagent"
+      && (row.link_parent_session_id !== parent || row.link_parent_agent_id !== parent);
+    if (otherExact) continue;
+    antigravityNativeRetry.links++;
+    linkNativeChild(child, parent);
+  }
 }
 
 function applyHook(tick: Tick, rel: string, body: Record<string, unknown>, origin: RowOrigin): Partial<HookState> | false {

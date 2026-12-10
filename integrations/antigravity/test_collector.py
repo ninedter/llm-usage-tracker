@@ -1598,5 +1598,93 @@ class CallScan(TempDirs):
         self.assertIsNone(expired["reply"])
 
 
+class ChildEvidence(unittest.TestCase):
+    """Native child links need a verified field. UUID-shaped args are not that evidence."""
+
+    PARENT_UUID = "11111111-1111-4111-8111-111111111111"
+    REFERENCE_UUID = "22222222-2222-4222-8222-222222222222"
+    CHILD_UUID = "33333333-3333-4333-8333-333333333333"
+    T = int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp() * 1000)
+    PATH = "spawn.conversationId"
+
+    def _args(self, child=None):
+        return {
+            "conversationId": self.PARENT_UUID,
+            "referenceConversationId": self.REFERENCE_UUID,
+            "spawn": {"conversationId": self.CHILD_UUID if child is None else child},
+        }
+
+    def test_unverified_args_emit_no_child_and_generic_is_not_a_result(self):
+        row = dict(
+            type="PLANNER_RESPONSE",
+            step_index=7,
+            created_at="2026-12-10T00:00:00Z",
+            model="model-a",
+            status="DONE",
+            input_tokens=1,
+            output_tokens=1,
+            cache_read_tokens=0,
+            content="synthetic-reply",
+            tool_calls=[{
+                "name": "invoke_subagent",
+                "args": self._args(),
+                "result": "UNVERIFIED_INLINE_RESULT",
+            }],
+        )
+        projected = collector.planner_record(row, "a" * 16, self.T)
+        self.assertIsNotNone(projected)
+        tool = projected["tools"][0]
+        self.assertEqual(tool["name"], "invoke_subagent")
+        self.assertEqual(tool["i"], 0)
+        self.assertNotIn("child", tool)
+        self.assertIsNone(tool["result"])
+        self.assertIsNone(tool["resultBytes"])
+        serialized = json.dumps(projected, ensure_ascii=False)
+        self.assertNotIn("UNVERIFIED_INLINE_RESULT", serialized)
+        generic = {
+            "type": "GENERIC",
+            "content": "GENERIC_TOOL_OUTPUT",
+            "error": "GENERIC_ERROR_TEXT",
+            "media": [{"mime_type": "text/plain", "data": "GENERIC_MEDIA"}],
+        }
+        self.assertIsNone(collector.planner_record(generic, "a" * 16, self.T))
+        self.assertIsNone(projected["tools"][0]["result"])
+        self.assertEqual(collector.VERIFIED_CHILD_FIELDS, ())
+
+    def test_injected_mapping_emits_one_hmac_and_rejects_the_rest(self):
+        hook = collector.invocation_hook()
+        salt = "ab" * 32
+        parent16 = hook.session_id(salt, self.PARENT_UUID)
+        child16 = hook.session_id(salt, self.CHILD_UUID)
+        self.assertNotEqual(parent16, child16)
+        mapping = (("synthetic-schema-0", "invoke_subagent", self.PATH),)
+
+        def identify(value):
+            return hook.session_id(salt, value)
+
+        emitted = collector.project_child_evidence(
+            "invoke_subagent", self._args(), parent16, mappings=mapping, identify=identify,
+        )
+        self.assertEqual(emitted, {"field": self.PATH, "id": child16})
+        self.assertIsNone(collector.project_child_evidence(
+            "read_file", self._args(), parent16, mappings=mapping, identify=identify,
+        ))
+        self.assertIsNone(collector.project_child_evidence(
+            "invoke_subagent",
+            {"referenceConversationId": self.REFERENCE_UUID},
+            parent16, mappings=mapping, identify=identify,
+        ))
+        self.assertIsNone(collector.project_child_evidence(
+            "invoke_subagent", self._args(self.PARENT_UUID), parent16, mappings=mapping, identify=identify,
+        ))
+        conflict = mapping + (("synthetic-schema-0", "invoke_subagent", "referenceConversationId"),)
+        self.assertIsNone(collector.project_child_evidence(
+            "invoke_subagent", self._args(), parent16, mappings=conflict, identify=identify,
+        ))
+        self.assertIsNone(collector.project_child_evidence(
+            "invoke_subagent", self._args(), parent16, identify=identify,
+        ))
+
+
 if __name__ == "__main__":
     unittest.main()

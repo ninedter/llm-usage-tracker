@@ -188,6 +188,7 @@ export function migrateTelemetryStorage(d: Database.Database): void {
       CREATE INDEX IF NOT EXISTS idx_model_calls_agent_id ON model_calls(agent_id);
       CREATE INDEX IF NOT EXISTS idx_tool_steps_machine_session ON tool_steps(machine_id, session_id);
       CREATE INDEX IF NOT EXISTS idx_tool_steps_call_id ON tool_steps(call_id);
+      CREATE INDEX IF NOT EXISTS idx_tool_steps_child ON tool_steps(machine_id, child_agent_id) WHERE child_agent_id IS NOT NULL;
       CREATE INDEX IF NOT EXISTS idx_turns_machine_session ON turns(machine_id, session_id);
       CREATE INDEX IF NOT EXISTS idx_quota_samples_series ON quota_samples(provider, account_key, window_key, observed_at);
     `);

@@ -651,6 +651,78 @@ def _get_hook_masker() -> Optional[Any]:
     return module
 
 
+# Verified invoke_subagent child-conversation fields. Empty until a CLI or schema
+# version, the exact nested path inside tool args, and evidence that the value is
+# the resulting child conversation are recorded together. A UUID-shaped argument
+# is not that evidence. Each entry is (version, tool, dotted path). Production
+# writes no native edge (contract known gap).
+VERIFIED_CHILD_FIELDS: Tuple[Tuple[str, str, str], ...] = ()
+
+
+def _at_path(value: object, path: str) -> object:
+    current = value
+    for part in path.split("."):
+        if not isinstance(current, dict) or part not in current:
+            return None
+        current = current[part]
+    return current
+
+
+def _identify_child(conversation: str) -> Optional[str]:
+    """HMAC a conversation the way the hook ids a session. None when that cannot be done."""
+    try:
+        hook = invocation_hook()
+        return hook.session_id(invocation_salt(), conversation)
+    except (ConfigError, OSError, ValueError, TypeError, sqlite3.Error):
+        return None
+
+
+def project_child_evidence(
+    tool_name: str,
+    args: object,
+    parent16: str,
+    *,
+    mappings: Optional[Tuple[Tuple[str, str, str], ...]] = None,
+    identify: Optional[Any] = None,
+) -> Optional[Dict[str, str]]:
+    """Return ``{field, id}`` only for a verified ``invoke_subagent`` child.
+
+    ``id`` is the hook's 16-hex session HMAC of the child conversation. The
+    production mapping table is empty, so a UUID-shaped argument emits nothing.
+    ``mappings`` and ``identify`` exist so a test can pin one synthetic path.
+    """
+    if tool_name != "invoke_subagent":
+        return None
+    if not isinstance(parent16, str) or HEX16_RE.fullmatch(parent16) is None:
+        return None
+    rules = VERIFIED_CHILD_FIELDS if mappings is None else mappings
+    if not rules:
+        return None
+    identify_fn = _identify_child if identify is None else identify
+    found: List[Tuple[str, str]] = []
+    for version, tool, path in rules:
+        if tool != tool_name or not isinstance(version, str) or version == "":
+            continue
+        if not isinstance(path, str) or path == "" or any(part == "" for part in path.split(".")):
+            continue
+        raw = _at_path(args, path)
+        if not isinstance(raw, str) or raw == "" or raw.strip() != raw:
+            continue
+        try:
+            child_id = identify_fn(raw)
+        except (ConfigError, OSError, ValueError, TypeError, sqlite3.Error):
+            return None
+        if not isinstance(child_id, str) or HEX16_RE.fullmatch(child_id) is None:
+            continue
+        found.append((path, child_id))
+    if len({child_id for _, child_id in found}) != 1:
+        return None
+    path, child_id = found[0]
+    if child_id == parent16:
+        return None
+    return {"field": path, "id": child_id}
+
+
 def _project_tool_args(args: object, masker: Optional[Any], allow_preview: bool) -> Tuple[Optional[str], Optional[int]]:
     if args is None:
         return None, None
@@ -767,14 +839,20 @@ def planner_record(row: object, s16: str, now_ms: int) -> Optional[Dict[str, Any
                     _reject("invalid_tool")
                     continue
                 input_preview, input_bytes = _project_tool_args(item.get("args"), masker, allow_preview)
-                tools.append({
+                projected_tool: Dict[str, Any] = {
                     "i": index,
                     "name": tool_name,
                     "input": input_preview,
                     "inputBytes": input_bytes,
                     "result": None,
                     "resultBytes": None,
-                })
+                }
+                # Inline result text and a following GENERIC row are not a join.
+                # A child link is added only when project_child_evidence accepts it.
+                child = project_child_evidence(tool_name, item.get("args"), s16)
+                if child is not None:
+                    projected_tool["child"] = child
+                tools.append(projected_tool)
 
     return {
         "v": SCHEMA_VERSION,

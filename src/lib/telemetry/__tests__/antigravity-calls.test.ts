@@ -364,6 +364,196 @@ describe("Antigravity call ingestion", () => {
     ingest.ingestAntigravityCalls({ now: T }, allow);
     expect(db.prepare("SELECT COUNT(*) AS n FROM agents WHERE launch_method = 'native_subagent'").get()).toEqual({ n: 1 });
     expect(ingest.verifiedAntigravityChild(PARENT, "invoke_subagent", { child: CHILD })).toBeNull();
+    expect(ingest.verifiedAntigravityChild(session, "invoke_subagent", {
+      child: { field: "spawn.conversationId", id: CHILD, referenceConversationId: REFERENCE },
+    }, [{ tool: "invoke_subagent", field: "spawn.conversationId" }])).toBeNull();
+    expect(ingest.verifiedAntigravityChild(session, "invoke_subagent", {
+      child: { field: "spawn.conversationId", id: CHILD },
+    }, [{ tool: "invoke_subagent", field: "spawn.conversationId" }])).toBe(`agy:${CHILD}`);
+  });
+
+  it("rejects unverified native link evidence", () => {
+    for (const evidence of [
+      { child: "c".repeat(16) },
+      { field: "conversationId", value: "c".repeat(16) },
+      { field: "referenceConversationId", value: "b".repeat(16) },
+    ]) {
+      expect(ingest.verifiedAntigravityChild("a".repeat(16), "invoke_subagent", evidence)).toBeNull();
+    }
+
+    const parentUuid = "11111111-1111-4111-8111-111111111111";
+    const referenceUuid = "22222222-2222-4222-8222-222222222222";
+    const childUuid = "33333333-3333-4333-8333-333333333333";
+    const gemini = mkdtempSync(join(tmpdir(), "agy-child-gemini-"));
+    const state = mkdtempSync(join(tmpdir(), "agy-child-state-"));
+    const script = `
+import datetime, json, os, sys
+from pathlib import Path
+root = Path(${JSON.stringify(repoRoot)})
+sys.path.insert(0, str(root))
+os.chdir(root)
+import importlib.util
+spec = importlib.util.spec_from_file_location("collector", root / "integrations/antigravity/collector.py")
+collector = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(collector)
+gemini = Path(os.environ["ANTIGRAVITY_GEMINI_DIR"])
+conversation = "synthetic-parent-conv"
+transcript = gemini / "antigravity-cli" / "brain" / conversation / ".system_generated" / "logs" / "transcript_full.jsonl"
+transcript.parent.mkdir(parents=True)
+parent = ${JSON.stringify(parentUuid)}
+reference = ${JSON.stringify(referenceUuid)}
+child = ${JSON.stringify(childUuid)}
+row = {
+  "type": "PLANNER_RESPONSE", "step_index": 7, "created_at": "2026-12-10T00:00:00Z",
+  "model": "model-a", "status": "DONE", "input_tokens": 1, "output_tokens": 1, "cache_read_tokens": 0,
+  "content": "synthetic-reply",
+  "tool_calls": [{
+    "name": "invoke_subagent",
+    "args": {"conversationId": parent, "referenceConversationId": reference, "spawn": {"conversationId": child}},
+    "result": "UNVERIFIED_INLINE_RESULT",
+  }],
+}
+generic = {"type": "GENERIC", "content": "GENERIC_TOOL_OUTPUT", "error": "GENERIC_ERROR_TEXT"}
+transcript.write_bytes((json.dumps(row, separators=(",", ":")) + "\\n" + json.dumps(generic) + "\\n").encode())
+instant = datetime.datetime(2026, 12, 11, 12, 0, tzinfo=datetime.timezone.utc).timestamp()
+summary = collector.write_calls(now=instant)
+published = Path(os.environ["ANTIGRAVITY_USAGE_DIR"])
+files = sorted((published / "calls" / "planner").glob("*/*.jsonl"))
+if summary["written"] != 1 or len(files) != 1:
+    raise SystemExit("host projection wrote %s files, summary %s" % (len(files), summary))
+record = json.loads(files[0].read_text())
+tool = record["tools"][0]
+if "child" in tool or tool["result"] is not None or tool["resultBytes"] is not None:
+    raise SystemExit("host projection emitted child evidence or a positional result")
+raw = files[0].read_bytes()
+for forbidden in (b"UNVERIFIED_INLINE_RESULT", b"GENERIC_TOOL_OUTPUT", b"GENERIC_ERROR_TEXT"):
+    if forbidden in raw:
+        raise SystemExit("forbidden text reached the export")
+print(json.dumps({"s": record["s"], "name": tool["name"], "i": tool["i"]}))
+`;
+    const projected = spawnSync("python3", ["-c", script], {
+      cwd: repoRoot,
+      env: {
+        ...process.env,
+        PYTHONDONTWRITEBYTECODE: "1",
+        ANTIGRAVITY_USAGE_DIR: usageDir,
+        ANTIGRAVITY_STATE_DIR: state,
+        ANTIGRAVITY_GEMINI_DIR: gemini,
+      },
+      encoding: "utf8",
+      timeout: 60_000,
+    });
+    expect(projected.status, projected.stderr).toBe(0);
+    const host = JSON.parse(projected.stdout) as { s: string; name: string; i: number };
+    vi.setSystemTime(T);
+    expect(ingest.ingestAntigravityCalls({ now: T }).steps).toBeGreaterThan(0);
+    const hostStep = store.listSessionSteps(`agy:${host.s}`).find(row => row.tool_name === "invoke_subagent");
+    expect(hostStep).toMatchObject({
+      tool_name: "invoke_subagent", child_agent_id: null, result_preview: null, result_bytes: null, updated_at: T,
+    });
+
+    const session = "e".repeat(16);
+    const wirePath = `calls/planner/${session}/7.jsonl`;
+    const wireTools = [
+      { i: 0, name: "invoke_subagent", input: null, inputBytes: null, result: "POSITIONAL_RESULT", resultBytes: 17, child: "c".repeat(16) },
+      { i: 1, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, field: "conversationId", value: "c".repeat(16) },
+      { i: 2, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, field: "referenceConversationId", value: "b".repeat(16) },
+      { i: 3, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null, child: { field: "spawn.conversationId", id: "c".repeat(16) } },
+    ];
+    publish(wirePath, planner(7, session, { s: session, tools: wireTools, origin: "live" }), "planner-live.index");
+    vi.setSystemTime(T);
+    ingest.ingestAntigravityCalls({ now: T });
+    const storedSteps = store.listSessionSteps(`agy:${session}`);
+    expect(storedSteps).toHaveLength(4);
+    for (const storedStep of storedSteps) {
+      expect(storedStep.child_agent_id).toBeNull();
+      expect(storedStep.result_preview).toBeNull();
+      expect(storedStep.result_bytes).toBeNull();
+      expect(storedStep.tool_name).toBe("invoke_subagent");
+      expect(storedStep.updated_at).toBe(T);
+    }
+    const nativeEdges = db.prepare("SELECT id FROM agents WHERE launch_method = 'native_subagent'").all();
+    expect(nativeEdges).toHaveLength(0);
+  });
+
+  it("retries the native edge after the child agent arrives", async () => {
+    const { createAgent } = await import("@/lib/db");
+    const childId = `agy:${CHILD}`;
+    const session = "d".repeat(16);
+    const path = `calls/planner/${session}/1.jsonl`;
+    const tools = [{
+      i: 0, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null,
+      child: { field: "spawn.conversationId", id: CHILD },
+    }];
+    const bytes = writeJsonLine(path, planner(1, session, { s: session, tools, origin: "live" }));
+    writeJournal("planner-live.index", [notice(path, bytes)]);
+    const allow = [{ tool: "invoke_subagent", field: "spawn.conversationId" }];
+    vi.setSystemTime(T);
+    ingest.ingestAntigravityCalls({ now: T }, allow);
+    expect(store.listSessionSteps(`agy:${session}`)[0]).toMatchObject({ child_agent_id: childId, updated_at: T });
+    expect(db.prepare("SELECT id FROM agents WHERE id = ?").get(childId)).toBeUndefined();
+    vi.setSystemTime(T);
+    createAgent({
+      id: childId, session_id: childId, parent_agent_id: null, type: "main", subagent_type: null,
+      description: "child", status: "idle", current_tool: null, started_at: T, ended_at: null, metadata: null,
+    });
+    publish(`calls/planner/${CHILD}/1.jsonl`, planner(1, CHILD, {
+      tools: [{ i: 0, name: "read_file", input: null, inputBytes: null, result: null, resultBytes: null }],
+    }), "planner-live.index");
+    vi.setSystemTime(T);
+    ingest.ingestAntigravityCalls({ now: T }, []);
+    expect(db.prepare(
+      "SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id FROM agents WHERE id = ?",
+    ).get(childId)).toEqual({
+      launch_method: "native_subagent", link_quality: "exact",
+      link_parent_session_id: `agy:${session}`, link_parent_agent_id: `agy:${session}`,
+    });
+    ingest.ingestAntigravityCalls({ now: T }, allow);
+    expect(db.prepare("SELECT COUNT(*) AS n FROM agents WHERE launch_method = 'native_subagent'").get()).toEqual({ n: 1 });
+  });
+
+  it("skips native retry on an idle tick and does not relink an exact edge", async () => {
+    const { createAgent } = await import("@/lib/db");
+    const childId = `agy:${CHILD}`;
+    const session = "7".repeat(16);
+    vi.setSystemTime(T);
+    createAgent({
+      id: childId, session_id: childId, parent_agent_id: null, type: "main", subagent_type: null,
+      description: "child", status: "idle", current_tool: null, started_at: T, ended_at: null, metadata: null,
+    });
+    const tools = [{
+      i: 0, name: "invoke_subagent", input: null, inputBytes: null, result: null, resultBytes: null,
+      child: { field: "spawn.conversationId", id: CHILD },
+    }];
+    publish(`calls/planner/${session}/1.jsonl`, planner(1, session, { s: session, tools }), "planner-live.index");
+    const allow = [{ tool: "invoke_subagent", field: "spawn.conversationId" }];
+    vi.setSystemTime(T);
+    ingest.ingestAntigravityCalls({ now: T }, allow);
+    const edge = {
+      launch_method: "native_subagent", link_quality: "exact",
+      link_parent_session_id: `agy:${session}`, link_parent_agent_id: `agy:${session}`,
+    };
+    expect(db.prepare(
+      "SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id FROM agents WHERE id = ?",
+    ).get(childId)).toEqual(edge);
+
+    const queries = ingest.antigravityNativeRetry.queries;
+    const links = ingest.antigravityNativeRetry.links;
+    vi.setSystemTime(T);
+    ingest.ingestAntigravityCalls({ now: T });
+    expect(ingest.antigravityNativeRetry.queries).toBe(queries);
+    expect(ingest.antigravityNativeRetry.links).toBe(links);
+
+    publish(`calls/planner/${session}/2.jsonl`, planner(2, session, {
+      tools: [{ i: 0, name: "read_file", input: null, inputBytes: null, result: null, resultBytes: null }],
+    }), "planner-live.index");
+    vi.setSystemTime(T + 1);
+    ingest.ingestAntigravityCalls({ now: T + 1 });
+    expect(ingest.antigravityNativeRetry.queries).toBe(queries + 1);
+    expect(ingest.antigravityNativeRetry.links).toBe(links);
+    expect(db.prepare(
+      "SELECT launch_method, link_quality, link_parent_session_id, link_parent_agent_id FROM agents WHERE id = ?",
+    ).get(childId)).toEqual(edge);
   });
 
   it("drops surplus tool steps and restamps a returning id above its tombstone", () => {
