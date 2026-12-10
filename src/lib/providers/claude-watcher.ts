@@ -1,32 +1,39 @@
-import { existsSync, readdirSync, readFileSync, statSync } from "fs";
-import { homedir } from "os";
-import { basename, join } from "path";
-import { createSession, getCodexIngest, getSession, upsertCodexIngest, upsertTokenUsage } from "@/lib/db";
-import { LOCAL_MACHINE_ID } from "@/lib/machine";
-import { aggregateGroupUsage, parseClaudeTranscript, type TranscriptScan } from "@/lib/providers/claude-transcript";
+import { existsSync, readdirSync, statSync, type Dirent } from "node:fs";
+import { join, relative, sep } from "node:path";
+import { getSetting, setSetting } from "@/lib/db";
+import { claudeProjectsRoot, drainNudgedTranscripts } from "@/lib/telemetry/claude-calls";
+import { ingestClaudeFile, LIVE_WINDOW_MS, sessionGroupFiles, type IngestResult } from "@/lib/telemetry/claude-ingest";
+import { getFileIngest } from "@/lib/telemetry/store";
 
-const DAY = 86400000;
-// Token totals feed the (60s-polling) analytics page, not the live monitor, so
-// this can tick far slower than the codex watcher's 4s event tail.
-const DEFAULT_INTERVAL_MS = 15_000;
-const DEFAULT_BACKFILL_DAYS = 90;
-// Mirrors codex-ingest's LIVE_WINDOW_MS: a transcript quiet this long is done.
-const LIVE_WINDOW_MS = 5 * 60_000;
-
+const DAY_MS = 86_400_000;
+const CUTOVER_KEY = "claude_calls_cutover_at";
+// Same session-file shapes claude-ingest.ts resolves. A main transcript is
+// `<slug>/<uuid>.jsonl`; subagent transcripts are `agent-*.jsonl` under `<slug>/<uuid>/`.
 const SESSION_FILE_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\.jsonl$/i;
 const UUID_DIR_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const AGENT_FILE_RE = /^agent-.+\.jsonl$/;
 
-interface GroupFile {
+export const TAIL_INTERVAL_MS = 2_000;
+export const DISCOVERY_INTERVAL_MS = 60_000;
+export const TICK_BYTE_BUDGET = 16 * 1024 * 1024; // every read in one tick
+export const LIVE_RESERVE_BYTES = 4 * 1024 * 1024; // the share of a tick history may never use
+export const LIVE_SLICE_BYTES = 1024 * 1024; // a live file further behind than this gets a provisional tail read and its backlog joins the history queue
+
+// One reader per file per process. A route bundle and instrumentation can load
+// separate copies of this module; concurrent readers would duplicate continued previews (ruling T5-c3/c5).
+const readersKey = Symbol.for("llm-usage-tracker.claude-file-readers");
+const readerGlobals = globalThis as typeof globalThis & Record<symbol, Set<string> | undefined>;
+const readers = readerGlobals[readersKey] ??= new Set<string>();
+
+export interface TranscriptFile {
   path: string;
   size: number;
-  mtimeMs: number;
+  mtimeMs: number; // whole milliseconds, as stored in file_ingest.mtime_ms
 }
 
-/** One Claude Code session's transcript set: main file + subagent files. */
-export interface SessionGroup {
-  sessionId: string;
-  files: GroupFile[];
-  lastMtimeMs: number;
+export interface ClaudeTailer {
+  discover(now: number): number;
+  tick(now: number): { files: string[]; bytes: number };
 }
 
 /**
@@ -36,243 +43,278 @@ export interface SessionGroup {
  * dir is bind-mounted read-only; we never write to it.
  */
 export function claudeProjectsDir(): string | null {
-  const dir = process.env.CLAUDE_PROJECTS_DIR || join(homedir(), ".claude", "projects");
+  const dir = claudeProjectsRoot();
   return existsSync(dir) ? dir : null;
 }
 
-function statFile(path: string): GroupFile | null {
+function statTranscript(path: string): TranscriptFile | null {
   try {
     const st = statSync(path);
-    return st.isFile() ? { path, size: st.size, mtimeMs: st.mtimeMs } : null;
+    return st.isFile() ? { path, size: st.size, mtimeMs: Math.floor(st.mtimeMs) } : null;
   } catch {
     return null; // deleted between readdir and stat — skip
   }
 }
 
-function walkJsonl(dir: string): GroupFile[] {
-  const out: GroupFile[] = [];
-  let entries;
+function collectAgentFiles(dir: string, out: TranscriptFile[]): void {
+  let entries: Dirent[];
   try {
     entries = readdirSync(dir, { withFileTypes: true });
   } catch {
-    return out; // unreadable dir — skip rather than fail the sweep
+    return; // unreadable dir — skip rather than fail the sweep
   }
-  for (const e of entries) {
-    const full = join(dir, e.name);
-    if (e.isDirectory()) out.push(...walkJsonl(full));
-    else if (e.isFile() && e.name.endsWith(".jsonl")) {
-      const f = statFile(full);
-      if (f) out.push(f);
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) collectAgentFiles(full, out);
+    else if (entry.isFile() && AGENT_FILE_RE.test(entry.name)) {
+      const file = statTranscript(full);
+      if (file) out.push(file);
     }
   }
-  return out;
 }
 
-/**
- * Group every transcript under its session: `<uuid>.jsonl` plus everything in
- * `<uuid>/` (subagent + workflow logs — their lines all carry the parent's
- * sessionId). Groups whose newest member predates `sinceMs` are skipped.
- * A `<uuid>/` dir without its main file still forms a group: Claude Code's
- * cleanup can remove the parent first, and the dir name alone names the session.
- */
-export function discoverSessionGroups(projectsDir: string, sinceMs: number): SessionGroup[] {
-  const groups = new Map<string, SessionGroup>();
-  let projectDirs;
+/** Main transcripts and `agent-*.jsonl` files under `projectsDir`, oldest mtime first. Nothing else. */
+export function discoverTranscriptFiles(projectsDir: string): TranscriptFile[] {
+  const found: TranscriptFile[] = [];
+  let projects: Dirent[];
   try {
-    projectDirs = readdirSync(projectsDir, { withFileTypes: true });
+    projects = readdirSync(projectsDir, { withFileTypes: true });
   } catch {
     return [];
   }
-
-  for (const proj of projectDirs) {
-    if (!proj.isDirectory()) continue;
-    const projPath = join(projectsDir, proj.name);
-    let entries;
+  for (const project of projects) {
+    if (!project.isDirectory()) continue;
+    const projectPath = join(projectsDir, project.name);
+    let entries: Dirent[];
     try {
-      entries = readdirSync(projPath, { withFileTypes: true });
+      entries = readdirSync(projectPath, { withFileTypes: true });
     } catch {
       continue;
     }
-
-    for (const e of entries) {
-      let sessionId: string | null = null;
-      let files: GroupFile[] = [];
-
-      if (e.isFile() && SESSION_FILE_RE.test(e.name)) {
-        sessionId = e.name.slice(0, -".jsonl".length).toLowerCase();
-        const f = statFile(join(projPath, e.name));
-        if (f) files = [f];
-      } else if (e.isDirectory() && UUID_DIR_RE.test(e.name)) {
-        sessionId = e.name.toLowerCase();
-        files = walkJsonl(join(projPath, e.name));
-      }
-
-      if (!sessionId || files.length === 0) continue;
-      const existing = groups.get(sessionId);
-      if (existing) {
-        existing.files.push(...files);
-        existing.lastMtimeMs = Math.max(existing.lastMtimeMs, ...files.map((f) => f.mtimeMs));
-      } else {
-        groups.set(sessionId, {
-          sessionId,
-          files,
-          lastMtimeMs: Math.max(...files.map((f) => f.mtimeMs)),
-        });
+    for (const entry of entries) {
+      const full = join(projectPath, entry.name);
+      if (entry.isFile() && SESSION_FILE_RE.test(entry.name)) {
+        const file = statTranscript(full);
+        if (file) found.push(file);
+      } else if (entry.isDirectory() && UUID_DIR_RE.test(entry.name)) {
+        collectAgentFiles(full, found);
       }
     }
   }
-
-  return [...groups.values()].filter((g) => g.lastMtimeMs >= sinceMs);
+  found.sort((a, b) => a.mtimeMs - b.mtimeMs);
+  return found;
 }
 
-// A group needs recomputing when any member is new or has different bytes than
-// the cursor recorded. Cursor rows live in codex_ingest (a generic per-file
-// tail table despite the name): byte_offset = size processed, last_seen_at =
-// mtime processed, thread_id = the owning session.
-function groupIsDirty(group: SessionGroup): boolean {
-  for (const f of group.files) {
-    const cursor = getCodexIngest(f.path);
-    if (!cursor || cursor.byte_offset !== f.size || cursor.last_seen_at !== f.mtimeMs) return true;
+/** The cutover instant, stored once. Later calls keep the first value. */
+export function claudeCutoverAt(now: number): number {
+  const stored = getSetting(CUTOVER_KEY);
+  if (stored !== null) {
+    const parsed = Number(stored);
+    if (Number.isFinite(parsed)) return parsed;
   }
-  return false;
+  setSetting(CUTOVER_KEY, String(now));
+  return now;
+}
+
+function isMainTranscript(projectsDir: string, filePath: string): boolean {
+  const rel = relative(projectsDir, filePath);
+  if (rel === "" || rel.startsWith("..") || rel.startsWith(sep)) return false;
+  const parts = rel.split(sep);
+  return parts.length === 2 && SESSION_FILE_RE.test(parts[1]);
+}
+
+/** `retention_days` defaults to 30, same as runRetentionIfDue. Null when retention is off or the day count is unusable. */
+function retentionFloorAt(now: number): number | null {
+  if (getSetting("retention_enabled") !== "1") return null;
+  const days = parseInt(getSetting("retention_days") || "30", 10);
+  if (!Number.isFinite(days) || days <= 0) return null;
+  return now - days * DAY_MS;
+}
+
+/** Ingest error results are logged by status only — never the path or the message (ruling T5-c5). */
+function logIngestError(): void {
+  console.error("[claude-watcher] error");
+}
+
+function logThrown(err: unknown): void {
+  const code = typeof err === "object" && err !== null && "code" in err && typeof (err as { code?: unknown }).code === "string"
+    ? (err as { code: string }).code
+    : "error";
+  console.error(`[claude-watcher] ${code}`);
+}
+
+export function createClaudeTailer(
+  projectsDir: string,
+  opts: { cutoverAt: number; budgetBytes?: number; liveReserveBytes?: number; liveSliceBytes?: number },
+): ClaudeTailer {
+  const budgetBytes = opts.budgetBytes ?? TICK_BYTE_BUDGET;
+  const reserveBytes = opts.liveReserveBytes ?? LIVE_RESERVE_BYTES;
+  const sliceBytes = opts.liveSliceBytes ?? LIVE_SLICE_BYTES;
+  const active = new Map<string, number>();
+  const history: string[] = [];
+  let liveStart = 0;
+
+  const enqueue = (path: string, front: boolean): void => {
+    const at = history.indexOf(path);
+    if (!front) {
+      if (at === -1) history.push(path);
+      return;
+    }
+    if (at === 0) return;
+    if (at > 0) history.splice(at, 1);
+    history.unshift(path);
+  };
+
+  const read = (
+    path: string,
+    now: number,
+    limits: { maxBytes: number; tailBytes?: number },
+    retentionFloor: number | null,
+  ): IngestResult | "busy" => {
+    if (readers.has(path)) return "busy";
+    readers.add(path);
+    try {
+      const result = ingestClaudeFile(path, {
+        projectsDir,
+        cutoverAt: opts.cutoverAt,
+        now,
+        maxBytes: limits.maxBytes,
+        tailBytes: limits.tailBytes,
+        retentionFloor,
+      });
+      if (result.status === "error") logIngestError();
+      return result;
+    } finally {
+      readers.delete(path);
+    }
+  };
+
+  return {
+    discover(now: number): number {
+      // File age never decides retention: every read passes retentionFloor and Task 9 decides per session.
+      for (const entry of discoverTranscriptFiles(projectsDir)) {
+        if (now - entry.mtimeMs < LIVE_WINDOW_MS) {
+          if (!active.has(entry.path)) active.set(entry.path, now); // an existing entry keeps its time
+          continue;
+        }
+        const cursor = getFileIngest("anthropic", entry.path);
+        const dirty = cursor === null
+          || cursor.status === "active"
+          || cursor.file_size !== entry.size
+          || cursor.mtime_ms !== entry.mtimeMs;
+        if (dirty) enqueue(entry.path, false);
+      }
+      return active.size + history.length;
+    },
+
+    tick(now: number): { files: string[]; bytes: number } {
+      const budget = budgetBytes;
+      const reserve = reserveBytes;
+      const slice = sliceBytes;
+      const retentionFloor = retentionFloorAt(now);
+      const files: string[] = [];
+      let used = 0;
+
+      for (const path of drainNudgedTranscripts()) active.set(path, now);
+
+      // A new subagent of an active main transcript is tailed within this tick.
+      for (const path of [...active.keys()]) {
+        if (!isMainTranscript(projectsDir, path)) continue;
+        for (const file of sessionGroupFiles(path)) {
+          if (active.has(file)) continue;
+          const stat = statTranscript(file);
+          if (stat && now - stat.mtimeMs < LIVE_WINDOW_MS) active.set(file, now);
+        }
+      }
+
+      const paths = [...active.keys()];
+      const count = paths.length;
+      if (count > 0) {
+        const start = liveStart % count;
+        liveStart++;
+        for (let i = 0; i < count && used < budget; i++) {
+          const path = paths[(start + i) % count];
+          const seen = active.get(path);
+          if (seen === undefined || now - seen >= LIVE_WINDOW_MS) continue;
+          const stat = statTranscript(path);
+          const cursor = getFileIngest("anthropic", path);
+          const unread = stat === null ? 0 : stat.size - (cursor?.byte_offset ?? 0);
+          const result = unread <= slice
+            ? read(path, now, { maxBytes: slice }, retentionFloor)
+            : read(path, now, { maxBytes: 0, tailBytes: slice }, retentionFloor);
+          if (unread > slice) enqueue(path, true);
+          if (result === "busy") continue;
+          used += result.bytesRead;
+          if (result.bytesRead > 0) files.push(path);
+          if (result.progressed) active.set(path, now);
+        }
+      }
+      for (const [path, seen] of [...active]) {
+        if (now - seen >= LIVE_WINDOW_MS) active.delete(path);
+      }
+
+      let left = budget - Math.max(used, reserve);
+      while (left > 0 && history.length > 0) {
+        const head = history[0];
+        const result = read(head, now, { maxBytes: left }, retentionFloor);
+        if (result === "busy") break;
+        used += result.bytesRead;
+        left -= result.bytesRead;
+        if (result.bytesRead > 0) files.push(head);
+        if (result.remaining === 0 || result.status !== "ok" || result.bytesRead === 0) history.shift();
+      }
+
+      return { files, bytes: used };
+    },
+  };
 }
 
 /**
- * Re-derive one session's token totals from its complete transcript set and
- * REPLACE-upsert them. Absolute recompute (vs byte tailing à la codex) is what
- * keeps message-id dedup exact when a streaming message's lines straddle two
- * sweeps — and transcript files are small enough (p99 ≈ 5 MB here) that a full
- * re-read on change is cheap.
- */
-export function recomputeSessionGroup(group: SessionGroup): number {
-  const scans: TranscriptScan[] = [];
-  for (const f of group.files) {
-    try {
-      scans.push(parseClaudeTranscript(readFileSync(f.path, "utf8")));
-    } catch (err) {
-      console.error(`[claude-watcher] read failed for ${f.path}:`, err);
-    }
-  }
-
-  const totals = aggregateGroupUsage(group.sessionId, scans);
-
-  if (totals.length > 0) {
-    // Pre-tracker history: transcripts for sessions the hooks never saw still
-    // need a sessions row, or the token_usage join hides their usage. Hook-born
-    // sessions are left untouched (INSERT OR IGNORE inside createSession).
-    // Machine-scoped: this watcher only ever reads this host's transcripts, so
-    // a same-id session ingested from another machine must not suppress it.
-    if (!getSession(group.sessionId, LOCAL_MACHINE_ID)) {
-      const meta = scans.find((s) => s.cwd) ?? scans[0];
-      const firstTs = Math.min(...scans.map((s) => s.firstTs ?? Infinity));
-      const lastTs = Math.max(...scans.map((s) => s.lastTs ?? 0), group.lastMtimeMs);
-      createSession(
-        {
-          id: group.sessionId,
-          status: "completed",
-          project: meta?.cwd ? basename(meta.cwd) : "",
-          cwd: meta?.cwd ?? "",
-          entrypoint: meta?.entrypoint ?? "cli",
-          started_at: Number.isFinite(firstTs) ? firstTs : group.lastMtimeMs,
-          ended_at: lastTs,
-          metadata: JSON.stringify({ transcript_backfill: true }),
-        },
-        "anthropic"
-      );
-    }
-
-    const now = Date.now();
-    for (const t of totals) {
-      upsertTokenUsage(
-        {
-          session_id: group.sessionId,
-          model: t.model,
-          input_tokens: t.input_tokens,
-          output_tokens: t.output_tokens,
-          cache_read_tokens: t.cache_read_tokens,
-          cache_write_tokens: t.cache_write_tokens,
-          cost: 0, // Claude Code runs on a flat subscription — a dollar figure would be fiction
-          updated_at: now,
-        },
-        "anthropic"
-      );
-    }
-  }
-
-  const isLive = Date.now() - group.lastMtimeMs < LIVE_WINDOW_MS;
-  for (const f of group.files) {
-    upsertCodexIngest({
-      file_path: f.path,
-      byte_offset: f.size,
-      thread_id: group.sessionId,
-      last_seen_at: f.mtimeMs,
-      status: isLive ? "active" : "done",
-    });
-  }
-
-  return totals.length;
-}
-
-/** One sweep: recompute every session group with changed transcript bytes. */
-export function pollClaudeUsageOnce(projectsDir: string, sinceMs = 0): number {
-  let updated = 0;
-  for (const group of discoverSessionGroups(projectsDir, sinceMs)) {
-    try {
-      if (!groupIsDirty(group)) continue;
-      recomputeSessionGroup(group);
-      updated++;
-    } catch (err) {
-      // One bad session must never stall the sweep or take the server down.
-      console.error(`[claude-watcher] recompute failed for ${group.sessionId}:`, err);
-    }
-  }
-  return updated;
-}
-
-/**
- * Backfill recent transcript history, then poll for growth on an interval.
+ * Backfill recent transcript history, then tail growth.
  *
  * Polling (not fs.watch) is deliberate, same as the codex watcher: fs.watch
  * doesn't reliably deliver events for Docker bind-mounts of macOS host dirs.
  * The backfill is deferred off the boot path so /api/live health probes never
  * wait on a first-run parse of months of transcripts.
  */
-export function startClaudeUsageWatcher(opts?: { intervalMs?: number; backfillDays?: number }): () => void {
+export function startClaudeUsageWatcher(opts?: { tailMs?: number; discoveryMs?: number }): () => void {
   const dir = claudeProjectsDir();
   if (!dir) {
     console.log("[claude-watcher] no Claude projects dir — Claude token tracking disabled");
     return () => {};
   }
 
-  const intervalMs = opts?.intervalMs ?? DEFAULT_INTERVAL_MS;
-  const backfillDays = opts?.backfillDays ?? DEFAULT_BACKFILL_DAYS;
-  const since = Date.now() - backfillDays * DAY;
-
+  const tailMs = opts?.tailMs ?? TAIL_INTERVAL_MS;
+  const discoveryMs = opts?.discoveryMs ?? DISCOVERY_INTERVAL_MS;
+  const tailer = createClaudeTailer(dir, { cutoverAt: claudeCutoverAt(Date.now()) });
   let running = false;
-  const sweep = (label: string) => {
+  let discoverTimer: ReturnType<typeof setInterval> | null = null;
+
+  const run = (fn: () => void): void => {
     if (running) return; // a slow sweep must not overlap itself
     running = true;
     try {
-      const t0 = Date.now();
-      const n = pollClaudeUsageOnce(dir, since);
-      if (n > 0 && label === "backfill") {
-        console.log(`[claude-watcher] backfill: token totals for ${n} sessions from the last ${backfillDays}d (${Date.now() - t0}ms)`);
-      }
+      fn();
     } catch (err) {
-      console.error(`[claude-watcher] ${label} failed:`, err);
+      logThrown(err);
     } finally {
       running = false;
     }
   };
 
-  const backfillTimer = setTimeout(() => sweep("backfill"), 2_000);
-  backfillTimer.unref?.();
+  const firstDiscover = setTimeout(() => {
+    run(() => { tailer.discover(Date.now()); });
+    discoverTimer = setInterval(() => run(() => { tailer.discover(Date.now()); }), discoveryMs);
+    discoverTimer.unref?.();
+  }, 2_000);
+  firstDiscover.unref?.();
 
-  const timer = setInterval(() => sweep("poll"), intervalMs);
-  timer.unref?.(); // never hold the process open
+  const tickTimer = setInterval(() => run(() => { tailer.tick(Date.now()); }), tailMs);
+  tickTimer.unref?.();
 
   return () => {
-    clearTimeout(backfillTimer);
-    clearInterval(timer);
+    clearTimeout(firstDiscover);
+    if (discoverTimer) clearInterval(discoverTimer);
+    clearInterval(tickTimer);
   };
 }
