@@ -164,6 +164,7 @@ it.each(["hub", "collector"])("runs before forwarding and daily without requests
   vi.doMock("@/lib/telemetry/grok-watcher", () => ({ startGrokTelemetryWatcher: vi.fn() }));
   vi.doMock("@/lib/telemetry/antigravity-watcher", () => ({ startAntigravityTelemetryWatcher: vi.fn() }));
   vi.doMock("@/lib/telemetry/linker", () => ({ startLinker: vi.fn() }));
+  vi.doMock("@/lib/telemetry/quota-sampler", () => ({ startQuotaSampler: vi.fn() }));
   vi.doMock("@/lib/sync/forwarder", () => ({
     startForwarder: () => expect(readCall().preview).toBeNull(),
   }));
@@ -188,6 +189,7 @@ it.each(["hub", "collector"])("runs before forwarding and daily without requests
     vi.doUnmock("@/lib/telemetry/grok-watcher");
     vi.doUnmock("@/lib/telemetry/antigravity-watcher");
     vi.doUnmock("@/lib/telemetry/linker");
+    vi.doUnmock("@/lib/telemetry/quota-sampler");
     vi.doUnmock("@/lib/sync/forwarder");
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("llm-usage-tracker.preview-maintenance")];
     delete (globalThis as Record<symbol, unknown>)[Symbol.for("llm-usage-tracker.linker")];

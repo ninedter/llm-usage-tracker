@@ -209,14 +209,15 @@ it("registers the Grok telemetry watcher in instrumentation after the Claude wat
   vi.doMock("@/lib/telemetry/grok-watcher", () => ({ startGrokTelemetryWatcher: () => order.push("grok") }));
   vi.doMock("@/lib/telemetry/antigravity-watcher", () => ({ startAntigravityTelemetryWatcher: () => order.push("antigravity") }));
   vi.doMock("@/lib/telemetry/linker", () => ({ startLinker: () => order.push("linker") }));
+  vi.doMock("@/lib/telemetry/quota-sampler", () => ({ startQuotaSampler: () => order.push("quota-sampler") }));
   vi.doMock("@/lib/sync/forwarder", () => ({ startForwarder: () => order.push("forwarder") }));
   try {
     const { register } = await import("@/instrumentation");
     await register();
-    expect(order).toEqual(["retention", "codex", "claude", "grok", "antigravity", "linker", "forwarder"]);
+    expect(order).toEqual(["retention", "codex", "claude", "grok", "antigravity", "linker", "quota-sampler", "forwarder"]);
     vi.stubEnv("NEXT_RUNTIME", "edge");
     await register();
-    expect(order).toEqual(["retention", "codex", "claude", "grok", "antigravity", "linker", "forwarder"]);
+    expect(order).toEqual(["retention", "codex", "claude", "grok", "antigravity", "linker", "quota-sampler", "forwarder"]);
   } finally {
     vi.doUnmock("@/lib/telemetry/retention");
     vi.doUnmock("@/lib/providers/codex-watcher");
@@ -224,6 +225,7 @@ it("registers the Grok telemetry watcher in instrumentation after the Claude wat
     vi.doUnmock("@/lib/telemetry/grok-watcher");
     vi.doUnmock("@/lib/telemetry/antigravity-watcher");
     vi.doUnmock("@/lib/telemetry/linker");
+    vi.doUnmock("@/lib/telemetry/quota-sampler");
     vi.doUnmock("@/lib/sync/forwarder");
   }
 });

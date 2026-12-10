@@ -48,6 +48,7 @@ afterEach(() => {
   vi.doUnmock("@/lib/providers/claude-watcher");
   vi.doUnmock("@/lib/telemetry/grok-watcher");
   vi.doUnmock("@/lib/telemetry/linker");
+  vi.doUnmock("@/lib/telemetry/quota-sampler");
   vi.doUnmock("@/lib/sync/forwarder");
   vi.unstubAllEnvs();
   vi.useRealTimers();
@@ -76,6 +77,7 @@ function stubStartup(): void {
   vi.doMock("@/lib/providers/claude-watcher", () => ({ startClaudeUsageWatcher: () => undefined }));
   vi.doMock("@/lib/telemetry/grok-watcher", () => ({ startGrokTelemetryWatcher: () => undefined }));
   vi.doMock("@/lib/telemetry/linker", () => ({ startLinker: () => () => undefined }));
+  vi.doMock("@/lib/telemetry/quota-sampler", () => ({ startQuotaSampler: () => () => undefined }));
   vi.doMock("@/lib/sync/forwarder", () => ({ startForwarder: () => undefined }));
 }
 

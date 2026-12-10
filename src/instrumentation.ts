@@ -26,6 +26,10 @@ export async function register(): Promise<void> {
   const { startLinker } = await import("@/lib/telemetry/linker");
   startLinker();
 
+  // Hub only: account quotas at fleet cadence (the sampler skips collectors).
+  const { startQuotaSampler } = await import("@/lib/telemetry/quota-sampler");
+  startQuotaSampler();
+
   const { startForwarder } = await import("@/lib/sync/forwarder");
   startForwarder();
 }
