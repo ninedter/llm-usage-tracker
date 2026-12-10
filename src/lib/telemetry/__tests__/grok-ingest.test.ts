@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -30,7 +30,59 @@ function step(id: string) {
     .get(id) as ToolStepRow & { sync_seq: number };
 }
 
-describe("Grok step ingestion", () => {
+const poll = Date.UTC(2026, 11, 10, 12);
+const day = 86_400_000;
+const model = "grok-4.7-build";
+const counts = { inputTokens: 1000, outputTokens: 100, cachedReadTokens: 400, cacheCreationTokens: 0, reasoningTokens: 60 };
+
+function line(row: unknown) {
+  return JSON.stringify(row) + "\n";
+}
+
+function event(at: number, type: string, fields: object = {}) {
+  return line({ type, ts: new Date(at).toISOString(), ...fields });
+}
+
+function completed(at: number, id: string) {
+  return event(at, "tool_completed", { tool_name: "read_file", tool_call_id: id, duration_ms: 12, outcome: "success" });
+}
+
+function update(at: number, sessionUpdate: string, fields: object) {
+  return line({ timestamp: at / 1000, params: { update: { sessionUpdate, ...fields } } });
+}
+
+function fixture(at = poll, session = "g1") {
+  const root = join(dataDir, "sessions");
+  vi.stubEnv("GROK_SESSIONS_DIR", root);
+  const dir = { root, project: "proj%2Fdemo", session };
+  const folder = join(root, dir.project, session);
+  mkdirSync(folder, { recursive: true });
+  const events = join(folder, "events.jsonl");
+  const updates = join(folder, "updates.jsonl");
+  const usage = join(folder, "usage.json");
+  const first = update(at, "agent_message_chunk", { content: { type: "text", text: "Done. All set sk-ant-" + "X".repeat(24) } });
+  const last = update(at, "agent_message_chunk", { content: { type: "text", text: "Y".repeat(24) } })
+    + update(at, "turn_completed", { usage: { ...counts, apiDurationMs: 8200 } });
+  const tool = update(at, "tool_call", { toolCallId: "t1", rawInput: { path: "/a" } })
+    + update(at, "tool_call_update", { toolCallId: "t1", status: "completed", rawOutput: "OK" });
+  const files = {
+    "summary.json": line({ created_at: new Date(at - 12000).toISOString(), info: { cwd: "/work/demo" }, session_kind: "headless" }),
+    "announcement_state.json": line({ announced_skill_names: ["a", "b"] }),
+    "usage.json": line({ turns: [{ turnNumber: 1, endedAt: new Date(at).toISOString(), ...counts, modelCalls: 3,
+      modelUsage: { [model]: counts } }] }),
+    "events.jsonl": event(at - 10000, "turn_started", { turn_number: 0, model_id: model })
+      + completed(at - 100, "t1") + completed(at - 50, "t2") + event(at, "turn_ended", { outcome: "completed" }),
+    "updates.jsonl": tool + first + last,
+  };
+  for (const [name, contents] of Object.entries(files)) {
+    const path = join(folder, name);
+    writeFileSync(path, contents);
+    utimesSync(path, new Date(at), new Date(at));
+  }
+  return { dir, events, updates, usage, first, last, tool };
+}
+
+describe("Grok ingestion", () => {
   beforeEach(async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);
@@ -46,6 +98,215 @@ describe("Grok step ingestion", () => {
     vi.unstubAllEnvs();
     vi.useRealTimers();
     rmSync(dataDir, { recursive: true, force: true });
+  });
+
+  it.each([20, 40])("ingests a session once, resumes, and backfills previews for old activity (%i days)", async days => {
+    const { dir, events } = fixture(poll - days * day);
+    vi.setSystemTime(poll);
+    const { listSessionCalls } = await import("../store");
+    const { getSession, getAgent } = await import("@/lib/db");
+    expect(ingest.ingestGrokSession(dir, { now: poll })).toEqual({ calls: 1, steps: 2, turns: 1, done: true });
+    const changes = db.prepare("SELECT total_changes()").pluck();
+    const beforeReplay = changes.get();
+    expect(ingest.ingestGrokSession(dir, { now: poll })).toEqual({ calls: 0, steps: 0, turns: 0, done: true });
+    expect(changes.get()).toBe(beforeReplay);
+    expect(listSessionCalls(ctx.sessionId)).toMatchObject([{ turn_id: "grok:g1:turn:0", latency_ms: 8200,
+      preview: days === 20 ? "Done. All set [REDACTED]" : null, input_tokens: 600, origin: "backfill", updated_at: poll }]);
+    expect(step("t1")).toMatchObject({ call_id: "grok:g1:turn:0", input_preview: days === 20 ? '{"path":"/a"}' : null,
+      result_preview: days === 20 ? "OK" : null, outcome: "ok", origin: "backfill" });
+    const session = getSession(ctx.sessionId, "local")!;
+    expect(session).toMatchObject({ provider: "xai", project: "demo", cwd: "/work/demo", entrypoint: "headless",
+      started_at: poll - days * day - 12000, ended_at: poll - days * day });
+    expect(JSON.parse(session.metadata!).announced_skill_names).toEqual(["a", "b"]);
+    expect(getAgent(ctx.agentId, "local")).toMatchObject({ model, status: "completed" });
+    vi.setSystemTime(poll + 1);
+    appendFileSync(events, completed(poll + 1, "t3"));
+    expect(ingest.ingestGrokSession(dir, { now: poll + 1 }).steps).toBe(1);
+    expect(step("t3")).toMatchObject({ origin: "live", updated_at: poll + 1 });
+    expect(db.prepare("SELECT COUNT(*) FROM token_usage WHERE provider='xai'").pluck().get()).toBe(0);
+  });
+
+  it("resumes a text-free cursor mid-reply and masks a credential across chunks exactly as in one pass", async () => {
+    vi.setSystemTime(poll);
+    const { listSessionCalls, getFileIngest } = await import("../store");
+    const single = fixture(poll, "one");
+    ingest.ingestGrokSession(single.dir, { now: poll });
+    const baseline = listSessionCalls("grok:one")[0];
+    expect(baseline.preview).toBe("Done. All set [REDACTED]");
+    const { dir, updates, first, last } = fixture();
+    writeFileSync(updates, first);
+    ingest.ingestGrokSession(dir, { now: poll });
+    const cursor = () => getFileIngest("xai", "proj%2Fdemo/g1/updates.jsonl")!.state!;
+    expect(JSON.parse(cursor()).reply).toEqual({ offset: 0, line: 1, bytes: Buffer.byteLength("Done. All set sk-ant-") + 24 });
+    expect(cursor()).not.toMatch(/Done|All set|sk-ant|XXXXX/);
+    appendFileSync(updates, last);
+    ingest.ingestGrokSession(dir, { now: poll });
+    expect(listSessionCalls(ctx.sessionId)[0].preview).toEqual(baseline.preview);
+    expect(cursor()).not.toMatch(/Done|All set|sk-ant|XXXXX|YYYYY|REDACTED/);
+    expect(listSessionCalls(ctx.sessionId)[0].source_ref).toBe(JSON.stringify({ path: "proj%2Fdemo/g1/updates.jsonl", offset: 0, line: 1 }));
+  });
+
+  it("drains bounded chunks, ignores a partial final line, and resumes after shrink", async () => {
+    vi.setSystemTime(poll);
+    const { dir, events } = fixture();
+    const { listSessionCalls, listSessionSteps } = await import("../store");
+    const rows = () => ({
+      calls: listSessionCalls(ctx.sessionId),
+      steps: listSessionSteps(ctx.sessionId).filter(s => s.step_id !== "live"),
+      turns: db.prepare("SELECT turn_id, outcome, started_at, ended_at, origin, updated_at FROM turns").all(),
+    });
+    writeFileSync(events, event(poll - 15000, "phase_changed").repeat(10) + readFileSync(events, "utf8"));
+    db.exec("SAVEPOINT single_pass");
+    ingest.ingestGrokSession(dir, { now: poll });
+    const single = rows();
+    db.exec("ROLLBACK TO single_pass");
+    db.exec("RELEASE single_pass");
+    const next = () => ingest.ingestGrokSession(dir, { now: poll, maxBytes: 240 });
+    expect(next().done).toBe(false);
+    // Arrives between bounded polls, after the first-seen event high-water mark.
+    appendFileSync(events, completed(poll, "live"));
+    let done = false;
+    for (let n = 0; n < 20 && !done; n++) done = next().done;
+    expect(done).toBe(true);
+    expect(rows()).toEqual(single);
+    expect(step("t1")).toMatchObject({ origin: "backfill", call_id: "grok:g1:turn:0" });
+    expect(step("live").origin).toBe("live");
+    expect(listSessionCalls(ctx.sessionId)).toMatchObject([{ call_id: "grok:g1:turn:0", preview: "Done. All set [REDACTED]" }]);
+    const partial = completed(poll, "partial");
+    appendFileSync(events, partial.trimEnd());
+    expect(next()).toMatchObject({ steps: 0, done: false });
+    expect(step("partial")).toBeUndefined();
+    appendFileSync(events, "\n");
+    expect(next()).toMatchObject({ steps: 1, done: true });
+    writeFileSync(events, partial);
+    expect(next()).toEqual({ steps: 0, turns: 0, calls: 0, done: true });
+  });
+
+  it("joins a late tool completion across polls and tracks working, idle and completed states", async () => {
+    vi.setSystemTime(poll);
+    const { dir, events, updates } = fixture();
+    const { getAgent } = await import("@/lib/db");
+    const status = () => getAgent(ctx.agentId, "local")?.status;
+    const run = (now = poll) => {
+      // The fixture's filesystem clock follows its event clock, including after append.
+      for (const path of [events, updates]) utimesSync(path, new Date(poll), new Date(poll));
+      vi.setSystemTime(now);
+      return ingest.ingestGrokSession(dir, { now });
+    };
+    run();
+    expect(status()).toBe("idle");
+    appendFileSync(events, event(poll, "turn_started", { turn_number: 1 }));
+    run();
+    expect(status()).toBe("working");
+    appendFileSync(events, event(poll, "turn_ended", { turn_number: 1, outcome: "completed" }));
+    appendFileSync(updates, update(poll, "tool_call", { toolCallId: "late", rawInput: "original" }));
+    run();
+    appendFileSync(events, completed(poll, "intervening"));
+    run();
+    expect(status()).toBe("working");
+    appendFileSync(events, completed(poll, "late"));
+    run();
+    expect(step("late")).toMatchObject({ input_preview: "original", outcome: "ok", duration_ms: 12 });
+    expect(status()).toBe("idle");
+    run(poll + 300001);
+    expect(status()).toBe("completed");
+  });
+
+  it("resumes past an oversized record and keeps byte and line references in sync", async () => {
+    vi.setSystemTime(poll);
+    const { dir, updates, first, last } = fixture();
+    const oversize = line({ ignored: "界".repeat(600) });
+    writeFileSync(updates, oversize + first + last);
+    const { getFileIngest, listSessionCalls } = await import("../store");
+    const next = () => ingest.ingestGrokSession(dir, { now: poll, maxBytes: 240 });
+    expect(next().done).toBe(false);
+    const cursor = () => JSON.parse(getFileIngest("xai", "proj%2Fdemo/g1/updates.jsonl")!.state!);
+    let sawSkip = false;
+    let done = false;
+    for (let n = 0; n < 20 && !done; n++) {
+      done = next().done;
+      sawSkip ||= cursor().skipPartial;
+    }
+    expect(sawSkip).toBe(true);
+    expect(done).toBe(true);
+    const [call] = listSessionCalls(ctx.sessionId);
+    expect(call.preview).toBe("Done. All set [REDACTED]");
+    expect(JSON.parse(call.source_ref!)).toEqual({ path: "proj%2Fdemo/g1/updates.jsonl", offset: Buffer.byteLength(oversize), line: 2 });
+  });
+
+  it("uses the first event and decoded project when the summary is missing, and preserves the usage first-seen clock", async () => {
+    vi.setSystemTime(poll);
+    const { dir, events, usage } = fixture();
+    const { getSession } = await import("@/lib/db");
+    const { listSessionCalls } = await import("../store");
+    rmSync(join(dir.root, dir.project, dir.session, "summary.json"));
+    writeFileSync(events, event(poll - 24000, "phase_changed") + readFileSync(events, "utf8"));
+    ingest.ingestGrokSession(dir, { now: poll });
+    expect(getSession(ctx.sessionId, "local")).toMatchObject({ started_at: poll - 24000, cwd: "proj/demo", project: "demo", entrypoint: "cli" });
+    const input = JSON.parse(readFileSync(usage, "utf8"));
+    const end = poll + 20000;
+    input.turns.push({ ...input.turns[0], turnNumber: 2, endedAt: new Date(end).toISOString() });
+    writeFileSync(usage, JSON.stringify(input));
+    vi.setSystemTime(end);
+    ingest.ingestGrokSession(dir, { now: end });
+    expect(listSessionCalls(ctx.sessionId)).toMatchObject([
+      { call_id: "grok:g1:turn:0", origin: "backfill", updated_at: poll },
+      { call_id: "grok:g1:turn:u2", turn_id: null, origin: "live", updated_at: end },
+    ]);
+    appendFileSync(events, event(end - 1, "turn_started", { turn_number: 9 })
+      + event(end, "turn_ended", { outcome: "completed" }));
+    ingest.ingestGrokSession(dir, { now: end });
+    expect(listSessionCalls(ctx.sessionId).map(r => r.call_id)).toEqual(["grok:g1:turn:0", "grok:g1:turn:9"]);
+  });
+
+  it("rolls back rows and cursors together and retries the same bytes", async () => {
+    vi.setSystemTime(poll);
+    const { dir } = fixture();
+    db.exec("CREATE TEMP TRIGGER fail_call BEFORE INSERT ON model_calls BEGIN SELECT RAISE(ABORT, 'injected failure'); END");
+    expect(() => ingest.ingestGrokSession(dir, { now: poll })).toThrow("injected failure");
+    for (const table of ["file_ingest", "tool_steps", "turns", "sessions"]) {
+      expect(db.prepare("SELECT count(*) FROM " + table).pluck().get()).toBe(0);
+    }
+    db.exec("DROP TRIGGER fail_call");
+    expect(ingest.ingestGrokSession(dir, { now: poll })).toEqual({ calls: 1, steps: 2, turns: 1, done: true });
+  });
+
+  it("joins all completions from the current poll before trimming the persisted API history", async () => {
+    vi.setSystemTime(poll);
+    const { dir, updates, first, last } = fixture();
+    const older = update(poll - day, "turn_completed", { usage: { ...counts, apiDurationMs: 1 } });
+    writeFileSync(updates, first + last + older.repeat(500));
+    ingest.ingestGrokSession(dir, { now: poll });
+    const { listSessionCalls } = await import("../store");
+    expect(listSessionCalls(ctx.sessionId)[0]).toMatchObject({ latency_ms: 8200, preview: "Done. All set [REDACTED]" });
+  });
+
+  it("limits range replay to one MiB and keeps only the latest 500 text-free API matches", async () => {
+    vi.setSystemTime(poll);
+    const { dir, updates, first, last } = fixture();
+    const api = update(poll - day, "turn_completed", { usage: { ...counts, apiDurationMs: 1 } });
+    writeFileSync(updates, api.repeat(501) + first + line({ ignored: "x".repeat(1024 * 1024) }) + last);
+    ingest.ingestGrokSession(dir, { now: poll });
+    const { getFileIngest, listSessionCalls } = await import("../store");
+    const state = getFileIngest("xai", "proj%2Fdemo/g1/updates.jsonl")!.state!;
+    expect(JSON.parse(state).api).toHaveLength(500);
+    expect(state).not.toContain("Done.");
+    expect(listSessionCalls(ctx.sessionId)[0]).toMatchObject({ latency_ms: 8200, preview: null });
+  });
+
+  it.each(["missing", "shorter", "changed"])("omits a preview when its stored source range is %s", async kind => {
+    vi.setSystemTime(poll);
+    const { dir, usage, updates, first } = fixture();
+    const original = readFileSync(usage);
+    rmSync(usage);
+    ingest.ingestGrokSession(dir, { now: poll });
+    if (kind === "missing") rmSync(updates);
+    else if (kind === "shorter") writeFileSync(updates, first);
+    else writeFileSync(updates, readFileSync(updates, "utf8").replace("Done.", "Oops."));
+    writeFileSync(usage, original);
+    ingest.ingestGrokSession(dir, { now: poll });
+    const { listSessionCalls } = await import("../store");
+    expect(listSessionCalls(ctx.sessionId)[0]).toMatchObject({ input_tokens: 600, preview: null });
   });
 
   it.each([false, true])("merges the halves of a step in either order (events first = %s)", eventsFirst => {
