@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { validateSyncRow } from "@/lib/sync/types";
 import { applyStepResult, mcpServerOf, newClaudeState, parseClaudeLines } from "@/lib/telemetry/claude-calls";
-import { apiRequest, asst, blob, ctx, lines, NEWER, result, SID, SID2, T0, text, toolUse, usage } from "./fixtures/claude-lines";
+import { apiRequest, asst, blob, ctx, lines, NEWER, prompt, result, SID, SID2, sys, T0, text, toolUse, usage } from "./fixtures/claude-lines";
 
 describe("parseClaudeLines: calls", () => {
   it("stores one call per message.id with the last row's usage and the newer fields", () => {
@@ -152,5 +152,92 @@ describe("parseClaudeLines: steps", () => {
     expect([out.state.openSteps, out.late, out.state.skipped.malformed]).toEqual([[], [], 1]);
     expect(applyStepResult(step("toolu_late"), { step_id: "toolu_late", ended_at: null, outcome: "unknown", native_duration_ms: null,
       result_preview: null, result_bytes: null }, T0 + 9)).toMatchObject({ outcome: "unknown", ended_at: T0 - 50, updated_at: T0 + 9 });
+  });
+});
+
+describe("parseClaudeLines: turns", () => {
+  it("closes a turn from turn_duration and adds hook and compaction figures", () => {
+    const out = parseClaudeLines(lines(
+      prompt({ at: T0, uuid: "u-1" }),
+      asst({ mid: "m1", at: T0 + 1000, block: toolUse("toolu_1", "Bash") }),
+      result({ id: "toolu_1", at: T0 + 1200 }),
+      sys("compact_boundary", T0 + 1300, { compactMetadata: { trigger: "auto", preTokens: 1001146, postTokens: 52000 } }),
+      asst({ mid: "m2", at: T0 + 2000, stop: "end_turn", block: text("done") }),
+      sys("stop_hook_summary", T0 + 2100, { hookCount: 2, hookInfos: [
+        { command: "CLAUDE_HOOK_TYPE=Stop /x/hooks/agent-monitor-hook.sh", durationMs: 41 }, { command: "/x/other.sh", durationMs: 9 }] }),
+      sys("turn_duration", T0 + 2200, { durationMs: 173766, messageCount: 126 }),
+    ), newClaudeState(), ctx());
+    expect(out.turns).toEqual([expect.objectContaining({ provider: "anthropic", turn_id: `${SID}:turn:u-1`, session_id: SID, agent_id: SID,
+      started_at: T0, ended_at: T0 + 2200, duration_ms: 173766, ttft_ms: null, outcome: "completed",
+      compact_pre_tokens: 1001146, compact_post_tokens: 52000, hook_ms: 50, tracker_hook_ms: 41, origin: "live" })]);
+    expect(out.calls.map((c) => c.turn_id)).toEqual([`${SID}:turn:u-1`, `${SID}:turn:u-1`]);
+    expect(out.steps[0].turn_id).toBe(`${SID}:turn:u-1`);
+  });
+
+  it("keeps one turn when every row of the last call says end_turn and the rows arrive in two tails", () => {
+    const a = parseClaudeLines(lines(prompt({ at: T0, uuid: "u-1" }),
+      asst({ mid: "m1", at: T0 + 1000, stop: "end_turn", block: text("a") })), newClaudeState(), ctx());
+    const b = parseClaudeLines(lines(asst({ mid: "m1", at: T0 + 1400, stop: "end_turn", block: text("b") }),
+      sys("stop_hook_summary", T0 + 1500, { hookInfos: [{ command: "/x/hooks/agent-monitor-hook.sh", durationMs: 12 }] }),
+      sys("turn_duration", T0 + 1600, { durationMs: 1600 })), a.state, ctx());
+    expect(a.turns).toEqual([expect.objectContaining({ turn_id: `${SID}:turn:u-1`, outcome: "completed", ended_at: T0 + 1000, duration_ms: null })]);
+    expect(b.turns).toEqual([expect.objectContaining({ turn_id: `${SID}:turn:u-1`, outcome: "completed", ended_at: T0 + 1600, duration_ms: 1600,
+      hook_ms: 12, tracker_hook_ms: 12 })]);
+    expect(b.calls).toEqual([expect.objectContaining({ call_id: "m1", turn_id: `${SID}:turn:u-1`, ended_at: T0 + 1400 })]);
+  });
+
+  it("ends a turn without turn_duration and never leaves its steps running", () => {
+    const main = parseClaudeLines(lines(
+      sys("turn_duration", T0 - 9, { durationMs: 5 }),                                             // no turn yet: counted, ignored
+      sys("compact_boundary", T0 - 5, { compactMetadata: { preTokens: 900, postTokens: 100 } }),   // between turns: lands on the next one
+      prompt({ at: T0, uuid: "u-1" }),
+      asst({ mid: "m1", at: T0 + 1000, block: toolUse("toolu_1", "Bash") }),                       // interrupted: no result, no end_turn
+      prompt({ at: T0 + 5000, uuid: "u-2" }),
+      asst({ mid: "syn", at: T0 + 6000, model: "<synthetic>", u: usage(0, 0), extra: { isApiErrorMessage: true } }),
+      prompt({ at: T0 + 7000, uuid: "u-3" }),                                                      // no call, no error: no turn row
+    ), newClaudeState(), ctx());
+    expect(main.turns.map((t) => [t.turn_id, t.outcome, t.ended_at, t.duration_ms, t.compact_pre_tokens, t.hook_ms])).toEqual([
+      [`${SID}:turn:u-1`, "aborted", T0 + 1000, null, 900, null], [`${SID}:turn:u-2`, "error", T0 + 6000, null, null, null]]);
+    expect(main.steps[0]).toMatchObject({ step_id: "toolu_1", outcome: "unknown", ended_at: null, duration_ms: null });
+    expect(main.state.skipped.orphan_marker).toBe(1);
+
+    const sub = parseClaudeLines(lines(prompt({ at: T0, uuid: "u-9", sub: "a1" }),
+      asst({ mid: "s1", at: T0 + 800, sub: "a1", block: toolUse("toolu_h", "SubagentHandback") })),
+      newClaudeState(), ctx({ sidechain: true, agentId: `${SID}:sub:toolu_A` }));
+    expect(sub.turns[0]).toMatchObject({ turn_id: `${SID}:turn:u-9`, agent_id: `${SID}:sub:toolu_A`, outcome: "completed", ended_at: T0 + 800, duration_ms: null });
+    expect(sub.steps[0].outcome).toBe("running");                                                  // the closing tool's own step is left alone
+
+    const dup = parseClaudeLines(lines(asst({ mid: "dup", at: T0, block: toolUse("toolu_x", "Bash") })), newClaudeState(), ctx({ owns: () => false }));
+    expect([dup.turns, dup.state.turn]).toEqual([[], null]);                                       // a dropped call opens no turn
+    const tail = parseClaudeLines(lines(prompt({ at: T0, uuid: "u-1" }), asst({ mid: "m1", at: T0 + 1 })), newClaudeState(), ctx({ provisional: true }));
+    expect([tail.turns, tail.calls[0].turn_id, tail.state.turn]).toEqual([[], null, null]);
+  });
+
+  it("keeps an error through turn_duration, carries a callless turn's compaction on, and sweeps steps of earlier chunks", () => {
+    const out = parseClaudeLines(lines(
+      sys("stop_hook_summary", T0 - 20, { hookInfos: [{ command: "/x/other.sh", durationMs: 3 }] }),   // no turn yet: counted, ignored
+      prompt({ at: T0, uuid: "u-1" }),                                                                  // a local command: never gets a call
+      sys("compact_boundary", T0 + 10, { compactMetadata: { trigger: "manual", preTokens: 500, postTokens: 50 } }),
+      prompt({ at: T0 + 20, extra: { isCompactSummary: true } }),                                       // neither starts nor splits a turn
+      prompt({ at: T0 + 100, uuid: "u-2" }),                                                            // replaces u-1 and takes its figures
+      prompt({ at: T0 + 150, extra: { isMeta: true } }),                                                // meta rows never split a turn
+      asst({ mid: "m1", at: T0 + 200, block: toolUse("toolu_1", "Bash") }),
+      result({ id: "toolu_1", at: T0 + 300 }),
+      asst({ mid: "syn", at: T0 + 400, model: "<synthetic>", u: usage(0, 0), extra: { isApiErrorMessage: true } }),
+      sys("stop_hook_summary", T0 + 410, { hookInfos: [{ command: "/x/other.sh", durationMs: 7 }, { command: "/x/agent-monitor-hook.sh", durationMs: "7" }, 5] }),
+      sys("turn_duration", T0 + 500, { durationMs: 500 }),
+    ), newClaudeState(), ctx({ cutoverAt: T0 + 1000 }));
+    expect(out.turns).toEqual([{ provider: "anthropic", turn_id: `${SID}:turn:u-2`, session_id: SID, agent_id: SID, started_at: T0 + 100,
+      ended_at: T0 + 500, duration_ms: 500, ttft_ms: null, outcome: "error", compact_pre_tokens: 500, compact_post_tokens: 50,
+      hook_ms: 7, tracker_hook_ms: null, origin: "backfill", updated_at: T0 + 60_000 }]);
+    expect(out.turns.map((t) => validateSyncRow("turns_backfill", t))).toEqual([null]);
+    expect([out.steps[0].outcome, out.state.skipped.orphan_marker, out.state.pendingCompact]).toEqual(["ok", 1, null]);
+
+    const a = parseClaudeLines(lines(prompt({ at: T0, uuid: "u-1" }), asst({ mid: "m1", at: T0 + 1, block: toolUse("toolu_1", "Bash") })),
+      newClaudeState(), ctx());
+    const b = parseClaudeLines(lines(prompt({ at: T0 + 50, uuid: "u-2" })), a.state, ctx());
+    expect(b.turns.map((t) => [t.turn_id, t.outcome, t.ended_at])).toEqual([[`${SID}:turn:u-1`, "aborted", T0 + 1]]);
+    expect(b.late).toEqual([{ step_id: "toolu_1", ended_at: null, outcome: "unknown", native_duration_ms: null, result_preview: null, result_bytes: null }]);
+    expect([b.state.turn?.id, b.state.turn?.outcome, b.state.openSteps]).toEqual([`${SID}:turn:u-2`, "running", []]);
   });
 });

@@ -3,8 +3,8 @@
 // Input: a chunk of whole lines read from one transcript file, plus the small
 // state carried from the previous chunk (stored in file_ingest.state by
 // claude-ingest.ts). Output: one merged model_calls row per message.id touched
-// in the chunk, and the next state. No DB access, no file reads, no wall clock:
-// the caller passes `ctx.now`.
+// in the chunk, the tool steps and turns the chunk changed, and the next state.
+// No DB access, no file reads, no wall clock: the caller passes `ctx.now`.
 //
 // One API call is written as 1..N assistant rows sharing message.id (one row
 // per content block), each repeating the call's usage, so rows are merged per
@@ -105,11 +105,21 @@ interface OpenCall {
   ref: string | null;                     // requestRef → api-request id
   started: number | null;                 // api-request time, captured on first match
   src: SourceRef;                         // the call's first row
-  turn: string | null;                    // Task 3
+  turn: string | null;                    // the turn its first row was bound to; NULL in a provisional pass
 }
 
-/** The turn being built (Task 3). */
-interface OpenTurn { id: string }
+/** The current turn, or the last closed one: numbers, times and ids only. */
+interface OpenTurn {
+  id: string;                             // `${sessionId}:turn:${uuid of the row that opened it}`
+  started: number;
+  last: number;                           // newest user/assistant row time
+  ended: number | null;
+  duration: number | null;                // turn_duration.durationMs
+  outcome: TurnRow["outcome"];
+  call: boolean;                          // a call is bound to it (a turn is stored only with a call or an error)
+  pre: number | null; post: number | null;           // compact_boundary figures, last wins
+  hook: number | null; tracker: number | null;       // stop_hook_summary sums: all hooks, our own hook
+}
 
 export interface ClaudeFileState {
   v: 1; line: number; firstTs: number | null; lastTs: number | null; model: string | null;
@@ -137,7 +147,8 @@ export interface ParseOutput {
   continued: string[];                    // call ids whose first row was in an earlier chunk: `preview` holds only this chunk's text
   steps: ToolStepRow[];                   // each tool_use in this chunk, already closed by its result when that is in this chunk too
   late: StepResult[];                     // results whose tool_use is not in this chunk: the caller applies them to the stored step
-  turns: TurnRow[]; state: ClaudeFileState;
+  turns: TurnRow[];                       // each turn changed in this chunk that has a call or an error, last version
+  state: ClaudeFileState;
   info: { cwd: string | null; entrypoint: string | null };
 }
 
@@ -148,6 +159,9 @@ const KEEP_OPEN_STEPS = 64;
 // Claude Code writes API errors and aborts as assistant rows under this pseudo-model.
 const SYNTHETIC_MODEL = "<synthetic>";
 const LINE_TYPES = new Set(["assistant", "user", "system", "api-request"]);
+// Subagent files have no turn_duration: their turn ends with one of these tools.
+const HANDBACK_TOOLS = new Set(["SubagentHandback", "StructuredOutput"]);
+const TRACKER_HOOK = "agent-monitor-hook";
 
 type Obj = Record<string, unknown>;
 
@@ -161,8 +175,10 @@ export function newClaudeState(): ClaudeFileState {
 
 const isObj = (v: unknown): v is Obj => v !== null && typeof v === "object" && !Array.isArray(v);
 const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
-// A counter that is not a non-negative safe integer reads as 0 (validateSyncRow accepts nothing else).
-const count = (v: unknown): number => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : 0);
+// A non-negative safe integer, else null (validateSyncRow accepts nothing else).
+const whole = (v: unknown): number | null => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : null);
+// A counter that is not a non-negative safe integer reads as 0.
+const count = (v: unknown): number => whole(v) ?? 0;
 const sameSession = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
 
 function parseObj(text: string): Obj | null {
@@ -242,6 +258,76 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     else late.push(r);
   };
 
+  // Turns, in file order (never in a provisional pass). A replaced turn object keeps its last version here.
+  const changed = new Map<string, OpenTurn>();
+  const mark = (t: OpenTurn) => { changed.set(t.id, t); };
+  const openTurn = (): OpenTurn | null => (state.turn?.outcome === "running" ? state.turn : null);
+  const touchLast = (t: OpenTurn, at: number) => {
+    if (at > t.last) { t.last = at; mark(t); }
+  };
+  const startTurn = (uuid: string, at: number): OpenTurn => {
+    // A turn with no call and no error is never stored: its compaction figures wait for the next one.
+    const prev = state.turn;
+    if (prev && !stored(prev) && (prev.pre !== null || prev.post !== null)) {
+      state.pendingCompact ??= { pre: prev.pre, post: prev.post };
+    }
+    const pending = state.pendingCompact;
+    state.pendingCompact = null;
+    const t: OpenTurn = { id: `${ctx.sessionId}:turn:${uuid}`, started: at, last: at, ended: null, duration: null, outcome: "running",
+      call: false, pre: pending?.pre ?? null, post: pending?.post ?? null, hook: null, tracker: null };
+    state.turn = t;
+    mark(t);
+    return t;
+  };
+  // Closing a turn leaves none of its steps running: each one still open ends with an unknown outcome.
+  const closeTurn = (t: OpenTurn, outcome: "completed" | "aborted" | "error", at: number) => {
+    if (t.outcome !== "running") return;
+    t.outcome = outcome;
+    t.ended = at;
+    mark(t);
+    for (const stepId of [...state.openSteps]) {
+      closeStep({ step_id: stepId, ended_at: null, outcome: "unknown", native_duration_ms: null, result_preview: null, result_bytes: null });
+    }
+  };
+  const systemRow = (row: Obj, at: number) => {
+    const t = state.turn;
+    switch (row.subtype) {
+      case "turn_duration": {
+        const ms = whole(row.durationMs);
+        if (ms === null) skip("malformed");
+        else if (!t || t.duration !== null) skip("orphan_marker");
+        else {
+          closeTurn(t, "completed", at);          // an error outcome stays
+          t.duration = ms;
+          t.ended = at;
+          mark(t);
+        }
+        return;
+      }
+      case "stop_hook_summary": {
+        if (!t) { skip("orphan_marker"); return; }
+        for (const hook of Array.isArray(row.hookInfos) ? row.hookInfos : []) {
+          if (!isObj(hook)) continue;
+          const ms = whole(hook.durationMs);
+          if (ms === null) continue;
+          t.hook = addMs(t.hook, ms);
+          if (typeof hook.command === "string" && hook.command.includes(TRACKER_HOOK)) t.tracker = addMs(t.tracker, ms);
+          mark(t);
+        }
+        return;
+      }
+      case "compact_boundary": {
+        const meta = row.compactMetadata;
+        if (!isObj(meta)) { skip("malformed"); return; }
+        const figures = { pre: whole(meta.preTokens), post: whole(meta.postTokens) };
+        const open = openTurn();
+        if (open) { open.pre = figures.pre; open.post = figures.post; mark(open); }
+        else state.pendingCompact = figures;
+        return;
+      }
+    }
+  };
+
   for (const raw of lines) {
     const line = ++state.line;
     const row = parseObj(raw.text);
@@ -262,14 +348,29 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     }
 
     const at = rowTime(row);
-    if (at === null || !str(row.uuid)) { skip("malformed"); continue; }
+    const uuid = str(row.uuid);
+    if (at === null || !uuid) { skip("malformed"); continue; }
     if (state.firstTs === null || at < state.firstTs) state.firstTs = at;
     if (state.lastTs === null || at > state.lastTs) state.lastTs = at;
     info.cwd ??= str(row.cwd);
     info.entrypoint ??= str(row.entrypoint);
+    if (type === "system") {
+      if (!ctx.provisional) systemRow(row, at);
+      continue;
+    }
+    const current = ctx.provisional ? null : openTurn();
     if (type === "user") {
-      // Tool results. Only timestamped event rows count: api-request-blob copies never reach here.
       const results = toolResults(row);
+      // Turn bounds: tool results and the compaction summary never start a turn; a meta row starts one only when none is open.
+      const opener = !ctx.provisional && results.length === 0 && row.isCompactSummary !== true;
+      if (current && opener && row.isMeta !== true) {
+        // A new prompt: the open turn was abandoned if it had a call, else it is replaced.
+        if (current.call) closeTurn(current, "aborted", current.last);
+        startTurn(uuid, at);
+      } else if (current) touchLast(current, at);
+      else if (opener) startTurn(uuid, at);
+
+      // Tool results. Only timestamped event rows count: api-request-blob copies never reach here.
       const tur = isObj(row.toolUseResult) ? row.toolUseResult : null;
       for (const block of results) {
         const stepId = str(block.tool_use_id);
@@ -286,7 +387,7 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
       }
       continue;
     }
-    if (type !== "assistant") continue;         // system rows: Task 3
+    if (current) touchLast(current, at);
 
     // Assistant gate.
     const copiedFrom = row.requestSessionId;
@@ -297,7 +398,11 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     const model = str(message.model);
     const usage = message.usage;
     if (!id || !model || (usage != null && !isObj(usage))) { skip("malformed"); continue; }
-    if (model === SYNTHETIC_MODEL) { skip("synthetic"); continue; }
+    if (model === SYNTHETIC_MODEL) {
+      if (current && row.isApiErrorMessage === true) closeTurn(current, "error", at);   // the final API error ends the turn
+      skip("synthetic");
+      continue;
+    }
     if (!isObj(usage)) { skip("no_usage"); continue; }
     if (state.dropped.includes(id)) continue;
     let call = state.calls[id];
@@ -314,6 +419,7 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
       texts.set(id, []);
       if (call) continued.push(id);
     }
+    const firstRow = !call;
     if (!call) {
       call = { model, first: at, last: at, usage: readUsage(usage), stop: null, skill: null, plugin: null,
         ref: null, started: null, src: { path: ctx.relPath, offset: raw.offset, line }, turn: null };
@@ -328,6 +434,23 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     if (call.started === null && call.ref !== null && call.ref in state.requests) call.started = state.requests[call.ref];
     touch(state.calls, id, call);
     texts.get(id)!.push(...replyText(message));
+
+    if (!ctx.provisional) {
+      if (firstRow) {
+        // The first row binds the call to the open turn for good, opening one if none is.
+        const t = current ?? startTurn(uuid, at);
+        call.turn = t.id;
+        if (!t.call) { t.call = true; mark(t); }
+      }
+      const own = state.turn?.id === call.turn ? state.turn : null;
+      if (own) {
+        // A later row moves its own turn's last row time, and its end while no turn_duration has fixed it.
+        touchLast(own, at);
+        if (own.outcome !== "running" && own.duration === null && own.ended !== null && at > own.ended) { own.ended = at; mark(own); }
+        // Before this row's steps open, so the tool that hands a subagent back keeps its own step.
+        if (message.stop_reason === "end_turn" || (ctx.sidechain && handsBack(message.content))) closeTurn(own, "completed", at);
+      }
+    }
 
     // Each tool_use block opens a step.
     for (const block of Array.isArray(message.content) ? message.content : []) {
@@ -346,7 +469,34 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
   keepNewest(state.calls, KEEP_CALLS);
   keepNewest(state.requests, KEEP_REQUESTS);
   if (state.openSteps.length > KEEP_OPEN_STEPS) state.openSteps.splice(0, state.openSteps.length - KEEP_OPEN_STEPS);
-  return { calls, continued, steps: [...steps.values()], late, turns: [], state, info };
+  const turns = [...changed.values()].filter(stored).map((t) => toTurn(t, ctx));
+  return { calls, continued, steps: [...steps.values()], late, turns, state, info };
+}
+
+/** A turn is stored only once it has a call or an error. */
+function stored(t: OpenTurn): boolean {
+  return t.call || t.outcome === "error";
+}
+
+function toTurn(t: OpenTurn, ctx: ClaudeFileCtx): TurnRow {
+  return {
+    provider: "anthropic", turn_id: t.id, session_id: ctx.sessionId, agent_id: ctx.agentId,
+    started_at: t.started, ended_at: t.ended, duration_ms: t.duration, ttft_ms: null, outcome: t.outcome,
+    compact_pre_tokens: t.pre, compact_post_tokens: t.post, hook_ms: t.hook, tracker_hook_ms: t.tracker,
+    origin: (t.ended ?? t.last) < ctx.cutoverAt ? "backfill" : "live",
+    updated_at: ctx.now,
+  };
+}
+
+/** A sum of milliseconds that stays a safe integer; an overflowing addend is dropped. */
+function addMs(sum: number | null, ms: number): number {
+  const next = (sum ?? 0) + ms;
+  return Number.isSafeInteger(next) ? next : (sum ?? 0);
+}
+
+/** Whether an assistant row holds a tool_use that hands a subagent's turn back. */
+function handsBack(content: unknown): boolean {
+  return Array.isArray(content) && content.some((b) => isObj(b) && b.type === "tool_use" && typeof b.name === "string" && HANDBACK_TOOLS.has(b.name));
 }
 
 function toRow(id: string, call: OpenCall, text: string[], ctx: ClaudeFileCtx): ModelCallRow {
