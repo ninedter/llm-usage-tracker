@@ -219,36 +219,46 @@ const insertTombstone = `INSERT INTO sync_deletions (machine_id, table_name, row
 
 export function deleteSyncedRows(table: DeletionTable, keys: unknown[][], machineId = LOCAL_MACHINE_ID): number {
   if (!keys.length) return 0;
+  const needsRoster = machineId === LOCAL_MACHINE_ID &&
+    (table === "token_usage" || keys.some(key => key?.[0] === "anthropic"));
+  const hookSessions = needsRoster ? new Set(grokHookSessionIds()) : undefined;
   const db = getDb();
   return db.transaction(() => {
-    let count = 0;
-    let hookSessions: Set<string> | undefined;
-    for (const key of keys) {
-      const encoded = encodeDeletionKey(table, key);
-      const row = prepare(db, deleteTargetSql(table) + " RETURNING provider, session_id, updated_at")
-        .get(machineId, ...key) as { provider: string; session_id: string; updated_at: number } | undefined;
-      if (!row) continue;
-      const deletedAt = Math.max(Date.now(), row.updated_at + 1);
-      prepare(db, `${insertTombstone} deleted_at = MAX(excluded.deleted_at, sync_deletions.deleted_at + 1)`)
-        .run(machineId, table, encoded, deletedAt);
-      if (machineId === LOCAL_MACHINE_ID) {
-        const flag = "telemetry_excluded_deletion:" + JSON.stringify([machineId, table, key]);
-        if (row.provider === "anthropic") hookSessions ??= new Set(grokHookSessionIds());
-        if (row.provider === "anthropic" && hookSessions?.has(row.session_id)) {
-          setSetting(flag, "1");
-        } else {
-          prepare(db, "DELETE FROM app_settings WHERE key = ?").run(flag);
-        }
-      }
-      count++;
-    }
-    return count;
+    return deleteRowsWithRoster(db, table, keys, machineId, hookSessions);
   }).immediate();
+}
+
+function deleteRowsWithRoster(
+  db: Database.Database, table: DeletionTable, keys: unknown[][], machineId: string, hookSessions?: Set<string>,
+): number {
+  let count = 0;
+  for (const key of keys) {
+    const encoded = encodeDeletionKey(table, key);
+    const row = prepare(db, deleteTargetSql(table) + " RETURNING provider, session_id, updated_at")
+      .get(machineId, ...key) as { provider: string; session_id: string; updated_at: number } | undefined;
+    if (!row) continue;
+    const deletedAt = Math.max(Date.now(), row.updated_at + 1);
+    prepare(db, `${insertTombstone} deleted_at = MAX(excluded.deleted_at, sync_deletions.deleted_at + 1)`)
+      .run(machineId, table, encoded, deletedAt);
+    if (machineId === LOCAL_MACHINE_ID) {
+      const flag = "telemetry_excluded_deletion:" + JSON.stringify([machineId, table, key]);
+      if (row.provider === "anthropic" && hookSessions?.has(row.session_id)) {
+        setSetting(flag, "1");
+      } else {
+        prepare(db, "DELETE FROM app_settings WHERE key = ?").run(flag);
+      }
+    }
+    count++;
+  }
+  return count;
 }
 
 export function applyDeletionTombstone(
   table: DeletionTable, key: unknown[], deletedAt: number, machineId: string,
 ): "deleted" | "retained" | "stale" {
+  if (!Number.isSafeInteger(deletedAt) || deletedAt < 0) {
+    throw new RangeError("deletedAt must be a non-negative safe integer");
+  }
   const encoded = encodeDeletionKey(table, key);
   const db = getDb();
   return db.transaction(() => {
@@ -262,6 +272,7 @@ export function applyDeletionTombstone(
 
 export function deriveTokenUsage(sessionId: string, provider: DbProvider, machineId = LOCAL_MACHINE_ID): void {
   const db = getDb();
+  const hookSessions = machineId === LOCAL_MACHINE_ID && provider === "anthropic" ? new Set(grokHookSessionIds()) : undefined;
   db.transaction(() => {
     const totals = prepare(db, `
       SELECT model, SUM(input_tokens) AS input_tokens, SUM(output_tokens) AS output_tokens,
@@ -295,7 +306,7 @@ export function deriveTokenUsage(sessionId: string, provider: DbProvider, machin
     const staleKeys = Array.from(remaining.values())
       .filter(row => row.provider === provider)
       .map(row => [sessionId, row.model]);
-    deleteSyncedRows("token_usage", staleKeys, machineId);
+    deleteRowsWithRoster(db, "token_usage", staleKeys, machineId, hookSessions);
   }).immediate();
 }
 

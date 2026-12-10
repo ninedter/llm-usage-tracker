@@ -1174,11 +1174,9 @@ export function maybeRollupRange(from: number, to: number, nowMs = Date.now()): 
 export function purgeOlderThan(cutoffMs: number, opts?: { vacuum?: boolean }): import("@/types").PurgeResult {
   const d = getDb();
   const before = dbFileBytes();
-  const deleted = d.transaction(() => {
-    const oldest = (d.prepare("SELECT MIN(started_at) m FROM sessions WHERE started_at < ?").get(cutoffMs) as { m: number | null }).m;
-    if (oldest != null) rollupRangeChunked(oldest, cutoffMs);
-    return purgeAtSnapshot(cutoffMs, true);
-  }).immediate();
+  const oldest = (d.prepare("SELECT MIN(started_at) m FROM sessions WHERE started_at < ?").get(cutoffMs) as { m: number | null }).m;
+  if (oldest != null) rollupRangeChunked(oldest, cutoffMs);
+  const deleted = deleteBefore(cutoffMs);
   if (opts?.vacuum) d.exec("VACUUM");
   const after = dbFileBytes();
   return { deleted, bytes_freed: Math.max(0, before - after) };

@@ -217,6 +217,24 @@ describe("previewPurge / deleteBefore", () => {
 });
 
 describe("purgeOlderThan / purgeEverything", () => {
+  it("commits each rollup chunk before starting the purge", () => {
+    const day = 86400000;
+    seedSession("first", 0);
+    seedTokenUsage("first", "first-model");
+    seedSession("later", 93 * day);
+    seedTokenUsage("later", "later-model");
+    const d = db.getDb();
+    d.exec(`CREATE TEMP TRIGGER fail_later BEFORE INSERT ON daily_usage WHEN NEW.model = 'later-model'
+      BEGIN SELECT RAISE(ABORT, 'later chunk failed'); END`);
+    try {
+      expect(() => db.purgeOlderThan(94 * day)).toThrow("later chunk failed");
+      expect(d.prepare("SELECT model FROM daily_usage").pluck().all()).toEqual(["first-model"]);
+      expect(d.prepare("SELECT count(*) FROM sessions").pluck().get()).toBe(2);
+    } finally {
+      d.exec("DROP TRIGGER fail_later");
+    }
+  });
+
   it("rolls a >92-day-old span into daily_usage before deleting, and keeps the summary", () => {
     const oldDay = new Date("2026-01-01T12:00:00").getTime();
     seedSession("old", oldDay);

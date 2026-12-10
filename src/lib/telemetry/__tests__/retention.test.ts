@@ -137,6 +137,24 @@ it("keeps the previous successful sweep time when a sweep fails", () => {
   expect(readCall().preview).toBe("reply");
 });
 
+it("arms the daily retry when the startup sweep fails", async () => {
+  const { startPreviewMaintenance } = await import("../retention");
+  const busy = new Error("SQLITE_BUSY");
+  const read = vi.spyOn(db, "getSetting").mockImplementationOnce(() => { throw busy; });
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(() => startPreviewMaintenance()).not.toThrow();
+    expect(log).toHaveBeenCalledWith("[telemetry] preview maintenance failed", busy);
+    expect(vi.getTimerCount()).toBe(1);
+    vi.advanceTimersByTime(day);
+    expect(db.getSetting("last_preview_clear_at")).toBe(String(cutoff + day));
+  } finally {
+    log.mockRestore();
+    read.mockRestore();
+    delete (globalThis as Record<symbol, unknown>)[Symbol.for("llm-usage-tracker.preview-maintenance")];
+  }
+});
+
 it.each(["hub", "collector"])("runs before forwarding and daily without requests on the %s", async role => {
   vi.stubEnv("NEXT_RUNTIME", "nodejs");
   vi.stubEnv("HUB_URL", role === "collector" ? "https://hub.invalid" : "");

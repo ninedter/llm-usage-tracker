@@ -34,15 +34,17 @@ export function clearPreviewsIfDue(nowMs: number): void {
   }).immediate();
 }
 
+function runPreviewMaintenance(): void {
+  try {
+    clearPreviewsIfDue(Date.now());
+  } catch (error) {
+    console.error("[telemetry] preview maintenance failed", error);
+  }
+}
+
 export function startPreviewMaintenance(): void {
-  clearPreviewsIfDue(Date.now());
+  runPreviewMaintenance();
   if (globals[timerKey]) return;
-  globals[timerKey] = setInterval(() => {
-    try {
-      clearPreviewsIfDue(Date.now());
-    } catch (error) {
-      console.error("[telemetry] preview maintenance failed", error);
-    }
-  }, intervalMs);
+  globals[timerKey] = setInterval(runPreviewMaintenance, intervalMs);
   globals[timerKey].unref();
 }

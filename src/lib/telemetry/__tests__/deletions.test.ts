@@ -5,7 +5,7 @@ import type Database from "better-sqlite3";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { call, step, turn } from "./fixtures/rows";
 
-vi.mock("@/lib/monitor/grok-live", () => ({ grokHookSessionIds: () => ["hook-copy"] }));
+vi.mock("@/lib/monitor/grok-live", () => ({ grokHookSessionIds: vi.fn(() => ["hook-copy"]) }));
 
 let store: typeof import("../store");
 let d: Database.Database;
@@ -134,6 +134,37 @@ it.each(tables)("applies transmitted %s versions only in the sender's scope", ta
   expect(tombstone("remote", table, key)).toEqual(latest);
   expect(version.get("remote")).toBe(121);
   expect(version.get("local")).toBe(50);
+});
+
+it.each(["direct", "derived"])("reads the Grok roster outside the %s deletion transaction", async path => {
+  const { grokHookSessionIds } = await import("@/lib/monitor/grok-live");
+  const states: boolean[] = [];
+  vi.mocked(grokHookSessionIds).mockImplementationOnce(() => {
+    states.push(d.inTransaction);
+    return ["hook-copy"];
+  });
+  const row = call({ session_id: "hook-copy" });
+  store.upsertModelCall(row);
+  if (path === "direct") {
+    store.deleteSyncedRows("model_calls", [[row.provider, row.call_id]]);
+  } else {
+    d.prepare("INSERT INTO token_usage (session_id, model, provider, updated_at) VALUES (?, 'old', ?, 100)").run(row.session_id, row.provider);
+    store.deriveTokenUsage(row.session_id, row.provider);
+  }
+  expect(states).toEqual([false]);
+});
+
+it.each([NaN, Infinity, -Infinity, -1, 0.5, Number.MAX_SAFE_INTEGER + 1])("rejects invalid deletion time %s before writing", at => {
+  const key = seed("model_calls", "remote", 100);
+  expect(() => store.applyDeletionTombstone("model_calls", key, at, "remote")).toThrow(RangeError);
+  expect(tombstone("remote", "model_calls", key)).toBeUndefined();
+  expect(store.listSessionCalls("s", "remote")).toHaveLength(1);
+});
+
+it("accepts both safe deletion timestamp boundaries", () => {
+  const key = seed("model_calls", "remote", 100);
+  expect(store.applyDeletionTombstone("model_calls", key, 0, "remote")).toBe("retained");
+  expect(store.applyDeletionTombstone("model_calls", key, Number.MAX_SAFE_INTEGER, "remote")).toBe("deleted");
 });
 
 it("flags a local anthropic hook copy, clears an included replacement, and includes canonical xai", () => {

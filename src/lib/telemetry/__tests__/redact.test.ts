@@ -215,6 +215,24 @@ describe("telemetry redaction", () => {
     expect(runHook([], [capped]).masks).toEqual([[maskSecrets(capped), maskSecrets(capped)]]);
   });
 
+  it("masks space-separated long credential flags in TypeScript and the Python hook", () => {
+    const cases = [
+      ...["password", "db-password", "passwd", "client-secret", "npm-token", "api-token",
+        "api-key", "apikey", "api_key", "access-key", "access_key", "private-key"].map(flag =>
+        ["--" + flag + " abc", "--" + flag + " [REDACTED]"]),
+      ['cmd --api-token "a b" tail', "cmd --api-token [REDACTED] tail"],
+      ["--password\t'hunter2 abc' --npm-token abc", "--password\t[REDACTED] --npm-token [REDACTED]"],
+      ["--token-file ./path --password-stdin --secret-name foo -p abc", "--token-file ./path --password-stdin --secret-name foo -p abc"],
+      ["--api-token=abc", "[REDACTED]"],
+      ["--password Authorization: Bearer abc", "--password [REDACTED]"],
+    ];
+    const inputs = cases.map(([input]) => input);
+    const expected = cases.map(([, masked]) => masked);
+    expect.soft(inputs.map(maskSecrets)).toEqual(expected);
+    expect(runHook([], inputs).masks).toEqual(expected.map(masked => [masked, masked]));
+    expect(expected.map(maskSecrets)).toEqual(expected);
+  });
+
   it("filters nested tool maps while retaining original byte counts", () => {
     expect(DROP_FIELDS).toEqual(["session-owner", "session_context", "instructions", "wireToolInputs"]);
     expect(ENV_ALLOWLIST).toEqual([

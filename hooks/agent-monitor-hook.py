@@ -69,7 +69,7 @@ try:
     with open(os.path.join(os.path.dirname(__file__), "secret-patterns.json"), encoding="utf-8") as f:
         SECRET_PATTERNS = tuple(
             (re.compile(rule["pattern"], re.ASCII | (re.I if "i" in rule["flags"] else 0)),
-             rule["replacement"])
+             re.sub(r"\$(\d+)", lambda m: r"\g<" + m[1] + ">", rule["replacement"]))
             for rule in json.load(f)
         )
 except (OSError, ValueError, KeyError, TypeError, re.error):
