@@ -2,7 +2,10 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
+import { call, sample, step, turn } from "@/lib/telemetry/__tests__/fixtures/rows";
+import type { RowOrigin } from "@/types";
 
+let store: typeof import("@/lib/telemetry/store");
 let dir: string;
 let db: typeof import("@/lib/db");
 let outbox: typeof import("@/lib/sync/outbox");
@@ -16,6 +19,7 @@ beforeEach(async () => {
   vi.resetModules();
   db = await import("@/lib/db");
   outbox = await import("@/lib/sync/outbox");
+  store = await import("@/lib/telemetry/store");
 });
 
 afterEach(() => {
@@ -39,7 +43,207 @@ function event(sourceId: string | null, machineId = "local") {
   db.getDb().prepare("INSERT INTO agent_events (agent_id, session_id, machine_id, source_id, event_type, timestamp, created_at) VALUES ('a', 's', ?, ?, 'tool_call', 1, 1)").run(machineId, sourceId);
 }
 
+async function restart() {
+  db.getDb().close();
+  vi.resetModules();
+  db = await import("@/lib/db");
+  outbox = await import("@/lib/sync/outbox");
+  store = await import("@/lib/telemetry/store");
+}
+
+function grokHook() {
+  const path = join(dir, "grok", "project", "hook-copy");
+  mkdirSync(path, { recursive: true });
+  writeFileSync(join(path, "events.jsonl"), "{}\n");
+}
+
+const initial = { seq: -1, rowid: 0 };
+
 describe("collector outbox", () => {
+  it("acknowledges live and backfill cursors independently", async () => {
+    const liveRow = call({ call_id: "live", request_count: 2, cache_write_1h_tokens: 0,
+      attribution_plugin: "demo", service_tier: "standard", speed: "fast" });
+    const historyRow = call({ call_id: "history", origin: "backfill", request_count: 3, model: "mixed:a+b",
+      model_usage: JSON.stringify(Object.fromEntries(["a", "b"].map(model =>
+        [model, { input: 0, output: 0, cache_read: 0, cache_write: 0, reasoning: 0 }]))) });
+    store.upsertModelCall(historyRow);
+    store.upsertModelCall(liveRow);
+    const live = outbox.readOutboxPage(1, ["model_calls"]);
+    expect(live.batch.model_calls?.map(row => row.call_id)).toEqual(["live"]);
+    expect(live.batch.model_calls).toEqual([liveRow]);
+    expect(Object.keys(live.next)).toEqual(["model_calls"]);
+    expect(outbox.readOutboxPage(1, ["model_calls_backfill", "model_calls"])).toEqual(live);
+    outbox.commitOutboxPage(live);
+    expect(db.getSyncCursor("model_calls_backfill")).toEqual(initial);
+    await restart();
+    const history = outbox.readOutboxPage(1, ["model_calls_backfill"]);
+    expect(history.batch.model_calls).toEqual([historyRow]);
+    expect(history.batch).not.toHaveProperty("model_calls_backfill");
+    outbox.commitOutboxPage(history);
+    expect(db.getSyncCursor("model_calls")).toEqual(live.next.model_calls);
+    expect(db.getSyncCursor("model_calls_backfill")).toEqual(history.next.model_calls_backfill);
+  });
+
+  it.each(["model_calls", "tool_steps", "turns"] as const)(
+    "resumes tied %s rows by origin and acknowledges filtered candidates", async table => {
+      grokHook();
+      const addSession = db.getDb().prepare("INSERT INTO sessions (id, provider, started_at, updated_at) VALUES (?, ?, 1, 1)");
+      addSession.run("hook-copy", "anthropic");
+      addSession.run("canonical-grok", "xai");
+      const history = `${table}_backfill` as const;
+      const seed = (id: string, origin: RowOrigin, sessionId: string, machineId = "local") => {
+        const common = { origin, session_id: sessionId, provider: id === "canonical" ? "xai" as const : "anthropic" as const };
+        if (table === "model_calls") store.upsertModelCall(call({ ...common, call_id: id }), machineId);
+        if (table === "tool_steps") store.upsertToolStep(step({ ...common, step_id: id }), machineId);
+        if (table === "turns") store.upsertTurn(turn({ ...common, turn_id: id }), machineId);
+      };
+      for (const origin of ["backfill", "live"] as const) {
+        seed(`hidden-${origin}`, origin, "hook-copy");
+        seed(`visible-${origin}`, origin, "normal");
+        seed(`remote-${origin}`, origin, "normal", "remote");
+      }
+      seed("canonical", "live", "canonical-grok");
+      db.getDb().prepare(`UPDATE ${table} SET sync_seq = 0`).run();
+      for (const stream of [table, history]) {
+        const filtered = outbox.readOutboxPage(1, [stream]);
+        expect(filtered.batch[table]).toEqual([]);
+        expect(filtered.more).toBe(true);
+        expect(filtered.next[stream]).toMatchObject({ seq: 0 });
+        expect(outbox.readOutboxPage(1, [stream])).toEqual(filtered);
+        const visible = outbox.readOutboxPage(1, [stream], filtered.next);
+        expect(visible.batch[table]).toMatchObject([{ session_id: "normal", origin: stream === table ? "live" : "backfill" }]);
+        expect(visible.next[stream]!.rowid).toBeGreaterThan(filtered.next[stream]!.rowid);
+        expect(db.getSyncCursor(stream)).toEqual(initial);
+        outbox.commitOutboxPage(filtered);
+        await restart();
+        expect(outbox.readOutboxPage(1, [stream])).toEqual(visible);
+        outbox.commitOutboxPage(visible);
+      }
+      const last = outbox.readOutboxPage(2, [history, table]);
+      expect(last.batch[table]).toMatchObject([{ provider: "xai", session_id: "canonical-grok" }]);
+      expect(last.more).toBe(false);
+    });
+
+  it("shares remaining wire capacity with history for each twin", () => {
+    for (const [origin, ids] of [["live", ["l"]], ["backfill", ["a", "b"]]] as const) {
+      for (const id of ids) {
+        store.upsertModelCall(call({ origin, call_id: id }));
+        store.upsertToolStep(step({ origin, step_id: id }));
+        store.upsertTurn(turn({ origin, turn_id: id }));
+      }
+    }
+    const monitor = outbox.readOutboxPage(2, outbox.MONITOR_STREAMS);
+    expect(Object.keys(monitor.next).sort()).toEqual(["model_calls", "tool_steps", "turns"]);
+    expect(monitor.more).toBe(false);
+    const first = outbox.readOutboxPage(2);
+    for (const table of ["model_calls", "tool_steps", "turns"] as const) {
+      expect(first.batch[table]?.map(row => row.origin)).toEqual(["live", "backfill"]);
+    }
+    expect(first.more).toBe(true);
+    outbox.commitOutboxPage(first);
+    const second = outbox.readOutboxPage(2);
+    expect(second.batch.model_calls).toEqual([call({ origin: "backfill", call_id: "b" })]);
+    expect(second.batch.tool_steps).toEqual([step({ origin: "backfill", step_id: "b" })]);
+    expect(second.batch.turns).toEqual([turn({ origin: "backfill", turn_id: "b" })]);
+    expect(second.more).toBe(false);
+  });
+
+  it("pages only collector quota observations across acknowledgements and restarts", async () => {
+    const insert = db.getDb().prepare(`INSERT INTO quota_samples
+      (machine_id, provider, account_key, window_key, observed_at, resets_at, used_percent, source, thread_id)
+      VALUES (?, @provider, @account_key, @window_key, @observed_at, @resets_at, @used_percent, @source, @thread_id)`);
+    const file = sample({ observed_at: 3, source: "file" });
+    const rollout = sample({ observed_at: 4 });
+    for (const row of [sample({ observed_at: 1, source: "poll" }), sample({ observed_at: 2, source: "heartbeat" }), file, rollout]) {
+      insert.run("local", row);
+    }
+    insert.run("remote", file);
+    db.getDb().prepare("UPDATE quota_samples SET sync_seq = 0").run();
+    expect(outbox.readOutboxPage(1, outbox.MONITOR_STREAMS).more).toBe(false);
+    for (const expected of [[], [], [file], [rollout]]) {
+      const page = outbox.readOutboxPage(1, ["quota_samples"]);
+      expect(page.batch.quota_samples).toEqual(expected);
+      expect(page.next.quota_samples!.seq).toBe(0);
+      expect(outbox.readOutboxPage(1, ["quota_samples"])).toEqual(page);
+      const next = outbox.readOutboxPage(1, ["quota_samples"], page.next);
+      outbox.commitOutboxPage(page);
+      await restart();
+      expect(outbox.readOutboxPage(1, ["quota_samples"])).toEqual(next);
+    }
+    expect(outbox.readOutboxPage(1).more).toBe(false);
+  });
+
+  it("sends tied local deletions on monitor and full pages with a durable cursor", async () => {
+    const insert = db.getDb().prepare("INSERT INTO sync_deletions (machine_id, table_name, row_key, deleted_at) VALUES (?, 'turns', ?, 20)");
+    const expected = ["a", "b"].map(id => ({ table_name: "turns", row_key: JSON.stringify(["openai", id]), deleted_at: 20 }));
+    const rowids = expected.map(row => Number(insert.run("local", row.row_key).lastInsertRowid));
+    insert.run("remote", expected[0].row_key);
+    db.getDb().prepare("UPDATE sync_deletions SET sync_seq = 0").run();
+    for (const [index, row] of expected.entries()) {
+      const page = outbox.readOutboxPage(1, ["deletions"]);
+      expect(page.batch.deletions).toEqual([row]);
+      expect(page.next).toEqual({ deletions: { seq: 0, rowid: rowids[index] } });
+      for (const streams of [outbox.MONITOR_STREAMS, outbox.ALL_SYNC_STREAMS]) {
+        const retry = outbox.readOutboxPage(1, streams);
+        expect(retry.batch.deletions).toEqual([row]);
+        expect(retry.next).toEqual(page.next);
+      }
+      const advanced = outbox.readOutboxPage(1, ["deletions"], page.next);
+      expect(advanced.batch.deletions).toEqual(expected.slice(index + 1));
+      expect(db.getSyncCursor("deletions")).toEqual(index ? { seq: 0, rowid: rowids[0] } : initial);
+      outbox.commitOutboxPage(page);
+      await restart();
+      expect(db.getSyncCursor("deletions")).toEqual(page.next.deletions);
+      expect(db.getSyncCursor("turns")).toEqual(initial);
+    }
+    expect(outbox.readOutboxPage(1).more).toBe(false);
+  });
+
+  it("remembers an excluded deletion after restart and forwards canonical Grok deletions", async () => {
+    grokHook();
+    for (const provider of ["anthropic", "xai"] as const) {
+      store.upsertModelCall(call({ provider, session_id: "hook-copy" }));
+      store.deleteSyncedRows("model_calls", [[provider, "c"]]);
+    }
+    rmSync(join(dir, "grok"), { recursive: true });
+    await restart();
+    const hidden = outbox.readOutboxPage(1, ["deletions"]);
+    expect(hidden.batch.deletions).toEqual([]);
+    expect(hidden.next.deletions).toBeDefined();
+    outbox.commitOutboxPage(hidden);
+    const visible = outbox.readOutboxPage(2, ["deletions"]);
+    expect(visible.batch.deletions).toEqual([{ table_name: "model_calls", row_key: '["xai","c"]', deleted_at: expect.any(Number) }]);
+    expect(visible.more).toBe(false);
+  });
+
+  it("expires live and historical previews at read time using one page cutoff", () => {
+    const now = 30 * 86_400_000 + 100;
+    for (const origin of ["live", "backfill"] as const) {
+      store.upsertModelCall(call({ origin, call_id: origin, ended_at: 100, preview: "reply" }));
+      for (const [i, timestamps] of [{ ended_at: 100, started_at: 1 }, { started_at: 100 }, { updated_at: 100 }].entries()) {
+        store.upsertToolStep(step({ origin, step_id: origin + i, ...timestamps, input_preview: "input", result_preview: "result" }));
+      }
+    }
+    for (const [time, expired] of [[now, false], [now + 1, true]] as const) {
+      const page = outbox.readOutboxPage(10, outbox.ALL_SYNC_STREAMS, {}, time);
+      expect(page.batch.model_calls?.map(row => row.preview)).toEqual(Array(2).fill(expired ? null : "reply"));
+      expect(page.batch.tool_steps?.map(row => [row.input_preview, row.result_preview]))
+        .toEqual(Array(6).fill(expired ? [null, null] : ["input", "result"]));
+    }
+  });
+
+  it("preserves the eight agent fields on repeated parent rows", () => {
+    session("s");
+    agent("parent");
+    const fields = { launch_method: "agent_tool", link_quality: "exact", link_parent_session_id: "s",
+      link_parent_agent_id: "grandparent", transcript_agent_id: "t", herdr_terminal: "term", model: "m", kind: "worker" };
+    db.getDb().prepare(`UPDATE agents SET ${Object.keys(fields).map(key => `${key} = @${key}`).join(", ")} WHERE id = 'parent'`).run(fields);
+    const first = outbox.readOutboxPage();
+    expect(first.batch.agents?.[0]).toMatchObject(fields);
+    outbox.commitOutboxPage(first);
+    agent("child", "parent");
+    expect(outbox.readOutboxPage().batch.agents?.[1]).toMatchObject(fields);
+  });
   it("reads only the Monitor streams when asked, and leaves other cursors alone", () => {
     session("s");
     agent("a");
@@ -103,6 +307,27 @@ describe("collector outbox", () => {
       `).all("local", 0, 0, 0, 500) as { detail: string }[];
       expect(plan.map(row => row.detail).join("\n")).toContain(`idx_${table}_sync`);
       expect(plan.map(row => row.detail).join("\n")).toContain("sync_seq>?");
+    }
+  });
+
+  it("seeks by machine, origin and sequence past 100,000 earlier backfill rows", () => {
+    db.getDb().exec(`WITH RECURSIVE history(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM history WHERE i<100000)
+      INSERT INTO model_calls (provider, call_id, session_id, agent_id, model, ended_at, origin, row_hash, updated_at)
+      SELECT 'openai', 'h' || i, 's', 'a', 'm', 1, 'backfill', 'hash', 1 FROM history`);
+    store.upsertModelCall(call());
+    const prepare = vi.spyOn(db.getDb(), "prepare");
+    const page = outbox.readOutboxPage(1, ["model_calls", "tool_steps", "turns"]);
+    const queries = prepare.mock.calls.map(([sql]) => String(sql));
+    prepare.mockRestore();
+    expect(page.batch.model_calls).toEqual([call()]);
+    for (const table of ["model_calls", "tool_steps", "turns"]) {
+      const sql = queries.find(query => new RegExp(`FROM ${table}\\b`).test(query));
+      expect(sql).toBeDefined();
+      const plan = db.getDb().prepare("EXPLAIN QUERY PLAN " + sql)
+        .all({ machineId: "local", origin: "live", seq: -1, rowid: 0, limit: 1, cutoff: 0 }) as { detail: string }[];
+      const detail = plan.map(row => row.detail).join("\n");
+      expect(detail).toMatch(/SEARCH .*machine_id=\? AND origin=\? AND sync_seq>\?/);
+      expect(detail).not.toMatch(/TEMP B-TREE/);
     }
   });
 

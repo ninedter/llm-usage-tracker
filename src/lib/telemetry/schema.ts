@@ -180,6 +180,9 @@ export function migrateTelemetryStorage(d: Database.Database): void {
     }
 
     d.exec(`
+      CREATE INDEX IF NOT EXISTS idx_model_calls_origin_sync ON model_calls(machine_id, origin, sync_seq);
+      CREATE INDEX IF NOT EXISTS idx_tool_steps_origin_sync ON tool_steps(machine_id, origin, sync_seq);
+      CREATE INDEX IF NOT EXISTS idx_turns_origin_sync ON turns(machine_id, origin, sync_seq);
       CREATE INDEX IF NOT EXISTS idx_model_calls_machine_session ON model_calls(machine_id, session_id);
       CREATE INDEX IF NOT EXISTS idx_model_calls_ended_at ON model_calls(ended_at);
       CREATE INDEX IF NOT EXISTS idx_model_calls_agent_id ON model_calls(agent_id);

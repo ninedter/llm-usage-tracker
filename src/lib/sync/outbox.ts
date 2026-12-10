@@ -1,7 +1,8 @@
 import { getDb, getSyncCursor, setSyncCursor } from "@/lib/db";
 import { LOCAL_MACHINE_ID, MAX_BATCH_SIZE } from "@/lib/machine";
 import { grokHookSessionIds } from "@/lib/monitor/grok-live";
-import type { SyncCursor, SyncStream } from "@/types";
+import { recordProjections } from "@/lib/telemetry/store";
+import type { ModelCallRow, QuotaSampleRow, SyncCursor, SyncStream, ToolStepRow, TurnRow } from "@/types";
 import type { SyncAgentRow, SyncBatch, SyncDailyRow, SyncEventRow, SyncSessionRow, SyncTokenRow } from "@/lib/sync/types";
 
 export interface OutboxPage {
@@ -10,25 +11,52 @@ export interface OutboxPage {
   more: boolean;
 }
 
-export const ALL_SYNC_STREAMS: readonly SyncStream[] = ["sessions", "agents", "events", "token_usage", "daily_usage"];
-export const MONITOR_STREAMS: readonly SyncStream[] = ["sessions", "agents", "events"];
+export const MONITOR_STREAMS: readonly SyncStream[] = [
+  "sessions", "agents", "events", "model_calls", "tool_steps", "turns", "deletions",
+];
+export const ALL_SYNC_STREAMS: readonly SyncStream[] = [
+  ...MONITOR_STREAMS, "token_usage", "daily_usage", "quota_samples",
+  "model_calls_backfill", "tool_steps_backfill", "turns_backfill",
+];
+
+type RecordRows = { model_calls: ModelCallRow; tool_steps: ToolStepRow; turns: TurnRow };
+type DeletionRow = NonNullable<SyncBatch["deletions"]>[number];
 
 type Keyed<T> = T & { _rowid: number; _seq: number };
 
+// Use the store's wire columns, replacing only the preview expressions at module load.
+function expiringProjection(projection: string, previews: string[], timestamp: string): string {
+  return projection.split(", ").map(column => previews.includes(column)
+    ? `CASE WHEN ${timestamp} < @cutoff THEN NULL ELSE ${column} END AS ${column}`
+    : column).join(", ");
+}
+
 const columns = {
   sessions: "id, status, project, cwd, entrypoint, provider, started_at, ended_at, updated_at, metadata",
-  agents: "id, session_id, parent_agent_id, type, subagent_type, description, status, current_tool, started_at, ended_at, metadata, created_at",
+  agents: "id, session_id, parent_agent_id, type, subagent_type, description, status, current_tool, started_at, ended_at, metadata, created_at, launch_method, link_quality, link_parent_session_id, link_parent_agent_id, transcript_agent_id, herdr_terminal, model, kind",
   token_usage: "session_id, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost, updated_at",
   daily_usage: "date, model, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost, session_count, tool_calls, tool_failures",
+  model_calls: expiringProjection(recordProjections.model_calls, ["preview"], "ended_at"),
+  tool_steps: expiringProjection(recordProjections.tool_steps, ["input_preview", "result_preview"], "COALESCE(ended_at, started_at, updated_at)"),
+  turns: recordProjections.turns,
+  quota_samples: "provider, account_key, window_key, used_percent, resets_at, observed_at, source, thread_id",
+  sync_deletions: `table_name, row_key, deleted_at, EXISTS (
+    SELECT 1 FROM app_settings
+    WHERE key = 'telemetry_excluded_deletion:' || json_array(machine_id, table_name, json(row_key))
+  ) AS _excluded`,
 } as const;
 
-function readKeyed<T>(stream: keyof typeof columns, limit: number, cursor: SyncCursor): Keyed<T>[] {
+function readKeyed<T>(
+  table: keyof typeof columns, limit: number, cursor: SyncCursor,
+  origin?: "live" | "backfill", cutoff?: number,
+): Keyed<T>[] {
   return getDb().prepare(`
-    SELECT rowid AS _rowid, sync_seq AS _seq, ${columns[stream]}
-    FROM ${stream}
-    WHERE machine_id = ? AND sync_seq >= ? AND (sync_seq > ? OR rowid > ?)
-    ORDER BY sync_seq, rowid LIMIT ?
-  `).all(LOCAL_MACHINE_ID, cursor.seq, cursor.seq, cursor.rowid, limit) as Keyed<T>[];
+    SELECT rowid AS _rowid, sync_seq AS _seq, ${columns[table]}
+    FROM ${table}
+    WHERE machine_id = @machineId ${origin ? "AND origin = @origin" : ""}
+      AND sync_seq >= @seq AND (sync_seq > @seq OR rowid > @rowid)
+    ORDER BY sync_seq, rowid LIMIT @limit
+  `).all({ machineId: LOCAL_MACHINE_ID, ...cursor, limit, origin, cutoff }) as Keyed<T>[];
 }
 
 function wire<T>(row: Keyed<T>): T {
@@ -70,14 +98,18 @@ export function readOutboxPage(
   limit = MAX_BATCH_SIZE,
   streams: readonly SyncStream[] = ALL_SYNC_STREAMS,
   cursorOverride: Partial<Record<SyncStream, SyncCursor>> = {},
+  nowMs = Date.now(),
 ): OutboxPage {
   if (!Number.isSafeInteger(limit) || limit < 1 || limit > MAX_BATCH_SIZE) {
     throw new RangeError(`Outbox page limit must be between 1 and ${MAX_BATCH_SIZE}`);
   }
 
-  const grokIds = streams.some(stream => stream !== "daily_usage") ? grokHookSessionIds() : [];
+  const needsHookSessions = streams.some(stream =>
+    stream !== "daily_usage" && stream !== "deletions" && stream !== "quota_samples");
+  const grokIds = needsHookSessions ? grokHookSessionIds() : [];
   const excluded = new Set<string>();
-  if (grokIds.length) {
+  if (grokIds.length && streams.some(stream =>
+    stream === "sessions" || stream === "agents" || stream === "events" || stream === "token_usage")) {
     const rows = getDb().prepare("SELECT id FROM sessions WHERE machine_id = ? AND provider = 'anthropic' AND id IN (SELECT value FROM json_each(?))")
       .all(LOCAL_MACHINE_ID, JSON.stringify(grokIds)) as { id: string }[];
     for (const row of rows) excluded.add(row.id);
@@ -106,15 +138,44 @@ export function readOutboxPage(
   const tokens = streams.includes("token_usage") ? readKeyed<SyncTokenRow>("token_usage", limit, cursor("token_usage")) : [];
   const daily = streams.includes("daily_usage") ? readKeyed<SyncDailyRow>("daily_usage", limit, cursor("daily_usage")) : [];
   const next: OutboxPage["next"] = {};
-  const sessionCursor = lastCursor(sessions);
-  const agentCursor = lastCursor(consumedAgents);
-  const tokenCursor = lastCursor(tokens);
-  const dailyCursor = lastCursor(daily);
-  if (sessionCursor) next.sessions = sessionCursor;
-  if (agentCursor) next.agents = agentCursor;
+  let more = consumedAgents.length < agentCandidates.length || events.length === limit;
+  function consume<T>(stream: SyncStream, rows: Keyed<T>[], capacity = limit) {
+    const last = lastCursor(rows);
+    if (last) next[stream] = last;
+    if (rows.length === capacity) more = true;
+  }
+  consume("sessions", sessions);
+  consume("agents", consumedAgents);
   if (events.length) next.events = { seq: events.at(-1)!._id, rowid: 0 };
-  if (tokenCursor) next.token_usage = tokenCursor;
-  if (dailyCursor) next.daily_usage = dailyCursor;
+  consume("token_usage", tokens);
+  consume("daily_usage", daily);
+
+  const hookSessions = new Set(grokIds);
+  const cutoff = nowMs - 30 * 86_400_000;
+  function readTwins<K extends keyof RecordRows>(table: K): RecordRows[K][] {
+    const rows: RecordRows[K][] = [];
+    for (const origin of ["live", "backfill"] as const) {
+      const stream: SyncStream = origin === "live" ? table : `${table}_backfill`;
+      const capacity = limit - rows.length;
+      if (!streams.includes(stream) || capacity === 0) continue;
+      const candidates = readKeyed<RecordRows[K]>(table, capacity, cursor(stream), origin, cutoff);
+      consume(stream, candidates, capacity);
+      for (const row of candidates) {
+        if (row.provider !== "anthropic" || !hookSessions.has(row.session_id)) rows.push(wire(row));
+      }
+    }
+    return rows;
+  }
+
+  const quotas = streams.includes("quota_samples")
+    ? readKeyed<QuotaSampleRow>("quota_samples", limit, cursor("quota_samples")) : [];
+  const deletions = streams.includes("deletions")
+    ? readKeyed<DeletionRow & { _excluded: number }>("sync_deletions", limit, cursor("deletions")) : [];
+  consume("quota_samples", quotas);
+  consume("deletions", deletions);
+  const modelCalls = readTwins("model_calls");
+  const toolSteps = readTwins("tool_steps");
+  const turns = readTwins("turns");
 
   return {
     batch: {
@@ -127,16 +188,22 @@ export function readOutboxPage(
       }),
       token_usage: tokens.filter(row => !excluded.has(row.session_id)).map(wire),
       daily_usage: daily.map(wire),
+      model_calls: modelCalls,
+      tool_steps: toolSteps,
+      turns,
+      quota_samples: quotas.filter(row => row.source === "file" || row.source === "rollout").map(wire),
+      deletions: deletions.filter(row => !row._excluded).map(({ table_name, row_key, deleted_at }) => ({
+        table_name, row_key, deleted_at,
+      })),
     },
     next,
-    more: sessions.length === limit || agentCandidates.length === limit || consumedAgents.length < agentCandidates.length ||
-      events.length === limit || tokens.length === limit || daily.length === limit,
+    more,
   };
 }
 
 export function commitOutboxPage(page: OutboxPage): void {
   getDb().transaction(() => {
-    for (const stream of ["sessions", "agents", "events", "token_usage", "daily_usage"] as const) {
+    for (const stream of ALL_SYNC_STREAMS) {
       const cursor = page.next[stream];
       if (cursor) setSyncCursor(stream, cursor);
     }
