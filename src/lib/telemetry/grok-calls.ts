@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import type { ModelCallRow, RowOrigin, ToolStepRow } from "@/types";
+import type { ModelCallRow, RowOrigin, ToolStepRow, TurnRow } from "@/types";
 import { toPreview } from "./redact";
 
 const modelName = /^[A-Za-z0-9][A-Za-z0-9 ._:/()+-]{0,63}$/;
@@ -278,4 +278,88 @@ export function parseGrokUpdates(
     }
   }
   return { steps: [...steps.values()], api, state: { reply } };
+}
+
+export interface GrokEventState {
+  open: { n: number; at: number; ttft: number | null; model: string | null } | null;
+  ends: Record<string, number>;
+}
+
+export const EMPTY_EVENT_STATE: GrokEventState = { open: null, ends: {} };
+
+function eventTurnRow(
+  open: NonNullable<GrokEventState["open"]>, ctx: GrokCtx, now: number,
+  ended: number | null = null, outcome: TurnRow["outcome"] = "running",
+): TurnRow {
+  return {
+    provider: "xai", session_id: ctx.sessionId, agent_id: ctx.agentId, turn_id: `${ctx.sessionId}:turn:${open.n}`,
+    started_at: open.at, ended_at: ended, duration_ms: ended === null ? null : ended - open.at,
+    ttft_ms: open.ttft, outcome, compact_pre_tokens: null, compact_post_tokens: null,
+    hook_ms: null, tracker_hook_ms: null,
+    // The ingester applies the file's high-water mark before upsert.
+    origin: "live", updated_at: now,
+  };
+}
+
+export function parseGrokEvents(
+  text: string, _at: { offset: number; line: number }, state: GrokEventState, ctx: GrokCtx,
+  opts: { path: string; now: number },
+): { steps: StepPatch[]; turns: TurnRow[]; state: GrokEventState } {
+  const steps: StepPatch[] = [];
+  const turns = new Map<number, TurnRow>();
+  const ends = { ...state.ends };
+  let open = state.open;
+  for (const raw of text.split("\n")) {
+    if (!raw) continue;
+    let event: Record<string, unknown> | null;
+    try {
+      event = record(JSON.parse(raw));
+    } catch {
+      continue;
+    }
+    if (!event || typeof event.ts !== "string" || event.ts.length > 64) continue;
+    const ts = Date.parse(event.ts);
+    if (!count(ts)) continue;
+    switch (event.type) {
+      case "turn_started":
+        if (!count(event.turn_number)) break;
+        open = { n: event.turn_number, at: ts, ttft: null,
+          model: typeof event.model_id === "string" && modelName.test(event.model_id) ? event.model_id : null };
+        turns.set(open.n, eventTurnRow(open, ctx, opts.now));
+        break;
+      case "first_token":
+        if (!open || open.ttft !== null || ts < open.at) break;
+        open = { ...open, ttft: ts - open.at };
+        turns.set(open.n, eventTurnRow(open, ctx, opts.now));
+        break;
+      case "turn_ended": {
+        if (!open || ts < open.at || (event.turn_number !== undefined && event.turn_number !== open.n)) break;
+        const outcome = event.outcome === "cancelled" ? "aborted" : event.outcome;
+        if (outcome !== "completed" && outcome !== "aborted" && outcome !== "error") break;
+        turns.set(open.n, eventTurnRow(open, ctx, opts.now, ts, outcome));
+        ends[open.n] = ts;
+        open = null;
+        break;
+      }
+      case "tool_completed": {
+        const id = event.tool_call_id;
+        if (typeof id !== "string" || !id) break;
+        const duration = count(event.duration_ms) ? event.duration_ms : null;
+        const outcome = event.outcome === "success" ? "ok" : event.outcome;
+        steps.push({
+          provider: "xai", session_id: ctx.sessionId, agent_id: ctx.agentId, step_id: id,
+          turn_id: open ? `${ctx.sessionId}:turn:${open.n}` : null,
+          tool_name: typeof event.tool_name === "string" && toolName.test(event.tool_name) ? event.tool_name : "other",
+          ended_at: ts, started_at: duration !== null && duration <= ts ? ts - duration : null,
+          duration_ms: duration, duration_source: duration !== null ? "native" : null,
+          outcome: outcome === "ok" || outcome === "error" || outcome === "cancelled" ? outcome : "unknown",
+          updated_at: opts.now,
+        });
+        break;
+      }
+    }
+  }
+  const entries = Object.entries(ends);
+  const recentEnds = entries.length > 500 ? Object.fromEntries(entries.sort((a, b) => a[1] - b[1]).slice(-500)) : ends;
+  return { steps, turns: [...turns.values()], state: { open, ends: recentEnds } };
 }

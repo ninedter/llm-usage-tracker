@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EMPTY_UPDATE_STATE, grokCallRows, grokCtx, parseGrokUpdates, readUsageTurns, type GrokApiRow } from "../grok-calls";
+import { EMPTY_EVENT_STATE, EMPTY_UPDATE_STATE, grokCallRows, grokCtx, parseGrokEvents, parseGrokUpdates,
+  readUsageTurns, type GrokApiRow } from "../grok-calls";
 
 const day = 86_400_000;
 const endedAt = "2026-12-10T10:00:30.250000+00:00";
@@ -122,6 +123,73 @@ function toolEnd(toolCallId: string, content: string) {
 }
 const usage = { ...counts, apiDurationMs: 8200 };
 const turnEnd = updateLine("turn_completed", { usage });
+
+const T0 = Date.parse("2026-12-10T10:00:00.000Z");
+const eventOpts = { path: "proj/g1/events.jsonl", now };
+function eventLine(type: string, elapsed: number, fields: object = {}) {
+  return JSON.stringify({ type, ts: new Date(T0 + elapsed).toISOString(), ...fields }) + "\n";
+}
+
+describe("Grok event stream", () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(now); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("emits a running turn, then completes it across chunks", () => {
+    const turnId = "grok:g1:turn:0";
+    const t1 = eventLine("tool_completed", 5400,
+      { tool_name: "read_file", tool_call_id: "t1", outcome: "success", duration_ms: 400 });
+    const firstChunk = eventLine("turn_started", 0, { turn_number: 0, model_id: build })
+      + eventLine("first_token", 2000) + eventLine("tool_started", 5000, { tool_name: "read_file" })
+      + t1 + eventLine("tool_completed", 9000,
+        { tool_name: "run_command", tool_call_id: "t2", outcome: "error", duration_ms: 3000 });
+    const a = parseGrokEvents(firstChunk, start, EMPTY_EVENT_STATE, ctx, eventOpts);
+    expect(a.turns).toMatchObject([{ provider: "xai", turn_id: turnId, session_id: ctx.sessionId, agent_id: ctx.agentId,
+      started_at: T0, ended_at: null, duration_ms: null, outcome: "running", ttft_ms: 2000, updated_at: now }]);
+    expect(a.steps).toMatchObject([
+      { step_id: "t1", turn_id: turnId, tool_name: "read_file", ended_at: T0 + 5400, started_at: T0 + 5000,
+        duration_ms: 400, duration_source: "native", outcome: "ok", updated_at: now },
+      { step_id: "t2", turn_id: turnId, tool_name: "run_command", ended_at: T0 + 9000, started_at: T0 + 6000,
+        duration_ms: 3000, duration_source: "native", outcome: "error", updated_at: now },
+    ]);
+    expect(a.state.open).toEqual({ n: 0, at: T0, ttft: 2000, model: build });
+
+    const secondChunk = t1 + eventLine("first_token", 10000) + eventLine("turn_ended", 30000, { outcome: "completed" });
+    const b = parseGrokEvents(secondChunk, { offset: Buffer.byteLength(firstChunk), line: 6 }, a.state, ctx, eventOpts);
+    expect(b.steps).toEqual([a.steps[0]]);
+    expect(b.turns).toMatchObject([{ turn_id: turnId, started_at: T0, ended_at: T0 + 30000,
+      duration_ms: 30000, ttft_ms: 2000, outcome: "completed", updated_at: now }]);
+    expect(b.state).toEqual({ open: null, ends: { "0": T0 + 30000 } });
+    expect(a.state.ends).toEqual({});
+  });
+
+  it("maps terminal outcomes, skips malformed events and emits preview-free orphan steps", () => {
+    const text = "null\n{broken json\n"
+      + eventLine("turn_started", 0, { turn_number: -1 })
+      + eventLine("tool_started", 0, { tool_name: "unfinished", tool_call_id: "orphan-start" })
+      + eventLine("tool_completed", 500, { tool_name: "read_file", tool_call_id: "orphan", outcome: "success",
+        duration_ms: 0, rawInput: "private input", rawOutput: "private result" })
+      + eventLine("turn_started", 1000, { turn_number: 0 })
+      + eventLine("turn_ended", 2000, { outcome: "cancelled" })
+      + eventLine("turn_started", 3000, { turn_number: 1 })
+      + eventLine("turn_ended", 4000, { outcome: "error" });
+    const r = parseGrokEvents(text, start, EMPTY_EVENT_STATE, ctx, eventOpts);
+    expect(r.steps).toMatchObject([{ step_id: "orphan", turn_id: null, started_at: T0 + 500, duration_ms: 0 }]);
+    expect(r.steps[0]).not.toHaveProperty("input_preview");
+    expect(r.steps[0]).not.toHaveProperty("result_preview");
+    expect(r.turns).toMatchObject([{ turn_id: "grok:g1:turn:0", outcome: "aborted", ttft_ms: null },
+      { turn_id: "grok:g1:turn:1", outcome: "error", ttft_ms: null }]);
+  });
+
+  it("keeps the last 500 turn ends across reads", () => {
+    const ends = Object.fromEntries(Array.from({ length: 500 }, (_, n) => [n, T0 + n]));
+    const text = eventLine("turn_started", 500, { turn_number: 500 }) + eventLine("turn_ended", 501, { outcome: "completed" });
+    const r = parseGrokEvents(text, start, { open: null, ends }, ctx, eventOpts);
+    expect(Object.keys(r.state.ends)).toHaveLength(500);
+    expect(r.state.ends["0"]).toBeUndefined();
+    expect(r.state.ends["1"]).toBe(T0 + 1);
+    expect(r.state.ends["500"]).toBe(T0 + 501);
+  });
+});
 
 describe("Grok update stream", () => {
   beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(now); });
