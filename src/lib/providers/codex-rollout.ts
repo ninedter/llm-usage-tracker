@@ -21,6 +21,16 @@ export interface CodexMappedEvent {
   source_id: string; // stable across re-reads → drives INSERT OR IGNORE dedup
 }
 
+// Codex writes one rollout file per thread, so a thread id round-trips to both
+// ids. That's what lets a tail chunk (which has no session_meta) re-attach to
+// its session using only the thread_id stored on the cursor.
+export const sessionIdFor = (threadId: string) => `codex:${threadId}`;
+export const agentIdFor = (threadId: string) => `codex:${threadId}`;
+
+export function turnIdFor(sessionId: string, nativeTurnId: string): string {
+  return `${sessionId}:turn:${nativeTurnId}`;
+}
+
 export interface CodexSessionInfo {
   thread_id: string;
   parent_thread_id: string | null;

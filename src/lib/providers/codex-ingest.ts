@@ -12,6 +12,8 @@ import {
   upsertCodexIngest,
 } from "@/lib/db";
 import {
+  sessionIdFor,
+  agentIdFor,
   parseRolloutLines,
   readSessionInfo,
   readTokenTotals,
@@ -29,12 +31,6 @@ export interface IngestResult {
 // monitor hides `archived` agents and shows `working` ones, so without this
 // every backfilled session would sit in the live view as a fake busy agent.
 export const LIVE_WINDOW_MS = 5 * 60_000;
-
-// Codex writes one rollout file per thread, so a thread id round-trips to both
-// ids. That's what lets a tail chunk (which has no session_meta) re-attach to
-// its session using only the thread_id stored on the cursor.
-const sessionIdFor = (threadId: string) => `codex:${threadId}`;
-const agentIdFor = (threadId: string) => `codex:${threadId}`;
 
 // Read only the bytes appended past `fromByte`, and only up to the last
 // newline — a half-written trailing line is left for the next tick.
