@@ -701,7 +701,7 @@ export function listRecentEvents(limit = 100, provider?: DbProvider, machineId?:
 // a stale session out even before that sweep has run. Persisted history is
 // untouched; only the monitor's opt-in `scope=current` reads use this. Rows match
 // on machine_id too: session ids are only unique per machine.
-const STALE_SESSION_MS = 5 * 60 * 1000;
+export const STALE_SESSION_MS = 5 * 60 * 1000;
 
 export function listSessionEvents(sessionId: string, filters?: {
   event_type?: string;

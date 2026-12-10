@@ -1,5 +1,6 @@
-import { getDb } from "@/lib/db";
+import { getDb, STALE_SESSION_MS } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import { readMachine } from "@/lib/machine-param";
 import { isDbProvider } from "@/lib/provider-param";
 import { readAntigravityAnalytics, type AntigravityAnalytics } from "@/lib/providers/antigravity-analytics";
 import { remoteAntigravity } from "@/lib/sync/snapshots";
@@ -754,4 +755,315 @@ export function rankBurn(q: BurnQuery): BurnRanking {
     : rankFlat(calls, priced, pricedWeight, call => q.group === "provider" ? [call.provider] : [call.machine_id]);
   rows.sort(compareActors);
   return { rows, unpriced, priced_weight_usd: pricedWeight, call_count: callCount, unpriced_call_count: unpricedCallCount, warning };
+}
+
+export interface MeasuredTick {
+  observed_at: number;
+  used_percent: number;
+  thread_id: string | null;
+}
+
+export interface MeasuredWindow {
+  provider: DbProvider;
+  account_key: string;
+  window_key: string;
+  label: "measured, whole account";
+  rise_points: number | null;
+  unattributed_min_points: number | null;
+  unattributed_label: string | null;
+  ticks: MeasuredTick[];
+}
+
+/** Read-time view of a turn that is still stored as running with a NULL end. Nothing is written back. */
+export interface OpenTurnBound {
+  status: "running" | "ended";
+  ended_at: number | null;
+  outcome: "running" | null;
+}
+
+export class BurnQueryError extends Error {
+  readonly code: "INVALID_INPUT" | "INVALID_MACHINE";
+
+  constructor(code: "INVALID_INPUT" | "INVALID_MACHINE", message: string) {
+    super(message);
+    this.name = "BurnQueryError";
+    this.code = code;
+  }
+}
+
+const BURN_GROUPS = ["agent", "subagent", "session", "model", "machine", "provider"] as const;
+const WEEK_MS = 7 * 86_400_000;
+
+/**
+ * Freshness rule for a running turn whose end was never stored. Tasks 8 and 9 import this
+ * instead of copying it. A fresh active session is still running; anything else ended at
+ * the session bound, with the outcome unavailable.
+ */
+export function openTurnBound(
+  session: { status: string; ended_at: number | null; updated_at: number } | null,
+  now = Date.now(),
+): OpenTurnBound {
+  if (session !== null && session.status === "active" && session.updated_at >= now - STALE_SESSION_MS) {
+    return { status: "running", ended_at: null, outcome: "running" };
+  }
+  return {
+    status: "ended",
+    ended_at: session === null ? null : session.ended_at ?? session.updated_at,
+    outcome: null,
+  };
+}
+
+function rejectInput(message: string): never {
+  throw new BurnQueryError("INVALID_INPUT", message);
+}
+
+function readDecimal(raw: string | null, name: string): number | undefined {
+  if (raw === null || raw === "") return undefined;
+  if (!/^[0-9]+$/.test(raw)) rejectInput(`${name} must be a decimal safe integer`);
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value)) rejectInput(`${name} must be a decimal safe integer`);
+  return value;
+}
+
+/** Parse `from`, `to`, `group`, `provider` and `machine`. Invalid machine is `INVALID_MACHINE`; the other rejects are `INVALID_INPUT`. */
+export function readBurnQuery(url: URL): BurnQuery {
+  const machine = readMachine(url);
+  if (machine === null) {
+    throw new BurnQueryError("INVALID_MACHINE", "machine must be 1-128 characters of [A-Za-z0-9._:-], or 'all'");
+  }
+  const providerRaw = url.searchParams.get("provider");
+  let provider: DbProvider | undefined;
+  if (providerRaw !== null && providerRaw !== "" && providerRaw !== "all") {
+    if (!isDbProvider(providerRaw)) rejectInput("provider must be anthropic, openai, xai, google, or all");
+    provider = providerRaw;
+  }
+  const groupRaw = url.searchParams.get("group");
+  let group: BurnQuery["group"] = "agent";
+  if (groupRaw !== null && groupRaw !== "") {
+    if (!(BURN_GROUPS as readonly string[]).includes(groupRaw)) {
+      rejectInput("group must be agent, subagent, session, model, machine, or provider");
+    }
+    group = groupRaw as BurnQuery["group"];
+  }
+  const now = Date.now();
+  const to = readDecimal(url.searchParams.get("to"), "to") ?? now;
+  const from = readDecimal(url.searchParams.get("from"), "from") ?? Math.max(0, to - WEEK_MS);
+  if (from < 0 || from >= to) rejectInput("from and to must satisfy 0 <= from < to");
+  return { from, to, group, provider, machine };
+}
+
+interface SampleRow {
+  provider: string;
+  account_key: string;
+  window_key: string;
+  used_percent: number;
+  resets_at: number | null;
+  observed_at: number;
+  source: string;
+  thread_id: string | null;
+}
+
+interface Reading {
+  observed_at: number;
+  used_percent: number;
+  resetMinute: number | null;
+  rollout: boolean;
+  thread_id: string | null;
+}
+
+interface CallSpan {
+  start: number | null;
+  end: number | null;
+  open: boolean;
+}
+
+interface SpanRow {
+  call_started_at: number | null;
+  call_ended_at: number;
+  turn_id: string | null;
+  turn_started_at: number | null;
+  turn_ended_at: number | null;
+  turn_outcome: string | null;
+  session_started_at: number | null;
+  session_ended_at: number | null;
+  session_updated_at: number | null;
+  session_status: string | null;
+}
+
+/** Nearest minute, so a reset that jitters by a second around a boundary stays one window. */
+function resetMinute(resetsAt: number | null): number | null {
+  return resetsAt === null ? null : Math.round(resetsAt / 60_000);
+}
+
+function readSamples(q: Pick<BurnQuery, "from" | "to" | "provider">): SampleRow[] {
+  return getDb().prepare(`
+    SELECT provider, account_key, window_key, used_percent, resets_at, observed_at, source, thread_id
+    FROM quota_samples
+    WHERE observed_at >= ? AND observed_at < ?
+      AND provider IN ('anthropic', 'openai', 'xai', 'google')
+      AND (? IS NULL OR provider = ?)
+    ORDER BY provider, account_key, window_key, observed_at, machine_id
+  `).all(q.from, q.to, q.provider ?? null, q.provider ?? null) as SampleRow[];
+}
+
+function readCallSpans(now: number): CallSpan[] {
+  const rows = getDb().prepare(`
+    SELECT c.started_at AS call_started_at, c.ended_at AS call_ended_at, c.turn_id,
+      t.started_at AS turn_started_at, t.ended_at AS turn_ended_at, t.outcome AS turn_outcome,
+      s.started_at AS session_started_at, s.ended_at AS session_ended_at,
+      s.updated_at AS session_updated_at, s.status AS session_status
+    FROM model_calls c
+    LEFT JOIN turns t
+      ON t.machine_id = c.machine_id AND t.provider = c.provider AND t.turn_id = c.turn_id
+    LEFT JOIN sessions s
+      ON s.machine_id = c.machine_id AND s.id = c.session_id
+  `).all() as SpanRow[];
+  return rows.map(row => callSpan(row, now));
+}
+
+function callSpan(row: SpanRow, now: number): CallSpan {
+  const start = row.call_started_at ?? row.turn_started_at ?? row.session_started_at ?? null;
+  const incomplete = row.turn_id !== null && row.turn_outcome === "running" && row.turn_ended_at === null;
+  if (!incomplete) return { start, end: row.call_ended_at, open: false };
+  const session = row.session_status === null || row.session_updated_at === null ? null : {
+    status: row.session_status,
+    ended_at: row.session_ended_at,
+    updated_at: row.session_updated_at,
+  };
+  const bound = openTurnBound(session, now);
+  // No session bound: the running turn may still cover the interval, so it cannot support a lower bound.
+  if (bound.status === "running" || bound.ended_at === null) return { start, end: null, open: true };
+  return { start, end: bound.ended_at, open: false };
+}
+
+/** Interval `(startAt, endAt]`. A missing call start withholds the interval when the call could still cover it. */
+function overlaps(span: CallSpan, startAt: number, endAt: number): boolean {
+  if (span.start === null) {
+    if (span.open || span.end === null) return true;
+    return span.end > startAt;
+  }
+  if (span.start > endAt) return false;
+  if (span.open) return true;
+  return span.end !== null && span.end > startAt;
+}
+
+function groupSamples(rows: readonly SampleRow[]): SampleRow[][] {
+  const groups: SampleRow[][] = [];
+  for (const row of rows) {
+    const last = groups[groups.length - 1];
+    const head = last?.[0];
+    if (!head || head.provider !== row.provider || head.account_key !== row.account_key || head.window_key !== row.window_key) {
+      groups.push([row]);
+    } else {
+      last.push(row);
+    }
+  }
+  return groups;
+}
+
+function collapseAt(group: readonly SampleRow[]): Reading | "break" {
+  const first = group[0];
+  if (!first) return "break";
+  const minute = resetMinute(first.resets_at);
+  for (const sample of group) {
+    if (sample.used_percent !== first.used_percent || resetMinute(sample.resets_at) !== minute) return "break";
+  }
+  const threadId = group.every(sample => sample.thread_id === first.thread_id) ? first.thread_id : null;
+  return {
+    observed_at: first.observed_at,
+    used_percent: first.used_percent,
+    resetMinute: minute,
+    rollout: group.some(sample => sample.source === "rollout"),
+    thread_id: threadId,
+  };
+}
+
+function slotsOf(samples: readonly SampleRow[]): Array<Reading | "break"> {
+  const slots: Array<Reading | "break"> = [];
+  let index = 0;
+  while (index < samples.length) {
+    const at = samples[index]?.observed_at;
+    let next = index + 1;
+    while (next < samples.length && samples[next]?.observed_at === at) next += 1;
+    slots.push(collapseAt(samples.slice(index, next)));
+    index = next;
+  }
+  return slots;
+}
+
+/** Null means the pair is a break: reset change, known/unknown reset, or a decrease. Zero is a real flat pair. */
+function comparableDelta(left: Reading, right: Reading): number | null {
+  if ((left.resetMinute === null) !== (right.resetMinute === null)) return null;
+  if (left.resetMinute !== right.resetMinute) return null;
+  if (right.used_percent < left.used_percent) return null;
+  return right.used_percent - left.used_percent;
+}
+
+function measureSeries(provider: DbProvider, samples: readonly SampleRow[], spans: readonly CallSpan[]): MeasuredWindow | null {
+  const head = samples[0];
+  if (!head) return null;
+  let rise = 0;
+  let unattributed = 0;
+  let sawPair = false;
+  const ticks: MeasuredTick[] = [];
+  let previous: Reading | null = null;
+  for (const slot of slotsOf(samples)) {
+    if (slot === "break") {
+      previous = null;
+      continue;
+    }
+    const left = previous;
+    if (left) {
+      const delta = comparableDelta(left, slot);
+      if (delta !== null) {
+        sawPair = true;
+        rise += delta;
+        if (delta > 0) {
+          const covered = spans.some(span => overlaps(span, left.observed_at, slot.observed_at));
+          if (!covered) unattributed += delta;
+          if (slot.rollout) ticks.push({ observed_at: slot.observed_at, used_percent: slot.used_percent, thread_id: slot.thread_id });
+        }
+      }
+    }
+    previous = slot;
+  }
+  const risePoints = sawPair ? rise : null;
+  const unattributedMin = sawPair ? unattributed : null;
+  return {
+    provider,
+    account_key: head.account_key,
+    window_key: head.window_key,
+    label: "measured, whole account",
+    rise_points: risePoints,
+    unattributed_min_points: unattributedMin,
+    unattributed_label: unattributedMin !== null && unattributedMin > 0
+      ? `at least ${unattributedMin} points unattributed`
+      : null,
+    ticks,
+  };
+}
+
+function compareWindows(a: MeasuredWindow, b: MeasuredWindow): number {
+  if (a.provider !== b.provider) return a.provider < b.provider ? -1 : 1;
+  if (a.account_key !== b.account_key) return a.account_key < b.account_key ? -1 : 1;
+  if (a.window_key !== b.window_key) return a.window_key < b.window_key ? -1 : 1;
+  return 0;
+}
+
+/** Whole-account rises for `[from, to)`. Machine and group filters do not apply. */
+export function measureWindows(q: Pick<BurnQuery, "from" | "to" | "provider">): MeasuredWindow[] {
+  const spans = readCallSpans(Date.now());
+  const windows: MeasuredWindow[] = [];
+  for (const samples of groupSamples(readSamples(q))) {
+    const provider = samples[0]?.provider;
+    if (!provider || !isDbProvider(provider)) continue;
+    const measured = measureSeries(provider, samples, spans);
+    if (measured) windows.push(measured);
+  }
+  windows.sort(compareWindows);
+  return windows;
+}
+
+export function getBurn(q: BurnQuery): BurnRanking & { windows: MeasuredWindow[] } {
+  return { ...rankBurn(q), windows: measureWindows(q) };
 }
