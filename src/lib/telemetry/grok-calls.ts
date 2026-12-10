@@ -135,6 +135,35 @@ function matchUpdates(turns: GrokUsageTurn[], api: GrokApiRow[]): Map<GrokUsageT
   return matches;
 }
 
+type TurnEnd = Pick<GrokUsageTurn, "number" | "endedAt">;
+
+function onlyTurnInWindow(sorted: TurnEnd[], endedAt: number): TurnEnd | undefined {
+  let lo = 0;
+  let hi = sorted.length;
+  while (lo < hi) {
+    const mid = Math.floor((lo + hi) / 2);
+    if (sorted[mid].endedAt < endedAt - joinWindowMs) lo = mid + 1;
+    else hi = mid;
+  }
+  const upper = endedAt + joinWindowMs;
+  const first = sorted[lo];
+  const next = sorted[lo + 1];
+  if (first && first.endedAt <= upper && (!next || next.endedAt > upper)) return first;
+}
+
+export function mapGrokTurns(usage: TurnEnd[], ends: Record<string, number>): Map<number, number> {
+  const events = Object.entries(ends).map(([n, endedAt]) => ({ number: Number(n), endedAt }));
+  const byTime = (a: TurnEnd, b: TurnEnd) => a.endedAt - b.endedAt;
+  events.sort(byTime);
+  const sortedUsage = [...usage].sort(byTime);
+  const matches = new Map<number, number>();
+  for (const turn of usage) {
+    const event = onlyTurnInWindow(events, turn.endedAt);
+    if (event && onlyTurnInWindow(sortedUsage, event.endedAt) === turn) matches.set(turn.number, event.number);
+  }
+  return matches;
+}
+
 export function grokCallRows(
   turns: GrokUsageTurn[], ctx: GrokCtx, api: GrokApiRow[], eventTurnByUsage: Map<number, number>,
   opts: { path: string; now: number; origin: (endedAt: number) => RowOrigin },
