@@ -1,0 +1,257 @@
+// Pure parser for Claude Code transcript lines (~/.claude/projects/**.jsonl).
+//
+// Input: a chunk of whole lines read from one transcript file, plus the small
+// state carried from the previous chunk (stored in file_ingest.state by
+// claude-ingest.ts). Output: one merged model_calls row per message.id touched
+// in the chunk, and the next state. No DB access, no file reads, no wall clock:
+// the caller passes `ctx.now`.
+//
+// One API call is written as 1..N assistant rows sharing message.id (one row
+// per content block), each repeating the call's usage, so rows are merged per
+// message.id and the last row's usage wins. A call's rows can span two chunks:
+// its numbers and ids stay in `state.calls`, never its reply text.
+
+import type { ModelCallRow, SourceRef, ToolStepRow, TurnRow } from "@/types";
+import { toPreview } from "@/lib/telemetry/redact";
+
+export interface ClaudeFileCtx {
+  sessionId: string; agentId: string; relPath: string; sidechain: boolean;
+  cutoverAt: number; previewSince: number; now: number;
+  owns?: (callId: string) => boolean;     // false = another session already stored this call (Task 8 supplies it)
+  provisional?: boolean;                  // true = no turn tracking: calls and steps get turn_id NULL, turns stay [] (Task 3)
+}
+
+/** Usage of a call's last row, already reduced to numbers. */
+interface CallUsage {
+  input: number; output: number; cacheRead: number; cacheWrite: number;
+  cacheWrite1h: number | null; reasoning: number; tier: string | null; speed: string | null;
+}
+
+/** An open call carried between chunks: numbers, times, ids and source position only, never reply text. */
+interface OpenCall {
+  model: string;
+  first: number;                          // first row time
+  last: number;                           // last row time
+  usage: CallUsage;
+  stop: string | null;                    // last non-null stop_reason
+  skill: string | null;
+  plugin: string | null;
+  ref: string | null;                     // requestRef → api-request id
+  started: number | null;                 // api-request time, captured on first match
+  src: SourceRef;                         // the call's first row
+  turn: string | null;                    // Task 3
+}
+
+/** The turn being built (Task 3). */
+interface OpenTurn { id: string }
+
+export interface ClaudeFileState {
+  v: 1; line: number; firstTs: number | null; lastTs: number | null; model: string | null;
+  calls: Record<string, OpenCall>;        // message.id → numbers, times, ids and source position; never reply text; newest 16 kept
+  dropped: string[];                      // message ids skipped because another session owns them; newest 64 kept
+  requests: Record<string, number>;       // api-request id → timestamp ms; newest 64 kept
+  turn: OpenTurn | null; pendingCompact: { pre: number | null; post: number | null } | null;
+  openSteps: string[];                    // tool_use ids with no result yet; newest 64 kept
+  skipped: Record<string, number>;        // malformed, other_type, synthetic, no_usage, foreign_session, copied_history, duplicate_other_session,
+                                          // orphan_marker, orphan_result, oversize_line, retention_skipped
+  // Owned by claude-ingest.ts (Tasks 5 and 9); the parser copies them through unchanged.
+  ino: string | null; head: string | null; mark: string | null; skipLine: boolean; eof: boolean; seen: number | null;
+  tail: { offset: number; state: ClaudeFileState } | null;
+}
+
+export interface RawLine { text: string; offset: number }          // offset = byte offset of the line start in the file
+
+export interface StepResult {
+  step_id: string; ended_at: number | null; outcome: "ok" | "error" | "cancelled" | "unknown";
+  native_duration_ms: number | null; result_preview: string | null; result_bytes: number | null;
+}
+
+export interface ParseOutput {
+  calls: ModelCallRow[];
+  continued: string[];                    // call ids whose first row was in an earlier chunk: `preview` holds only this chunk's text
+  steps: ToolStepRow[]; late: StepResult[]; turns: TurnRow[]; state: ClaudeFileState;
+  info: { cwd: string | null; entrypoint: string | null };
+}
+
+const KEEP_CALLS = 16;
+const KEEP_DROPPED = 64;
+const KEEP_REQUESTS = 64;
+// Claude Code writes API errors and aborts as assistant rows under this pseudo-model.
+const SYNTHETIC_MODEL = "<synthetic>";
+const LINE_TYPES = new Set(["assistant", "user", "system", "api-request"]);
+
+type Obj = Record<string, unknown>;
+
+export function newClaudeState(): ClaudeFileState {
+  return {
+    v: 1, line: 0, firstTs: null, lastTs: null, model: null, calls: {}, dropped: [], requests: {},
+    turn: null, pendingCompact: null, openSteps: [], skipped: {},
+    ino: null, head: null, mark: null, skipLine: false, eof: false, seen: null, tail: null,
+  };
+}
+
+const isObj = (v: unknown): v is Obj => v !== null && typeof v === "object" && !Array.isArray(v);
+const str = (v: unknown): string | null => (typeof v === "string" && v !== "" ? v : null);
+// A counter that is not a non-negative safe integer reads as 0 (validateSyncRow accepts nothing else).
+const count = (v: unknown): number => (Number.isSafeInteger(v) && (v as number) >= 0 ? (v as number) : 0);
+const sameSession = (a: string, b: string) => a.toLowerCase() === b.toLowerCase();
+
+function parseObj(text: string): Obj | null {
+  try {
+    const v: unknown = JSON.parse(text);
+    return isObj(v) ? v : null;
+  } catch {
+    return null;
+  }
+}
+
+// A time before 1970 is unparsable here: the sync wire accepts only non-negative times.
+function rowTime(row: Obj): number | null {
+  const ms = typeof row.timestamp === "string" ? Date.parse(row.timestamp) : NaN;
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+
+// Subsets are clamped to their totals so every row passes the sync wire check.
+function readUsage(u: Obj): CallUsage {
+  const details = isObj(u.output_tokens_details) ? u.output_tokens_details : {};
+  const output = count(u.output_tokens);
+  const cacheWrite = count(u.cache_creation_input_tokens);
+  return {
+    input: count(u.input_tokens),
+    output,
+    cacheRead: count(u.cache_read_input_tokens),
+    cacheWrite,
+    cacheWrite1h: isObj(u.cache_creation) ? Math.min(count(u.cache_creation.ephemeral_1h_input_tokens), cacheWrite) : null,
+    reasoning: Math.min(count(details.thinking_tokens), output),
+    tier: str(u.service_tier),
+    speed: str(u.speed),
+  };
+}
+
+/** Text blocks of one assistant row, in order; thinking and tool blocks are not reply text. */
+function replyText(message: Obj): string[] {
+  const { content } = message;
+  if (typeof content === "string") return content ? [content] : [];
+  if (!Array.isArray(content)) return [];
+  const out: string[] = [];
+  for (const block of content) {
+    if (isObj(block) && block.type === "text" && typeof block.text === "string" && block.text) out.push(block.text);
+  }
+  return out;
+}
+
+/** Keep only the `keep` most recently inserted keys. */
+function keepNewest<T>(record: Record<string, T>, keep: number): void {
+  const keys = Object.keys(record);
+  for (let i = 0; i < keys.length - keep; i++) delete record[keys[i]];
+}
+
+/** Re-insert so insertion order tracks recency for keepNewest. */
+function touch<T>(record: Record<string, T>, key: string, value: T): void {
+  delete record[key];
+  record[key] = value;
+}
+
+export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: ClaudeFileCtx): ParseOutput {
+  const state = structuredClone(input);
+  const info: ParseOutput["info"] = { cwd: null, entrypoint: null };
+  const touched: string[] = [];                 // call ids in order of first appearance in this chunk
+  const texts = new Map<string, string[]>();    // this chunk's reply text per call id
+  const continued: string[] = [];
+  const skip = (reason: string) => { state.skipped[reason] = (state.skipped[reason] ?? 0) + 1; };
+
+  for (const raw of lines) {
+    const line = ++state.line;
+    const row = parseObj(raw.text);
+    if (!row) { skip("malformed"); continue; }
+
+    // Line gate.
+    const type = row.type;
+    if (typeof type !== "string" || !LINE_TYPES.has(type)) { skip("other_type"); continue; }
+    const sid = row.sessionId ?? row.session_id;
+    if (sid != null && (typeof sid !== "string" || !sameSession(sid, ctx.sessionId))) { skip("foreign_session"); continue; }
+
+    if (type === "api-request") {
+      const requestId = str(row.id);
+      const at = rowTime(row);
+      if (!requestId || at === null) { skip("malformed"); continue; }
+      touch(state.requests, requestId, at);
+      continue;
+    }
+
+    const at = rowTime(row);
+    if (at === null || !str(row.uuid)) { skip("malformed"); continue; }
+    if (state.firstTs === null || at < state.firstTs) state.firstTs = at;
+    if (state.lastTs === null || at > state.lastTs) state.lastTs = at;
+    info.cwd ??= str(row.cwd);
+    info.entrypoint ??= str(row.entrypoint);
+    if (type !== "assistant") continue;         // user and system rows: Tasks 2 and 3
+
+    // Assistant gate.
+    const copiedFrom = row.requestSessionId;
+    if (typeof copiedFrom === "string" && !sameSession(copiedFrom, ctx.sessionId)) { skip("copied_history"); continue; }
+    const message = row.message;
+    if (!isObj(message)) { skip("malformed"); continue; }
+    const id = str(message.id);
+    const model = str(message.model);
+    const usage = message.usage;
+    if (!id || !model || (usage != null && !isObj(usage))) { skip("malformed"); continue; }
+    if (model === SYNTHETIC_MODEL) { skip("synthetic"); continue; }
+    if (!isObj(usage)) { skip("no_usage"); continue; }
+    if (state.dropped.includes(id)) continue;
+    let call = state.calls[id];
+    if (!call && ctx.owns?.(id) === false) {
+      skip("duplicate_other_session");
+      state.dropped.push(id);
+      if (state.dropped.length > KEEP_DROPPED) state.dropped.splice(0, state.dropped.length - KEEP_DROPPED);
+      continue;
+    }
+
+    // A call row.
+    if (!texts.has(id)) {
+      touched.push(id);
+      texts.set(id, []);
+      if (call) continued.push(id);
+    }
+    if (!call) {
+      call = { model, first: at, last: at, usage: readUsage(usage), stop: null, skill: null, plugin: null,
+        ref: null, started: null, src: { path: ctx.relPath, offset: raw.offset, line }, turn: null };
+    }
+    call.model = model;
+    call.last = at;
+    call.usage = readUsage(usage);
+    call.stop = str(message.stop_reason) ?? call.stop;
+    call.skill = str(row.attributionSkill) ?? call.skill;
+    call.plugin = str(row.attributionPlugin) ?? call.plugin;
+    call.ref = str(row.requestRef) ?? call.ref;
+    if (call.started === null && call.ref !== null && call.ref in state.requests) call.started = state.requests[call.ref];
+    touch(state.calls, id, call);
+    texts.get(id)!.push(...replyText(message));
+  }
+
+  const calls = touched.map((id) => toRow(id, state.calls[id], texts.get(id)!, ctx));
+  keepNewest(state.calls, KEEP_CALLS);
+  keepNewest(state.requests, KEEP_REQUESTS);
+  return { calls, continued, steps: [], late: [], turns: [], state, info };
+}
+
+function toRow(id: string, call: OpenCall, text: string[], ctx: ClaudeFileCtx): ModelCallRow {
+  const u = call.usage;
+  const ended = call.last;
+  const latency = call.started !== null && ended >= call.started ? ended - call.started : null;
+  const context = u.input + u.cacheRead + u.cacheWrite;
+  return {
+    provider: "anthropic", call_id: id, session_id: ctx.sessionId, agent_id: ctx.agentId, turn_id: call.turn,
+    granularity: "call", request_count: null, model_usage: null, model: call.model,
+    started_at: call.started, ended_at: ended,
+    latency_ms: latency, latency_source: latency === null ? null : "api_request",
+    input_tokens: u.input, output_tokens: u.output, cache_read_tokens: u.cacheRead, cache_write_tokens: u.cacheWrite,
+    cache_write_1h_tokens: u.cacheWrite1h, reasoning_tokens: u.reasoning, usage_quality: "exact",
+    stop_reason: call.stop, skill: call.skill, attribution_plugin: call.plugin, service_tier: u.tier, speed: u.speed,
+    context_tokens: Number.isSafeInteger(context) ? context : null, context_window: null,
+    preview: ended >= ctx.previewSince && text.length ? toPreview(text.join("\n")).preview : null,
+    source_ref: JSON.stringify(call.src),
+    origin: ended < ctx.cutoverAt ? "backfill" : "live",
+    updated_at: ctx.now,
+  };
+}
