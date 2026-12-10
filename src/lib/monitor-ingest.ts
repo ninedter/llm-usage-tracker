@@ -1,9 +1,12 @@
+import type Database from "better-sqlite3";
 import {
   createAgent,
   createEvent,
   completeSessionAgents,
   ensureAgent,
   ensureSession,
+  getAgent,
+  getDb,
   getMainAgent,
   getWorkingSubagents,
   hasEventSource,
@@ -14,6 +17,8 @@ import {
 import { broadcastEvent } from "@/lib/ws";
 import { LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
 import { isDbProvider } from "@/lib/provider-param";
+import { claudeTranscriptSession } from "@/lib/telemetry/claude-calls";
+import { setAgentLink } from "@/lib/telemetry/store";
 import type { AgentEvent, DbProvider } from "@/types";
 
 /**
@@ -42,6 +47,14 @@ export interface MonitorEventInput {
   timestamp?: number | null;
   /** Stable idempotency key. Required by the hub, absent for local hooks. */
   source_id?: string | null;
+  /** Claude hook: the event's tool use id. On `subagent_start` it names the subagent exactly. */
+  tool_use_id?: string | null;
+  /** Claude hook: the session's main transcript path on the hook's host. Proves Claude origin. */
+  transcript_path?: string | null;
+  /** Claude hook: the transcript agent id of the subagent the hook fired in; absent in the main agent. */
+  caller_agent_id?: string | null;
+  /** Claude hook, `tool_result` only: "cancelled" when the tool was interrupted. */
+  tool_outcome?: string | null;
 }
 
 export interface ProcessResult {
@@ -59,6 +72,27 @@ export function validateEventInput(input: Partial<MonitorEventInput>): string | 
   if (typeof input.agent_id !== "string" || !input.agent_id) return "agent_id is required";
   if (typeof input.event_type !== "string" || !input.event_type) return "event_type is required";
   return null;
+}
+
+const CLAUDE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
+
+/** `value` when it is a Claude id (tool use id or transcript agent id), else null. */
+function claudeId(value: unknown): string | null {
+  return typeof value === "string" && CLAUDE_ID_RE.test(value) ? value : null;
+}
+
+const callerStatements = new WeakMap<Database.Database, Database.Statement>();
+
+/** The agent of `sessionId` whose transcript is `agent-<transcriptAgentId>.jsonl`, once the reader has seen it. */
+function findTranscriptAgent(machineId: string, sessionId: string, transcriptAgentId: string): string | null {
+  const d = getDb();
+  let statement = callerStatements.get(d);
+  if (!statement) {
+    statement = d.prepare("SELECT id FROM agents WHERE machine_id = ? AND session_id = ? AND transcript_agent_id = ?");
+    callerStatements.set(d, statement);
+  }
+  const row = statement.get(machineId, sessionId, transcriptAgentId) as { id: string } | undefined;
+  return row?.id ?? null;
 }
 
 let lastRollup = 0;
@@ -92,6 +126,16 @@ export function processMonitorEvent(input: MonitorEventInput, opts: ProcessOptio
   const ts = typeof input.timestamp === "number" && Number.isFinite(input.timestamp)
     ? input.timestamp
     : Date.now();
+
+  // Claude-specific ids are honoured only for a verified Claude hook: no other
+  // provider named, and a transcript_path that is this session's main
+  // transcript inside the Claude projects dir. A Grok copy of the hook posts
+  // without a provider, so the path is what tells them apart.
+  const fromClaude = provider === "anthropic"
+    && (input.provider == null || input.provider === "anthropic")
+    && typeof sid === "string" && claudeTranscriptSession(input.transcript_path) === sid.toLowerCase();
+  const toolUseId = fromClaude ? claudeId(input.tool_use_id) : null;
+  const callerAgentId = fromClaude ? claudeId(input.caller_agent_id) : null;
 
   // --- Handle session lifecycle events ---
   if (event_type === "session_start") {
@@ -133,7 +177,7 @@ export function processMonitorEvent(input: MonitorEventInput, opts: ProcessOptio
   let effectiveAgentId = agent_id;
   if (
     (event_type === "tool_call" || event_type === "tool_result") &&
-    tool_name !== "Agent" // Agent tool calls belong to the parent
+    tool_name !== "Agent" && tool_name !== "Task" // Agent (formerly Task) tool calls belong to the parent
   ) {
     const mainAgent = getMainAgent(sid, machine.id);
     if (mainAgent && mainAgent.id === agent_id) {
@@ -171,21 +215,41 @@ export function processMonitorEvent(input: MonitorEventInput, opts: ProcessOptio
       } catch { /* use defaults */ }
     }
 
-    const subagentId = `${agent_id}:sub:${Date.now()}`;
-    const subagent = createAgent({
-      id: subagentId,
-      session_id: sid,
-      parent_agent_id: agent_id,
-      type: "subagent",
-      subagent_type: subType,
-      description: subDesc,
-      status: "working",
-      current_tool: null,
-      started_at: Date.now(),
-      ended_at: null,
-      metadata: JSON.stringify({ subagent_type: subType }),
-    }, machine.id);
-    broadcastEvent({ type: "agent_created", data: subagent });
+    // A verified Claude hook names the subagent after its launching tool use,
+    // the same id the transcript reader gives it, so a replayed hook or the
+    // reader finds the row instead of minting another. An existing row is left
+    // alone: the transcript's link may already be more precise.
+    const subagentId = toolUseId ? `${sid}:sub:${toolUseId}` : `${agent_id}:sub:${Date.now()}`;
+    if (!toolUseId || !getAgent(subagentId, machine.id)) {
+      // Launched inside a subagent the reader already knows: that is the parent.
+      // Launched inside one it has not read yet: park under the main agent
+      // (agent_id, which a Claude hook sets to the session id) and claim no
+      // parent agent until the transcript says which.
+      const callerId = toolUseId && callerAgentId ? findTranscriptAgent(machine.id, sid, callerAgentId) : null;
+      let subagent = createAgent({
+        id: subagentId,
+        session_id: sid,
+        parent_agent_id: callerId ?? agent_id,
+        type: "subagent",
+        subagent_type: subType,
+        description: subDesc,
+        status: "working",
+        current_tool: null,
+        started_at: Date.now(),
+        ended_at: null,
+        metadata: JSON.stringify({ subagent_type: subType }),
+      }, machine.id);
+      if (toolUseId) {
+        setAgentLink(subagentId, {
+          launch_method: "agent_tool",
+          link_quality: "exact",
+          link_parent_session_id: sid,
+          link_parent_agent_id: callerAgentId ? callerId : agent_id,
+        }, machine.id);
+        subagent = getAgent(subagentId, machine.id) ?? subagent;
+      }
+      broadcastEvent({ type: "agent_created", data: subagent });
+    }
   } else if (event_type === "subagent_stop") {
     // A subagent finished — find and complete the most recent working subagent
     const workingSubs = getWorkingSubagents(sid, machine.id);

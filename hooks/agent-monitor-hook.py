@@ -105,6 +105,11 @@ def preview(value):
     return (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))[:2000]
 
 
+def short_str(value, limit):
+    """value when it is a non-empty str of at most `limit` characters, else None."""
+    return value if isinstance(value, str) and 0 < len(value) <= limit else None
+
+
 def build_body(d):
     if not SECRET_PATTERNS:
         return None
@@ -116,7 +121,9 @@ def build_body(d):
     entrypoint = mask_secrets(os.environ.get("CLAUDE_CODE_ENTRYPOINT", "unknown"))
     tool_name = d.get("tool_name", "")
     tool_input = d.get("tool_input", {})
-    tool_result = d.get("tool_result", "")
+    # Claude Code sends the tool output as tool_response; tool_result is the older key.
+    tool_result = d.get("tool_response", d.get("tool_result", ""))
+    tool_outcome = None
 
     files = []
     if isinstance(tool_input, dict):
@@ -138,7 +145,7 @@ def build_body(d):
         )
         summary = str(desc)
         content = preview(tool_input) if tool_input else ""
-        if tool_name == "Agent":
+        if tool_name in ("Agent", "Task"):
             sub_desc = tool_input.get("description", "") if isinstance(tool_input, dict) else ""
             sub_type = tool_input.get("subagent_type", "agent") if isinstance(tool_input, dict) else "agent"
             event_type = "subagent_start"
@@ -153,6 +160,9 @@ def build_body(d):
         )
         summary = str(desc)
         content = preview(tool_result)
+        tool_response = d.get("tool_response")
+        if isinstance(tool_response, dict) and tool_response.get("interrupted") is True:
+            tool_outcome = "cancelled"
 
     elif hook_type == "Stop":
         event_type = "stop"
@@ -208,7 +218,7 @@ def build_body(d):
         summary = f"Hook event: {masked_type}"
         content = preview(d)
 
-    return {
+    body = {
         "agent_id": session_id,
         "session_id": session_id,
         "event_type": event_type,
@@ -220,6 +230,18 @@ def build_body(d):
         "agent_entrypoint": entrypoint,
         "agent_cwd": cwd,
     }
+    # Claude ids for exact subagent naming and instant transcript tailing; each
+    # key is sent only when the payload carries a usable value. The payload's
+    # agent_id is the subagent the hook fired in (absent in the main agent).
+    caller_agent_id = short_str(d.get("agent_id"), 128)
+    extras = {
+        "tool_use_id": short_str(d.get("tool_use_id"), 128),
+        "transcript_path": short_str(d.get("transcript_path"), 1024),
+        "caller_agent_id": caller_agent_id if caller_agent_id != session_id else None,
+        "tool_outcome": tool_outcome,
+    }
+    body.update((k, v) for k, v in extras.items() if v is not None)
+    return body
 
 
 def main():

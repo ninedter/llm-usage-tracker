@@ -4,6 +4,7 @@ import { NextRequest, NextResponse } from "next/server";
 import { listRecentEvents } from "@/lib/db";
 import { maybeRollupDaily, processMonitorEvent, validateEventInput } from "@/lib/monitor-ingest";
 import { readProvider } from "@/lib/provider-param";
+import { nudgeClaudeTranscript } from "@/lib/telemetry/claude-calls";
 import { invalidMachineResponse, readMachine } from "@/lib/machine-param";
 import type { ApiResponse, AgentEvent } from "@/types";
 
@@ -50,6 +51,9 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<A
     // caller drive the hub's idempotency index. Local hooks don't send one, so
     // the insert is unconditional and `event` is always present.
     const { event } = processMonitorEvent({ ...body, source_id: null });
+    // Tail this transcript on the watcher's next tick. Only this local path
+    // nudges: the hub route cannot read a collector's files.
+    if (typeof body.transcript_path === "string") nudgeClaudeTranscript(body.transcript_path);
     maybeRollupDaily();
 
     return NextResponse.json({ success: true, data: event! }, { status: 201 });
