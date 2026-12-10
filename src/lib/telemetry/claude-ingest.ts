@@ -10,7 +10,7 @@ import {
 } from "@/lib/telemetry/claude-calls";
 import { maskSecrets, toPreview } from "@/lib/telemetry/redact";
 import {
-  getFileIngest, setAgentFields, setAgentLink, upsertFileIngest, upsertModelCall, upsertToolStep, upsertTurn,
+  deriveTokenUsage, getFileIngest, setAgentFields, setAgentLink, upsertFileIngest, upsertModelCall, upsertToolStep, upsertTurn,
 } from "@/lib/telemetry/store";
 import type { FileIngestRow, ToolStepRow } from "@/types";
 
@@ -352,6 +352,7 @@ interface Lookups {
   widenSession: Database.Statement;
   widenAgent: Database.Statement;
   callBounds: Database.Statement;
+  groupEof: Database.Statement;
 }
 
 const lookupStatements = new WeakMap<Database.Database, Lookups>();
@@ -381,6 +382,11 @@ function lookups(db: Database.Database): Lookups {
       callBounds: db.prepare(`
         SELECT MIN(COALESCE(started_at, ended_at)) AS first_ts, MAX(ended_at) AS last_ts
         FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND session_id = ?
+      `),
+      groupEof: db.prepare(`
+        SELECT file_path, json_extract(state, '$.eof') AS eof
+        FROM file_ingest
+        WHERE provider = 'anthropic' AND (file_path = ? OR (file_path > ? AND file_path < ?))
       `),
     };
     lookupStatements.set(db, found);
@@ -596,6 +602,16 @@ function ensureSubagentNodes(
   return selfExisted;
 }
 
+// ── Session totals checkpoint (Task 7) ───────────────────────────────────────
+
+function sessionComplete(mainFile: string, files: readonly string[], look: Lookups): boolean {
+  if (files.length === 0) return false;
+  const folder = mainFile.replace(/\.jsonl$/, "");
+  const rows = look.groupEof.all(mainFile, `${folder}/`, `${folder}0`) as Array<{ file_path: string; eof: number | null }>;
+  const eofByPath = new Map(rows.map((r) => [r.file_path, r.eof]));
+  return files.every((path) => eofByPath.get(path) === 1);
+}
+
 /** Reads one transcript from its file_ingest cursor and stores what it finds. Never throws. */
 export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestResult {
   const ref = resolveClaudeAgent(filePath, opts.projectsDir);
@@ -696,8 +712,10 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
       }
     }
 
-    // Read ancestor meta files before opening the write transaction.
+    // Read ancestor meta files and session group listing before opening the write transaction.
     const rawAncestors = ref.sidechain ? resolveAncestors(filePath, ref, opts.projectsDir) : [];
+    const seqFinished = sequential !== null && state.eof && (!append || offset !== startOffset || !prev?.eof);
+    const groupFiles = seqFinished ? sessionGroupFiles(ref.mainFile) : null;
 
     // Write: session/agents, rows, links and cursor in one transaction.
     const written: Written = { calls: 0, steps: 0, turns: 0, changed: false, stepChildren: [] };
@@ -809,6 +827,10 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
       if (!cursor || cursor.byte_offset !== row.byte_offset || cursor.file_size !== row.file_size ||
           cursor.mtime_ms !== row.mtime_ms || cursor.state !== row.state || cursor.status !== row.status) {
         upsertFileIngest(row);
+      }
+
+      if (groupFiles && sessionComplete(ref.mainFile, groupFiles, look)) {
+        deriveTokenUsage(ref.sessionId, "anthropic");
       }
     }).immediate();
 

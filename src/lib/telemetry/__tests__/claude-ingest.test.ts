@@ -50,6 +50,13 @@ const callIds = (sid = SID) => store.listSessionCalls(sid).map((c) => c.call_id)
 const agentRow = (id: string) => getDb().prepare(
   "SELECT parent_agent_id, type, subagent_type, status, description, launch_method, link_quality, link_parent_session_id, link_parent_agent_id, transcript_agent_id, model, started_at, ended_at FROM agents WHERE machine_id = 'local' AND id = ?",
 ).get(id);
+interface UsageRow {
+  model: string; provider: string; input_tokens: number; output_tokens: number;
+  cache_read_tokens: number; cache_write_tokens: number; cost: number;
+}
+const usageRows = (sid: string) => getDb().prepare(
+  "SELECT model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost FROM token_usage WHERE session_id = ? ORDER BY model",
+).all(sid) as UsageRow[];
 
 function hookRows(...toolUseIds: string[]): void {
   db.createSession({ id: SID, status: "active", project: "hook-proj", cwd: "/hook", entrypoint: "cli", started_at: T0, ended_at: null, metadata: null }, "anthropic");
@@ -402,4 +409,76 @@ it("creates a provisional session from tail state with unknown-project fallback 
   const outbox = readOutboxPage(10, ["sessions", "agents"]).batch;
   for (const row of outbox.sessions ?? []) expect(validateSyncRow("sessions", row)).toBeNull();
   for (const row of outbox.agents ?? []) expect(validateSyncRow("agents", row)).toBeNull();
+});
+
+it("derives token_usage from calls across main and subagent files, never from an Agent result", () => {
+  const p1 = { mid: "p1", at: T0, u: usage(1000, 1031, 50, 60, NEWER) };
+  write(main, asst({ ...p1, block: text("a") }),
+    asst({ ...p1, block: toolUse("toolu_A", "Agent", { description: "d", subagent_type: "Explore", prompt: "p" }) }),
+    result({ id: "toolu_A", at: T0 + 9000, tur: { status: "completed", totalDurationMs: 8000, totalTokens: 113787,
+      usage: { input_tokens: 2, output_tokens: 7504, cache_read_input_tokens: 74366, cache_creation_input_tokens: 31915 } } }));
+  write(a1, asst({ mid: "s1", at: T0 + 500, sub: "a1", model: "claude-sonnet-5", u: usage(200, 20) }));
+  ingest(main);
+  expect(usageRows(SID)).toEqual([]);                                              // the subagent file is on disk and unread
+  ingest(a1);
+  expect(usageRows(SID)).toEqual([                                                 // one charge for a two-row call; 385 thinking tokens stay inside 1,031
+    { model: "claude-fable-5", provider: "anthropic", input_tokens: 1000, output_tokens: 1031, cache_read_tokens: 50, cache_write_tokens: 60, cost: 0 },
+    { model: "claude-sonnet-5", provider: "anthropic", input_tokens: 200, output_tokens: 20, cache_read_tokens: 0, cache_write_tokens: 0, cost: 0 }]);
+  expect(store.listSessionSteps(SID)[0]).toMatchObject({ step_id: "toolu_A", child_agent_id: `${SID}:sub:toolu_A` });
+  appendFileSync(main, asst({ mid: "p2", at: T0 + 10_000, u: usage(500, 50) }) + "\n"); ingest(main);
+  expect(usageRows(SID)[0]).toMatchObject({ input_tokens: 1500, output_tokens: 1081 });
+});
+
+it("keeps legacy totals until the whole session is read, then replaces them and tombstones the stale model", () => {
+  const legacy = (sid: string, model: string, input: number) => {                  // what the old watcher left behind
+    if (!db.getSession(sid, "local")) db.createSession({ id: sid, status: "completed", project: "myproj", cwd: "/Users/me/myproj", entrypoint: "cli",
+      started_at: T0, ended_at: T0, metadata: '{"transcript_backfill":true}' }, "anthropic");
+    db.upsertTokenUsage({ session_id: sid, model, input_tokens: input, output_tokens: 9, cache_read_tokens: 0, cache_write_tokens: 0, cost: 0, updated_at: 1 }, "anthropic");
+  };
+  legacy(SID, "claude-fable-5", 5000); legacy(SID, "claude-sonnet-5", 300); legacy(SID, "claude-old", 999); legacy(SID2, "claude-x", 7);
+  write(main, asst({ mid: "p1", at: T0, u: usage(1000, 100) }), asst({ mid: "p2", at: T0 + 1, u: usage(500, 50) }));
+  write(a1, asst({ mid: "s1", at: T0 + 500, sub: "a1", model: "claude-sonnet-5", u: usage(200, 20) }));
+  const tombstones = () => db.getDb().prepare("SELECT table_name, row_key FROM sync_deletions").all();
+  const totals = () => usageRows(SID).map((r) => [r.model, r.input_tokens]);
+  vi.mocked(openSync).mockImplementation((p, ...rest) => { if (p === a1) throw Object.assign(new Error("io"), { code: "EIO" }); return actualOpenSync(p, ...rest); });
+  expect(ingest(main, { maxBytes: 64 }).remaining).toBeGreaterThan(0);              // the main file spans two reads
+  expect(ingest(a1).status).toBe("error");                                         // the first read of the child fails
+  ingest(main);                                                                     // main is complete; the session is not
+  expect(totals()).toEqual([["claude-fable-5", 5000], ["claude-old", 999], ["claude-sonnet-5", 300]]);
+  expect(tombstones()).toEqual([]);
+  vi.mocked(openSync).mockImplementation(actualOpenSync);
+  ingest(a1);                                                                      // recovery completes the session
+  expect(totals()).toEqual([["claude-fable-5", 1500], ["claude-sonnet-5", 200]]);
+  expect(tombstones()).toEqual([{ table_name: "token_usage", row_key: JSON.stringify([SID, "claude-old"]) }]);
+  expect(usageRows(SID2)).toHaveLength(1);                                          // no transcript: frozen
+});
+
+it("waits for a meta-grace subagent, an unfinished sibling slice, a provisional pass, and an empty sibling before deriving totals", () => {
+  const fresh = join(sub, "agent-z9.jsonl");
+  const empty = join(sub, "agent-e0.jsonl");
+  const hist = Array.from({ length: 6 }, (_, i) => asst({ mid: `h${i}`, at: T0 + i, u: usage(10, 1) }));
+  write(main, ...hist);
+  write(a1, asst({ mid: "s1", at: T0 + 10, sub: "a1", u: usage(100, 10) }), asst({ mid: "s2", at: T0 + 11, sub: "a1", u: usage(50, 5) }));
+  write(fresh, asst({ mid: "z1", at: T0 + 20, sub: "z9", u: usage(25, 2) }));
+  touch(fresh, T0 + 59_000);                                                        // inside META_GRACE_MS, no meta yet
+  file(empty, ""); touch(empty, T0);                                                // empty file on disk
+
+  expect(ingest(main, { maxBytes: 0, tailBytes: 600 }).remaining).toBeGreaterThan(0); // provisional tail-only pass
+  expect(usageRows(SID)).toEqual([]);
+  expect(ingest(fresh).status).toBe("waiting");
+  expect(ingest(a1, { maxBytes: 64 }).remaining).toBeGreaterThan(0);                // sibling cursor exists with eof = false
+  ingest(main);                                                                     // main finishes, but fresh, a1 and empty are not at eof
+  expect(usageRows(SID)).toEqual([]);
+  ingest(a1);                                                                       // a1 finishes, fresh still waiting and empty unread
+  expect(usageRows(SID)).toEqual([]);
+  writeFileSync(fresh.replace(".jsonl", ".meta.json"), JSON.stringify({ agentType: "Explore", toolUseId: "toolu_Z" }));
+  ingest(fresh);                                                                    // fresh finishes, empty still unread
+  expect(usageRows(SID)).toEqual([]);
+  ingest(empty);                                                                    // empty file reaches eof: session is now complete
+  expect(usageRows(SID)).toEqual([
+    { model: "claude-fable-5", provider: "anthropic", input_tokens: 235, output_tokens: 23, cache_read_tokens: 0, cache_write_tokens: 0, cost: 0 },
+  ]);
+  const outbox = readOutboxPage(10, ["token_usage"]).batch.token_usage ?? [];
+  expect(outbox).toHaveLength(1);
+  expect(validateSyncRow("token_usage", outbox[0])).toBeNull();
 });
