@@ -18,6 +18,7 @@ import { broadcastEvent } from "@/lib/ws";
 import { LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
 import { isDbProvider } from "@/lib/provider-param";
 import { claudeTranscriptSession } from "@/lib/telemetry/claude-calls";
+import { recordHookStep } from "@/lib/telemetry/claude-ingest";
 import { setAgentLink } from "@/lib/telemetry/store";
 import type { AgentEvent, DbProvider } from "@/types";
 
@@ -79,6 +80,26 @@ const CLAUDE_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 /** `value` when it is a Claude id (tool use id or transcript agent id), else null. */
 function claudeId(value: unknown): string | null {
   return typeof value === "string" && CLAUDE_ID_RE.test(value) ? value : null;
+}
+
+/** Skill name from a Skill tool's input JSON. A cut or unparseable input is null; the step is still written. */
+function hookSkill(toolName: string | null | undefined, content: string | null | undefined): string | null {
+  if (toolName !== "Skill" || typeof content !== "string") return null;
+  try {
+    const parsed: unknown = JSON.parse(content);
+    if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) return null;
+    const skill = (parsed as { skill?: unknown }).skill;
+    return typeof skill === "string" && skill.length > 0 ? skill : null;
+  } catch {
+    return null;
+  }
+}
+
+/** `files_affected` as the JSON string[] the step column stores, or null when there are none. */
+function hookFiles(value: MonitorEventInput["files_affected"]): string | null {
+  if (!Array.isArray(value)) return null;
+  const files = value.filter((item): item is string => typeof item === "string" && item.length > 0);
+  return files.length > 0 ? JSON.stringify(files) : null;
 }
 
 const callerStatements = new WeakMap<Database.Database, Database.Statement>();
@@ -258,6 +279,29 @@ export function processMonitorEvent(input: MonitorEventInput, opts: ProcessOptio
       const updated = updateAgent(sub.id, { status: "completed", ended_at: Date.now(), current_tool: null }, machine.id);
       if (updated) broadcastEvent({ type: "agent_updated", data: updated });
     }
+  }
+
+  // A verified Claude hook with an accepted tool_use id writes the step now, so the
+  // row shows before the transcript is read. The transcript merges into the same id.
+  // A step failure must not fail the hook POST.
+  if (toolUseId && (event_type === "tool_call" || event_type === "subagent_start" || event_type === "tool_result")) {
+    try {
+      const start = event_type !== "tool_result";
+      const toolOutcome = input.tool_outcome === "cancelled" || input.tool_outcome === "error" ? input.tool_outcome : undefined;
+      recordHookStep({
+        kind: start ? "start" : "end",
+        stepId: toolUseId,
+        sessionId: sid,
+        agentId: event_type === "subagent_start" ? agent_id : effectiveAgentId,
+        toolName: tool_name ?? "",
+        at: ts,
+        content: typeof content === "string" && content.length > 0 ? content : null,
+        filesAffected: hookFiles(files_affected),
+        childAgentId: event_type === "subagent_start" ? `${sid}:sub:${toolUseId}` : null,
+        skill: start ? hookSkill(tool_name, typeof content === "string" ? content : null) : null,
+        ...(start || toolOutcome === undefined ? {} : { outcome: toolOutcome }),
+      }, machine.id);
+    } catch { /* the raw event below is still recorded */ }
   }
 
   // --- Record the event ---

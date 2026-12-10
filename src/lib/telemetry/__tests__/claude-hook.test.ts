@@ -1,11 +1,11 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { NextRequest } from "next/server";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import type { AgentLink } from "@/types";
-import { SID, T0 } from "./fixtures/claude-lines";
+import { asst, result, SID, T0, toolUse } from "./fixtures/claude-lines";
 
 const TP = `/Users/me/.claude/projects/-Users-me-myproj/${SID}.jsonl`;
 const G = "019e0000-aaaa-7bbb-8ccc-dddddddddddd";
@@ -19,6 +19,8 @@ let route: typeof import("@/app/api/monitor/events/route");
 let processMonitorEvent: typeof import("@/lib/monitor-ingest").processMonitorEvent;
 let readOutboxPage: typeof import("@/lib/sync/outbox").readOutboxPage;
 let drainNudgedTranscripts: typeof import("@/lib/telemetry/claude-calls").drainNudgedTranscripts;
+let ingestClaudeFile: typeof import("@/lib/telemetry/claude-ingest").ingestClaudeFile;
+let main: string;
 
 beforeEach(async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -35,7 +37,9 @@ beforeEach(async () => {
   ({ processMonitorEvent } = await import("@/lib/monitor-ingest"));
   ({ readOutboxPage } = await import("@/lib/sync/outbox"));
   ({ drainNudgedTranscripts } = await import("@/lib/telemetry/claude-calls"));
+  ({ ingestClaudeFile } = await import("@/lib/telemetry/claude-ingest"));
   drainNudgedTranscripts();
+  main = join(root, "-Users-me-myproj", `${SID}.jsonl`);
 });
 
 afterEach(() => {
@@ -69,6 +73,26 @@ function subRow(toolUseId: string): Record<string, string | null> {
 
 function subIds(sid: string): string[] {
   return db.getDb().prepare("SELECT id FROM agents WHERE session_id = ? AND type = 'subagent' ORDER BY id").pluck().all(sid) as string[];
+}
+
+/** Task 5's harness: write a transcript under the projects dir and read it. */
+function write(path: string, ...rows: string[]): void {
+  mkdirSync(dirname(path), { recursive: true });
+  writeFileSync(path, rows.join("\n") + "\n");
+  utimesSync(path, T0 / 1000, T0 / 1000);
+}
+const ingest = (path: string) => ingestClaudeFile(path, { projectsDir: root, cutoverAt: 0, now: T0 + 60_000 });
+const step = (id: string) => store.listSessionSteps(SID).find((s) => s.step_id === id)!;
+
+/** hookBody returns an open record; the route posts that object plus a timestamp. */
+function posted(body: Record<string, unknown>, timestamp: number) {
+  return processMonitorEvent({ ...body, timestamp } as Parameters<typeof processMonitorEvent>[0]);
+}
+function pre(id: string) {
+  return posted(hookBody("PreToolUse", { session_id: SID, transcript_path: TP, tool_name: "Bash", tool_use_id: id, tool_input: { command: "x" } }), T0);
+}
+function post(id: string, at: number, tool_response: unknown) {
+  return posted(hookBody("PostToolUse", { session_id: SID, transcript_path: TP, tool_name: "Bash", tool_use_id: id, tool_input: { command: "x" }, tool_response }), at);
 }
 
 it("sends the tool use id, the transcript path and the calling subagent, and reads tool_response", () => {
@@ -124,4 +148,48 @@ it("nudges the watcher from the local events route only for paths inside the pro
     body: JSON.stringify({ agent_id: session, session_id: session, event_type: "tool_call", tool_name: "Bash", transcript_path }) }));
   for (const [s, p] of [[SID, TP], [G, GP], [SID, 42]] as const) expect((await post(s, p)).status).toBe(201);
   expect(drainNudgedTranscripts()).toEqual([join(root, "-Users-me-myproj", `${SID}.jsonl`)]);
+});
+
+it("shows a step from the hook at once and lets the transcript take the row over, in either order", () => {
+  pre("toolu_1");                                                                    // order 1: hook start, hook end, then the transcript
+  expect(store.listSessionSteps(SID)).toEqual([expect.objectContaining({ step_id: "toolu_1", provider: "anthropic", agent_id: SID, tool_name: "Bash",
+    call_id: null, outcome: "running", started_at: T0, duration_source: null, source_ref: null, origin: "live" })]);
+  post("toolu_1", T0 + 250, { stdout: "synthetic-out", interrupted: false });
+  expect(step("toolu_1")).toMatchObject({ outcome: "ok", ended_at: T0 + 250, duration_ms: 250, duration_source: "hook" });
+  write(main, asst({ mid: "m1", at: T0 - 20, block: toolUse("toolu_1", "Bash", { command: "x" }) }),
+    asst({ mid: "m1", at: T0 - 20, block: toolUse("toolu_2", "Bash", { command: "y" }) }));
+  ingest(main);
+  expect(step("toolu_1")).toMatchObject({ call_id: "m1", started_at: T0 - 20, outcome: "ok", duration_ms: 250, duration_source: "hook" });   // hook completion kept on the transcript's row
+  post("toolu_2", T0 + 400, { stdout: "", interrupted: true });                      // order 2: the transcript recorded the start first; the hook end is on time
+  expect(step("toolu_2")).toMatchObject({ call_id: "m1", outcome: "cancelled", ended_at: T0 + 400, duration_ms: 420, duration_source: "hook" });
+  expect(JSON.parse(step("toolu_2").source_ref!).line).toBe(2);                      // the transcript's identity and input stay
+  appendFileSync(main, [result({ id: "toolu_1", at: T0 + 240 }), result({ id: "toolu_2", at: T0 + 390, tur: { interrupted: true } })].join("\n") + "\n");
+  ingest(main);
+  const done = store.listSessionSteps(SID);
+  expect(done.map((s) => [s.step_id, s.outcome, s.duration_ms, s.duration_source])).toEqual([
+    ["toolu_1", "ok", 260, "timestamps"], ["toolu_2", "cancelled", 410, "timestamps"]]);   // the transcript's own result supersedes the hook's timing
+  post("toolu_1", T0 + 900, { stdout: "late" });                                     // a late hook cannot regress a finished step
+  expect(store.listSessionSteps(SID)).toEqual(done);
+  processMonitorEvent({ agent_id: SID, session_id: SID, tool_name: "Read", event_type: "tool_call", transcript_path: TP });        // no tool_use_id
+  processMonitorEvent({ agent_id: G, session_id: G, tool_name: "Bash", event_type: "tool_call", tool_use_id: "call_2", transcript_path: GP });   // Grok hook copy
+  processMonitorEvent({ agent_id: "x1", session_id: "x1", provider: "openai", tool_name: "shell", event_type: "tool_call", tool_use_id: "call_3", transcript_path: TP });
+  expect((db.getDb().prepare("SELECT COUNT(*) n FROM tool_steps").get() as { n: number }).n).toBe(2);
+  expect((readOutboxPage(100, ["tool_steps"]).batch.tool_steps ?? []).map((s) => s.session_id)).toEqual([SID, SID]);
+});
+
+it("names the skill on a hook-first Skill step before the transcript lands", () => {
+  const hook = (type: "PreToolUse" | "PostToolUse", id: string, tool_name: string, tool_input: Record<string, unknown>, at = T0) =>
+    posted(hookBody(type, { session_id: SID, transcript_path: TP, tool_name, tool_use_id: id, tool_input,
+      ...(type === "PostToolUse" ? { tool_response: { success: true } } : {}) }), at);
+  const brain = { skill: "superpowers:brainstorming", args: "a" }, long = { skill: "superpowers:writing-plans", args: "x ".repeat(1500) };
+  hook("PreToolUse", "toolu_skill", "Skill", brain);
+  hook("PreToolUse", "toolu_bash", "Bash", { command: "x", skill: "not-a-skill" });   // only the Skill tool names a skill
+  hook("PreToolUse", "toolu_long", "Skill", long);                                    // the hook cuts the input at 2,000 characters: nothing to parse, the step still shows
+  expect(["toolu_skill", "toolu_bash", "toolu_long"].map((id) => [step(id).tool_name, step(id).skill, step(id).outcome, step(id).call_id, step(id).source_ref])).toEqual([
+    ["Skill", "superpowers:brainstorming", "running", null, null], ["Bash", null, "running", null, null], ["Skill", null, "running", null, null]]);   // no transcript row yet
+  hook("PostToolUse", "toolu_skill", "Skill", brain, T0 + 250);
+  expect(step("toolu_skill")).toMatchObject({ skill: "superpowers:brainstorming", outcome: "ok", duration_ms: 250, duration_source: "hook", call_id: null });   // a hook end keeps it
+  write(main, asst({ mid: "m1", at: T0 - 20, block: toolUse("toolu_long", "Skill", long) }));
+  ingest(main);
+  expect(step("toolu_long")).toMatchObject({ call_id: "m1", skill: "superpowers:writing-plans", outcome: "running" });   // the transcript carries the whole input
 });

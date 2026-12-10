@@ -5,7 +5,7 @@ import type Database from "better-sqlite3";
 import { createAgent, createSession, getAgent, getDb, getSession } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import {
-  applyStepResult, newClaudeState, parseClaudeLines,
+  applyStepResult, mcpServerOf, newClaudeState, parseClaudeLines,
   type ClaudeFileCtx, type ClaudeFileState, type ParseOutput, type RawLine,
 } from "@/lib/telemetry/claude-calls";
 import { maskSecrets, toPreview } from "@/lib/telemetry/redact";
@@ -1004,4 +1004,60 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
       try { closeSync(fd); } catch { /* already closed: nothing to release */ }
     }
   }
+}
+
+// ── Hook-first steps (Task 13) ───────────────────────────────────────────────
+// A verified Claude hook writes the tool_steps row at the tool_use id before the
+// transcript is read. keepResult then holds that finish when a later transcript
+// step is still running, and a transcript result replaces it.
+
+export interface HookStepEvent {
+  kind: "start" | "end";
+  stepId: string;
+  sessionId: string;
+  agentId: string;
+  toolName: string;
+  at: number;
+  content: string | null;
+  filesAffected: string | null;
+  childAgentId: string | null;
+  skill: string | null; // written by a start only
+  outcome?: "ok" | "error" | "cancelled";
+}
+
+/** Preview text for a hook step. Empty text is NULL, never "". */
+function hookPreview(content: string | null): { preview: string | null; bytes: number | null } {
+  const got = toPreview(content);
+  return got.preview ? got : { preview: null, bytes: null };
+}
+
+/**
+ * Insert a running step, or finish one that is still running.
+ * Returns false when nothing is written. `e.at` is the activity time; `updated_at` is the wall clock.
+ */
+export function recordHookStep(e: HookStepEvent, machineId = LOCAL_MACHINE_ID, nowMs = Date.now()): boolean {
+  const stored = lookups(getDb()).step.get(machineId, e.stepId) as ToolStepRow | undefined;
+  const updated_at = nowMs;
+  if (e.kind === "start") {
+    if (stored) return false;
+    const input = hookPreview(e.content);
+    return upsertToolStep({
+      provider: "anthropic", step_id: e.stepId, session_id: e.sessionId, agent_id: e.agentId,
+      call_id: null, turn_id: null, tool_name: e.toolName, mcp_server: mcpServerOf(e.toolName),
+      skill: e.skill, child_agent_id: e.childAgentId, started_at: e.at, ended_at: null,
+      duration_ms: null, duration_source: null, outcome: "running", exit_code: null,
+      input_preview: input.preview, result_preview: null, input_bytes: input.bytes, result_bytes: null,
+      files_affected: e.filesAffected, source_ref: null, origin: "live", updated_at,
+    }, machineId);
+  }
+  if (!stored || stored.outcome !== "running") return false;
+  const result = hookPreview(e.content);
+  // NULL without a start. A negative or non-integer gap is also NULL: duration_ms must stay wire-valid.
+  const span = stored.started_at === null ? null : e.at - stored.started_at;
+  const duration_ms = span !== null && Number.isSafeInteger(span) && span >= 0 ? span : null;
+  return upsertToolStep({
+    ...stored,
+    ended_at: e.at, duration_ms, duration_source: "hook", outcome: e.outcome ?? "ok",
+    result_preview: result.preview, result_bytes: result.bytes, updated_at,
+  }, machineId);
 }
