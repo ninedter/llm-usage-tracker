@@ -285,6 +285,10 @@ function initializeDb(db: Database.Database): void {
   `);
 
   // Forward-compatible migrations: add columns if they don't exist
+  if (!hasColumn(db, "codex_ingest", "telemetry_state")) {
+    db.exec("ALTER TABLE codex_ingest ADD COLUMN telemetry_state TEXT");
+  }
+
   const agentCols = db.prepare("PRAGMA table_info(agents)").all() as { name: string }[];
   const colNames = new Set(agentCols.map(c => c.name));
   if (!colNames.has("subagent_type")) db.exec("ALTER TABLE agents ADD COLUMN subagent_type TEXT");
@@ -765,19 +769,21 @@ export function getTotalCost(): number {
 
 export function getCodexIngest(filePath: string): CodexIngestRow | null {
   const row = prep("SELECT * FROM codex_ingest WHERE file_path = ?").get(filePath) as CodexIngestRow | undefined;
+  if (row?.telemetry_state === null) delete row.telemetry_state; // Preserve legacy cursor shape.
   return row ?? null;
 }
 
 export function upsertCodexIngest(row: CodexIngestRow): void {
   prep(`
-    INSERT INTO codex_ingest (file_path, byte_offset, thread_id, last_seen_at, status)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO codex_ingest (file_path, byte_offset, thread_id, last_seen_at, status, telemetry_state)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(file_path) DO UPDATE SET
       byte_offset = excluded.byte_offset,
       thread_id = excluded.thread_id,
       last_seen_at = excluded.last_seen_at,
-      status = excluded.status
-  `).run(row.file_path, row.byte_offset, row.thread_id, row.last_seen_at, row.status);
+      status = excluded.status,
+      telemetry_state = COALESCE(excluded.telemetry_state, codex_ingest.telemetry_state)
+  `).run(row.file_path, row.byte_offset, row.thread_id, row.last_seen_at, row.status, row.telemetry_state ?? null);
 }
 
 // --- Sessions with aggregated data ---
@@ -806,7 +812,7 @@ export function listSessions(limit = 50, provider?: DbProvider, machineId?: stri
       s.provider,
       COUNT(DISTINCT a.id) as agent_count,
       COALESCE(SUM(CASE WHEN a.status = 'working' THEN 1 ELSE 0 END), 0) as working_count,
-      COALESCE(SUM(CASE WHEN a.type = 'subagent' THEN 1 ELSE 0 END), 0) as subagent_count,
+      COALESCE(SUM(CASE WHEN a.type = 'subagent' AND a.kind IS NOT 'approval_review' THEN 1 ELSE 0 END), 0) as subagent_count,
       (SELECT COUNT(*) FROM agent_events e WHERE e.session_id = s.id AND e.machine_id = s.machine_id) as event_count,
       COALESCE((SELECT SUM(cost) FROM token_usage t WHERE t.session_id = s.id AND t.machine_id = s.machine_id), 0) as total_cost,
       s.started_at as first_started,

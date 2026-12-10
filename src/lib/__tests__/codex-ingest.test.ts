@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import { mkdtempSync, rmSync, writeFileSync, appendFileSync, utimesSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -11,10 +11,12 @@ beforeAll(() => {
   // temp dir here keeps this suite off the real .data/agent-monitor.db.
   tmpDir = mkdtempSync(join(tmpdir(), "llm-usage-tracker-codex-"));
   logsDir = mkdtempSync(join(tmpdir(), "llm-usage-tracker-rollouts-"));
-  process.env.LLM_DATA_DIR = tmpDir;
+  vi.stubEnv("LLM_DATA_DIR", tmpDir);
+  vi.stubEnv("CODEX_HOME", logsDir);
 });
 
 afterAll(() => {
+  vi.unstubAllEnvs();
   rmSync(tmpDir, { recursive: true, force: true });
   rmSync(logsDir, { recursive: true, force: true });
 });

@@ -7,7 +7,7 @@ function object(value: unknown): Record<string, unknown> | null {
     ? value as Record<string, unknown> : null;
 }
 
-export function decodeCodexQuota(record: unknown, threadId: string): QuotaSampleRow[] {
+export function decodeCodexQuota(record: unknown, threadId: string, account?: () => string): QuotaSampleRow[] {
   const event = object(record);
   const payload = object(event?.payload);
   if (event?.type !== "event_msg" || payload?.type !== "token_count" || !ownsCodexRecord(record, threadId, null)) return [];
@@ -27,7 +27,7 @@ export function decodeCodexQuota(record: unknown, threadId: string): QuotaSample
 
     const seconds = window.resets_at ?? window.reset_at;
     const resetMs = typeof seconds === "number" ? seconds * 1000 : NaN;
-    accountKey ??= OpenAIClient.readCodexAuth()?.accountId ?? "default";
+    accountKey ??= account?.() ?? OpenAIClient.readCodexAuth()?.accountId ?? "default";
     samples.push({
       provider: "openai", account_key: accountKey, window_key: `codex:${minutes}m`, used_percent: percent,
       resets_at: Number.isSafeInteger(resetMs) && resetMs >= 0 ? resetMs : null,

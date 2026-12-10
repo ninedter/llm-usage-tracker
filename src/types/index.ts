@@ -484,6 +484,7 @@ export interface IngestResult {
 
 // Per-file tail cursor for the Codex rollout watcher (backfill + live poll)
 export interface CodexIngestRow {
+  telemetry_state?: string | null;
   file_path: string;
   byte_offset: number;
   thread_id: string | null;
