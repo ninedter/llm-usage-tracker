@@ -349,6 +349,7 @@ interface Lookups {
   call: Database.Statement;
   callOwner: Database.Statement;
   step: Database.Statement;
+  turn: Database.Statement;
   setParent: Database.Statement;
   widenSession: Database.Statement;
   widenAgent: Database.Statement;
@@ -365,6 +366,7 @@ function lookups(db: Database.Database): Lookups {
       call: db.prepare("SELECT turn_id, preview FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
       callOwner: db.prepare("SELECT session_id FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
       step: db.prepare("SELECT * FROM tool_steps WHERE machine_id = ? AND provider = 'anthropic' AND step_id = ?"),
+      turn: db.prepare("SELECT 1 FROM turns WHERE machine_id = ? AND provider = 'anthropic' AND turn_id = ? AND session_id = ?"),
       setParent: db.prepare("UPDATE agents SET parent_agent_id = @parent WHERE machine_id = @machineId AND id = @id AND parent_agent_id IS NOT @parent"),
       widenSession: db.prepare(`
         UPDATE sessions SET
@@ -620,6 +622,129 @@ function sessionComplete(mainFile: string, files: readonly string[], look: Looku
   return files.every((path) => eofByPath.get(path) === 1);
 }
 
+// ── Retention gate (Task 9) ──────────────────────────────────────────────────
+
+const FIRST_TIMESTAMP_BYTES = 65_536;
+const TIMESTAMP_RE = /"timestamp"\s*:\s*"([^"]+)"/;
+
+function parseFirstTimestamp(bytes: Buffer): number | null {
+  const match = TIMESTAMP_RE.exec(bytes.toString("utf8"));
+  if (!match) return null;
+  const ms = Date.parse(match[1]);
+  return Number.isFinite(ms) && ms >= 0 ? ms : null;
+}
+
+/** Date.parse of the first "timestamp" in the first 64 KiB of the main transcript, or this file if there is no main. */
+function readSessionBegan(ref: ClaudeAgentRef, reader: TranscriptReader): number | null {
+  const fromSelf = () => (reader.size > 0 ? parseFirstTimestamp(reader.read(0, Math.min(reader.size, FIRST_TIMESTAMP_BYTES))) : null);
+  if (!ref.sidechain) return fromSelf();
+  let mainFd: number | null = null;
+  try {
+    mainFd = openSync(ref.mainFile, OPEN_FLAGS);
+    const stat = fstatSync(mainFd);
+    if (!stat.isFile()) return fromSelf();
+    if (stat.size <= 0) return null;
+    const mainReader = new TranscriptReader(mainFd, stat.size);
+    const bytes = mainReader.read(0, Math.min(stat.size, FIRST_TIMESTAMP_BYTES));
+    reader.bytesRead += mainReader.bytesRead;
+    return parseFirstTimestamp(bytes);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return fromSelf();
+    return null;
+  } finally {
+    if (mainFd !== null) {
+      try { closeSync(mainFd); } catch { /* already closed: nothing to release */ }
+    }
+  }
+}
+
+/** Drops history before `since` (or everything when `since === Infinity`), counting dropped calls. */
+function filterRetention(
+  out: ParseOutput, since: number, sessionId: string, agentId: string,
+  target: ClaudeFileState, look: Lookups,
+): ParseOutput {
+  if (since === Infinity) {
+    countSkip(target, "retention_skipped", out.calls.length);
+    return { ...out, calls: [], continued: [], steps: [], late: [], turns: [] };
+  }
+  const calls = out.calls.filter((c) => c.ended_at >= since);
+  countSkip(target, "retention_skipped", out.calls.length - calls.length);
+  const keptCallIds = calls.length === out.calls.length ? null : new Set(calls.map((c) => c.call_id));
+  const continued = keptCallIds ? out.continued.filter((id) => keptCallIds.has(id)) : out.continued;
+  const steps = out.steps.filter((s) => (s.started_at ?? s.ended_at ?? -Infinity) >= since);
+  const late = out.late.filter((l) => {
+    if (l.ended_at !== null) return l.ended_at >= since;
+    return ownsStep(look.step.get(LOCAL_MACHINE_ID, l.step_id) as ToolStepRow | undefined, sessionId, agentId);
+  });
+  const activeTurns = new Set<string>();
+  for (const c of calls) if (c.turn_id !== null) activeTurns.add(c.turn_id);
+  for (const s of steps) if (s.turn_id !== null) activeTurns.add(s.turn_id);
+  for (const l of late) {
+    const stored = look.step.get(LOCAL_MACHINE_ID, l.step_id) as ToolStepRow | undefined;
+    if (ownsStep(stored, sessionId, agentId) && stored.turn_id !== null) activeTurns.add(stored.turn_id);
+  }
+  const turns = out.turns.filter((t) =>
+    t.started_at >= since || activeTurns.has(t.turn_id) ||
+    Boolean(look.turn.get(LOCAL_MACHINE_ID, t.turn_id, sessionId)),
+  );
+  return { ...out, calls, continued, steps, late, turns };
+}
+
+/** Session/agent bounds when retention applies: earliest remaining call/step time, never `state.firstTs`. */
+function resolveRetainedBounds(
+  sequential: ParseOutput | null, provisional: ParseOutput | null, provHasRows: boolean,
+  since: number, existingSession: { started_at: number; ended_at: number | null } | null, now: number,
+): { firstTs: number; lastTs: number } {
+  const outputs: ParseOutput[] = [];
+  if (sequential) outputs.push(sequential);
+  if (provisional && provHasRows) outputs.push(provisional);
+
+  let first: number | null = null;
+  let last: number | null = null;
+  for (const out of outputs) {
+    for (const call of out.calls) {
+      const start = call.started_at ?? call.ended_at;
+      first = first === null ? start : Math.min(first, start);
+      last = last === null ? call.ended_at : Math.max(last, call.ended_at);
+    }
+    for (const step of out.steps) {
+      const start = step.started_at ?? step.ended_at;
+      const end = step.ended_at ?? step.started_at;
+      if (start !== null) first = first === null ? start : Math.min(first, start);
+      if (end !== null) last = last === null ? end : Math.max(last, end);
+    }
+  }
+  if (first === null) {
+    for (const out of outputs) {
+      for (const late of out.late) {
+        if (late.ended_at !== null) {
+          first = first === null ? late.ended_at : Math.min(first, late.ended_at);
+          last = last === null ? late.ended_at : Math.max(last, late.ended_at);
+        }
+      }
+      for (const turn of out.turns) {
+        const start = Math.max(turn.started_at, since);
+        const end = Math.max(turn.ended_at ?? turn.started_at, start);
+        first = first === null ? start : Math.min(first, start);
+        last = last === null ? end : Math.max(last, end);
+      }
+    }
+  } else {
+    for (const out of outputs) {
+      for (const late of out.late) {
+        if (late.ended_at !== null) last = last === null ? late.ended_at : Math.max(last, late.ended_at);
+      }
+      for (const turn of out.turns) {
+        const end = turn.ended_at ?? turn.started_at;
+        last = last === null ? end : Math.max(last, end);
+      }
+    }
+  }
+  first ??= existingSession?.started_at ?? now;
+  last ??= existingSession?.ended_at ?? first;
+  return { firstTs: first, lastTs: Math.max(first, last) };
+}
+
 /** Reads one transcript from its file_ingest cursor and stores what it finds. Never throws. */
 export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestResult {
   const ref = resolveClaudeAgent(filePath, opts.projectsDir);
@@ -683,8 +808,10 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
     };
 
     // Sequential read. `state` is always a new object: the stored cursor is never changed in place.
+    // A replay keeps `seen` so re-reading from byte 0 (in any number of slices) still knows what was history.
     const begin: IngestState = append ? prev : (newClaudeState() as IngestState);
     let state: IngestState = { ...begin, skipped: { ...begin.skipped } };
+    if (!append && prev && typeof prev.seen === "number" && Number.isFinite(prev.seen)) state.seen = prev.seen;
     let offset = startOffset;
     let sequential: ParseOutput | null = null;
     let remaining = size - offset;
@@ -698,7 +825,6 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
       state.entrypoint ??= sequential.info.entrypoint;
       offset = read.end;
       remaining = read.atEnd ? 0 : size - offset;
-      if (remaining === 0) state.seen = state.lastTs;     // ruling F1: every sequential read that reaches the end
     }
     state.agentId = pinnedId;
     state.hasMeta = ref.hasMeta;
@@ -727,30 +853,49 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
       }
     }
 
-    // Read ancestor meta files and session group listing before opening the write transaction.
+    // Read ancestor meta files, session start timestamp (for retention) and group listing before opening the write transaction.
     const rawAncestors = ref.sidechain ? resolveAncestors(filePath, ref, opts.projectsDir) : [];
+    const retentionFloor = typeof opts.retentionFloor === "number" && Number.isFinite(opts.retentionFloor) ? opts.retentionFloor : null;
+    const began = retentionFloor !== null ? readSessionBegan(ref, reader) : null;
     const seqFinished = sequential !== null && state.eof && (!append || offset !== startOffset || !prev?.eof);
     const groupFiles = seqFinished ? sessionGroupFiles(ref.mainFile) : null;
 
-    // Write: session/agents, rows, links and cursor in one transaction.
+    // Write: retention gate, session/agents, rows, links and cursor in one transaction.
     const written: Written = { calls: 0, steps: 0, turns: 0, changed: false, stepChildren: [] };
     db.transaction(() => {
-      const seqHasRows = hasWritableRows(sequential, false, ref.sessionId, pinnedId, look);
-      const provHasRows = hasWritableRows(provisional, true, ref.sessionId, pinnedId, look, sequential);
+      const existingSession = getSession(ref.sessionId, LOCAL_MACHINE_ID) ?? null;
+      const since = retentionFloor !== null && began !== null && began < retentionFloor
+        ? (existingSession ? existingSession.started_at
+          : typeof state.seen === "number" && Number.isFinite(state.seen) ? state.seen + 1
+          : Infinity)
+        : null;
+      // Ruling F1: every sequential read that reaches EOF updates `seen`, after `since` is computed.
+      if (state.eof) state.seen = state.lastTs;
+
+      const seqOut = sequential && since !== null
+        ? filterRetention(sequential, since, ref.sessionId, pinnedId, state, look)
+        : sequential;
+      const provOut = provisional && state.tail && since !== null
+        ? filterRetention(provisional, since, ref.sessionId, pinnedId, state.tail.state, look)
+        : provisional;
+
+      const seqHasRows = hasWritableRows(seqOut, false, ref.sessionId, pinnedId, look);
+      const provHasRows = hasWritableRows(provOut, true, ref.sessionId, pinnedId, look, seqOut);
       const hasRows = seqHasRows || provHasRows;
       const nodes = hasRows || metaArrived ? buildSubagentNodes(ref, pinnedId, rawAncestors) : [];
       let thisAgentExisted = true;
 
       if (hasRows) {
-        const incomingCalls = [...(sequential?.calls ?? []), ...(provHasRows ? (provisional?.calls ?? []) : [])];
-        const { firstTs, lastTs } = resolveBounds(state, provHasRows, ref.sessionId, incomingCalls, now, look);
+        const { firstTs, lastTs } = since !== null
+          ? resolveRetainedBounds(seqOut, provOut, provHasRows, since, existingSession, now)
+          : resolveBounds(state, provHasRows, ref.sessionId,
+              [...(seqOut?.calls ?? []), ...(provHasRows ? (provOut?.calls ?? []) : [])], now, look);
         const cwd = state.cwd ?? state.tail?.state.cwd ?? null;
         const rawEntrypoint = state.entrypoint ?? state.tail?.state.entrypoint ?? null;
         const project = (cwd ? basename(cwd) : "") || "unknown-project";
         const entrypoint = rawEntrypoint ?? "cli";
 
         // Session.
-        const existingSession = getSession(ref.sessionId, LOCAL_MACHINE_ID);
         if (!existingSession) {
           createSession({
             id: ref.sessionId,
@@ -803,8 +948,8 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
         }
       }
 
-      const seqLastModel = sequential ? writeParsed(sequential, false, ref.sessionId, pinnedId, state, now, look, written) : null;
-      const provLastModel = provisional && state.tail ? writeParsed(provisional, true, ref.sessionId, pinnedId, state.tail.state, now, look, written) : null;
+      const seqLastModel = seqOut ? writeParsed(seqOut, false, ref.sessionId, pinnedId, state, now, look, written) : null;
+      const provLastModel = provOut && state.tail ? writeParsed(provOut, true, ref.sessionId, pinnedId, state.tail.state, now, look, written) : null;
 
       // Parent's step as evidence: move any existing child agent under the step's agent.
       if (written.stepChildren.length > 0) {

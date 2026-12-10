@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, copyFileSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
@@ -541,4 +541,147 @@ it("enforces ownership in provisional tails, across agents in one session, and w
   expect(store.listSessionSteps(SID)).toEqual([expect.objectContaining({ step_id: "toolu_1", outcome: "running" })]);
   expect(agentRow(`${SID}:sub:toolu_A`)).toBeUndefined();
   expect(state(a1).skipped.orphan_result).toBe(1);
+});
+
+const DAY = 86_400_000;
+const NOW = T0 + 60_000;
+const FLOOR = NOW - 30 * DAY;
+
+function orphans(): number {
+  const d = getDb();
+  let count = 0;
+  for (const table of ["model_calls", "tool_steps", "turns", "agents"]) {
+    count += (d.prepare(
+      `SELECT COUNT(*) AS n FROM ${table} r WHERE NOT EXISTS (SELECT 1 FROM sessions s WHERE s.machine_id = r.machine_id AND s.id = r.session_id)`,
+    ).get() as { n: number }).n;
+  }
+  return count;
+}
+
+function replace(path: string): void {
+  const before = statSync(path).mtimeMs;
+  copyFileSync(path, path + ".copy");
+  renameSync(path + ".copy", path);
+  touch(path, before + 1000);
+}
+
+it("does not bring back a purged session when its transcript is touched or copied", () => {
+  write(main, prompt({ at: NOW - 40 * DAY, uuid: "u-1" }), asst({ mid: "old1", at: NOW - 40 * DAY + 10, u: usage(100, 10) }));
+  ingest(main);                                                                    // read while retention was off
+  db.purgeOlderThan(FLOOR);                                                        // the real purge
+  expect([db.getSession(SID, "local") ?? null, callIds()]).toEqual([null, []]);
+  replace(main);
+  expect(ingest(main, { retentionFloor: FLOOR })).toMatchObject({ status: "ok", calls: 0 });
+  expect([db.getSession(SID, "local") ?? null, callIds(), usageRows(SID), orphans()]).toEqual([null, [], [], 0]);
+  expect(state(main).skipped.retention_skipped).toBe(1);
+  const never = join(P, `${SID2}.jsonl`);                                          // same age, never read: the first start after the upgrade
+  write(never, asst({ mid: "n1", at: NOW - 40 * DAY, sid: SID2 }));
+  ingest(never, { retentionFloor: FLOOR });
+  expect([db.getSession(SID2, "local") ?? null, callIds(SID2), store.getFileIngest("anthropic", never)!.byte_offset]).toEqual([null, [], statSync(never).size]);
+  expect(state(never).skipped.retention_skipped).toBe(1);
+  expect(orphans()).toBe(0);
+});
+
+it("reads every member of a session the purge keeps, however old the file", () => {
+  write(main, prompt({ at: NOW - 20 * DAY, uuid: "u-1" }), asst({ mid: "p1", at: NOW - 20 * DAY + 10 }));
+  write(a1, asst({ mid: "s1", at: NOW - 20 * DAY + 500, sub: "a1" })); touch(a1, NOW - 35 * DAY);   // file older than the window; its session is not
+  ingest(a1, { retentionFloor: FLOOR }); ingest(main, { retentionFloor: FLOOR });
+  expect(callIds()).toEqual(["p1", "s1"]);
+  expect(db.getSession(SID, "local")!.started_at).toBe(NOW - 20 * DAY);
+});
+
+it("records only the new work of a purged session that is resumed", () => {
+  write(main, prompt({ at: NOW - 40 * DAY, uuid: "u-1" }), asst({ mid: "old1", at: NOW - 40 * DAY + 10, u: usage(100, 10) }));
+  ingest(main); db.purgeOlderThan(FLOOR);
+  appendFileSync(main, asst({ mid: "new1", at: NOW - 500, u: usage(30, 3) }) + "\n");
+  ingest(main, { retentionFloor: FLOOR });
+  const after = () => [callIds(), usageRows(SID).map((r) => r.input_tokens), db.getSession(SID, "local")!.started_at, orphans()];
+  expect(after()).toEqual([["new1"], [30], NOW - 500, 0]);                         // the purged 100 is not counted a second time
+  replace(main);                                                                   // worst case: the whole file is read again from byte 0
+  ingest(main, { retentionFloor: FLOOR });
+  expect(after()).toEqual([["new1"], [30], NOW - 500, 0]);
+  db.getDb().exec("DELETE FROM model_calls; DELETE FROM tool_steps; DELETE FROM turns; DELETE FROM token_usage; DELETE FROM agents; DELETE FROM sessions");
+  db.createSession({ id: SID, status: "active", project: "myproj", cwd: "/Users/me/myproj", entrypoint: "cli", started_at: NOW - 1000, ended_at: null, metadata: null }, "anthropic");
+  replace(main);                                                                   // the hook re-created the session first: same outcome
+  ingest(main, { retentionFloor: FLOOR });
+  expect([callIds(), db.getSession(SID, "local")!.started_at, orphans()]).toEqual([["new1"], NOW - 1000, 0]);
+});
+
+it("keeps seen across multi-slice replays, skips old provisional tails and mainless subagents, and filters steps and turns", () => {
+  // Multi-slice replay of a purged session that got new work before being replaced.
+  write(main, prompt({ at: NOW - 40 * DAY, uuid: "u-1" }),
+    asst({ mid: "old1", at: NOW - 40 * DAY + 10, u: usage(100, 10), block: toolUse("toolu_old", "Bash") }),
+    result({ id: "toolu_old", at: NOW - 40 * DAY + 20 }),
+    sys("turn_duration", NOW - 40 * DAY + 30, { durationMs: 30 }));
+  ingest(main); db.purgeOlderThan(FLOOR);
+  appendFileSync(main, [
+    prompt({ at: NOW - 600, uuid: "u-2" }),
+    asst({ mid: "new1", at: NOW - 500, u: usage(30, 3), block: toolUse("toolu_new", "Bash") }),
+    result({ id: "toolu_new", at: NOW - 400 }),
+  ].join("\n") + "\n");
+  replace(main);
+  let r;
+  do { r = ingest(main, { retentionFloor: FLOOR, maxBytes: 128 }); } while (r.remaining > 0);
+  expect(callIds()).toEqual(["new1"]);
+  expect(store.listSessionSteps(SID).map((s) => s.step_id)).toEqual(["toolu_new"]);
+  expect(turnIds(SID)).toEqual([`${SID}:turn:u-2`]);
+  expect(db.getSession(SID, "local")!.started_at).toBe(NOW - 500);
+  expect(usageRows(SID).map((u) => u.input_tokens)).toEqual([30]);
+  expect(state(main).skipped.retention_skipped).toBe(1);
+  expect(orphans()).toBe(0);
+
+  // Never-read old file: provisional tail-only pass and multi-slice sequential read both drop everything.
+  const never = join(P, `${SID2}.jsonl`);
+  const oldPad = Array.from({ length: 8 }, (_, i) => asst({ mid: `o${i}`, at: NOW - 40 * DAY + i, sid: SID2 }));
+  write(never, ...oldPad);
+  expect(ingest(never, { retentionFloor: FLOOR, maxBytes: 0, tailBytes: 600 })).toMatchObject({ status: "ok", calls: 0 });
+  expect([db.getSession(SID2, "local") ?? null, callIds(SID2), orphans()]).toEqual([null, [], 0]);
+  do { r = ingest(never, { retentionFloor: FLOOR, maxBytes: 128 }); } while (r.remaining > 0);
+  expect([db.getSession(SID2, "local") ?? null, callIds(SID2), state(never).skipped.retention_skipped, orphans()]).toEqual([null, [], 8, 0]);
+  expect(state(never).seen).toBe(NOW - 40 * DAY + 7);
+
+  // Subagent with no main transcript falls back to its own first timestamp.
+  const sid3 = "33333333-4444-4555-8666-777777777777";
+  const orphanSub = agent(join(P, sid3, "subagents"), "x1", { agentType: "Explore", toolUseId: "toolu_X" });
+  write(orphanSub, asst({ mid: "x1", at: NOW - 40 * DAY, sid: sid3, sub: "x1" }));
+  expect(ingest(orphanSub, { retentionFloor: FLOOR })).toMatchObject({ status: "ok", calls: 0 });
+  expect([db.getSession(sid3, "local") ?? null, callIds(sid3), orphans()]).toEqual([null, [], 0]);
+
+  // An old session that has not been purged yet keeps accepting new rows from its started_at.
+  const sid4 = "44444444-5555-4666-8777-888888888888";
+  const unpurged = join(P, `${sid4}.jsonl`);
+  write(unpurged, asst({ mid: "k1", at: NOW - 40 * DAY, sid: sid4, u: usage(10, 1) }));
+  ingest(unpurged);
+  appendFileSync(unpurged, asst({ mid: "k2", at: NOW - 40 * DAY + 100, sid: sid4, u: usage(20, 2) }) + "\n");
+  ingest(unpurged, { retentionFloor: FLOOR });
+  expect(callIds(sid4)).toEqual(["k1", "k2"]);
+  expect(db.getSession(sid4, "local")!.started_at).toBe(NOW - 40 * DAY);
+});
+
+it("keeps a carried-over turn without widening session start, and keeps sessions with unknown start time", () => {
+  // Carried-over open turn: old turn started 40 days ago, new call joins it after purge, then turn_duration closes it.
+  write(main, prompt({ at: NOW - 40 * DAY, uuid: "u-carry" }),
+    asst({ mid: "old1", at: NOW - 40 * DAY + 10, u: usage(100, 10) }));
+  ingest(main); db.purgeOlderThan(FLOOR);
+  appendFileSync(main, asst({ mid: "new1", at: NOW - 500, u: usage(30, 3) }) + "\n");
+  ingest(main, { retentionFloor: FLOOR });
+  expect(callIds()).toEqual(["new1"]);
+  expect(turnIds(SID)).toEqual([`${SID}:turn:u-carry`]);
+  expect(db.getSession(SID, "local")!.started_at).toBe(NOW - 500);
+  expect(agentRow(SID)).toMatchObject({ started_at: NOW - 500 });
+  // Closing the carried-over turn in a later chunk updates the turn without pulling session started_at back 40 days.
+  appendFileSync(main, sys("turn_duration", NOW - 400, { durationMs: 500 }) + "\n");
+  ingest(main, { retentionFloor: FLOOR });
+  expect(db.getSession(SID, "local")).toMatchObject({ started_at: NOW - 500, ended_at: NOW - 400 });
+  expect(getDb().prepare("SELECT outcome, ended_at, duration_ms FROM turns WHERE turn_id = ?").get(`${SID}:turn:u-carry`))
+    .toEqual({ outcome: "completed", ended_at: NOW - 400, duration_ms: 500 });
+  expect(orphans()).toBe(0);
+
+  // Unknown began (no "timestamp" in the first 65,536 bytes): kept as a non-purged session.
+  const noHeadTs = join(P, `${SID2}.jsonl`);
+  write(noHeadTs, JSON.stringify({ type: "attachment", pad: "x".repeat(70_000) }),
+    asst({ mid: "u1", at: NOW - 40 * DAY, sid: SID2 }));
+  expect(ingest(noHeadTs, { retentionFloor: FLOOR })).toMatchObject({ status: "ok", calls: 1 });
+  expect(callIds(SID2)).toEqual(["u1"]);
+  expect(db.getSession(SID2, "local")!.started_at).toBe(NOW - 40 * DAY);
 });
