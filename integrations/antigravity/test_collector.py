@@ -627,6 +627,30 @@ class RunAgyTests(TempDirs):
         self.assertFalse((self.published / "quota.json").exists())
 
 
+class HookIdentity(TempDirs):
+    def test_history_before_hook(self):
+        conversation = "fixture-conversation"
+        logs = self.root / "antigravity-cli/brain" / conversation / ".system_generated/logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text('{"step_index":1,"type":"PLANNER_RESPONSE"}\n')
+        original_salt = collector.invocation_salt()
+        state_path = self.private / "state.json"
+        state = json.loads(state_path.read_bytes())
+        state["other"] = "preserve existing bytes"
+        state_path.write_text(json.dumps(state, indent=2))
+        before = state_path.read_bytes()
+        restarted = importlib.util.module_from_spec(SPEC)
+        SPEC.loader.exec_module(restarted)
+        self.assertEqual(restarted.invocation_salt(), original_salt)
+        self.assertEqual(state_path.read_bytes(), before)
+        self.assertFalse(self.published.exists())
+
+        hook = restarted.invocation_hook()
+        hook.handle("pre", json.dumps({"conversationId": conversation, "invocationNum": 1}).encode())
+        active, = json.loads((self.published / "live.json").read_bytes())["active"]
+        self.assertEqual(active["session"], hook.session_id(original_salt, conversation))
+
+
 class Planner(TempDirs):
     def test_project_planner(self):
         T = int(datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)

@@ -137,7 +137,7 @@ class EndToEnd(HookTestCase):
         self.assertEqual(stat.S_IMODE(export_path.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((self.state_dir / "state.json").stat().st_mode), 0o600)
-        self.assertEqual(sorted(p.name for p in self.usage_dir.iterdir()), ["invocations.json", "live.json"])
+        self.assertEqual(sorted(p.name for p in self.usage_dir.iterdir()), ["calls", "invocations.json", "live.json"])
         self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["state.json", "state.lock"])
         self.assert_no_private_data(self.state_dir, self.usage_dir)
 
@@ -186,8 +186,9 @@ class EndToEnd(HookTestCase):
         self.usage_dir.write_text("not a directory")  # export cannot be written
         self.run_hook("pre", doc=payload(invocationNum=1))
         self.run_hook("post", doc=payload(invocationNum=1))
-        self.assertEqual(len(self.state()["calls"]), 1)  # state saved before export
         self.usage_dir.unlink()
+        # The failed pre is recovered before a redelivered post can close it.
+        self.run_hook("post", doc=payload(invocationNum=1))
         self.run_hook("pre", doc=payload(invocationNum=2))
         self.run_hook("post", doc=payload(invocationNum=2))
         self.assertEqual(len(self.export()["calls"]), 2)
@@ -288,6 +289,93 @@ class EndToEnd(HookTestCase):
 
 
 class Matching(HookTestCase):
+    def test_burst_survives_ring(self):
+        T = T0 // 1_000_000
+        root = self.usage_dir / "calls/hook"
+        for i in range(105):
+            doc = payload(invocationNum=i)
+            start = T0 + i * SEC
+            self.feed("pre", doc, start)
+            if i == 0:
+                live, = json.loads((self.usage_dir / "live.json").read_bytes())["active"]
+                path = root / live["session"] / (live["id"] + ".jsonl")
+                pre = json.loads(path.read_bytes())
+                self.assertEqual(pre, {"v": 1, "t": "hook", "s": live["session"], "id": live["id"],
+                                       "model": doc["modelName"], "b": T, "c": None, "d": None})
+                self.feed("pre", doc, start + 1_000_000)
+            self.feed("post", doc, start + 37_000_000)
+            if i == 0:
+                self.assertEqual(json.loads(path.read_bytes()), dict(pre, c=T + 37, d=37))
+                self.assertEqual(path.read_bytes().count(b"\n"), 1)
+                self.assertTrue(path.read_bytes().endswith(b"\n"))
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o644)
+        self.feed("pre", payload(invocationNum=0), T0 + 105 * SEC)
+        self.feed("post", payload(invocationNum=0), T0 + 106 * SEC)
+        self.assertEqual(json.loads(path.read_bytes()), dict(pre, c=T + 37, d=37))
+        self.assertEqual(len(list(root.glob("*/*.jsonl"))), 105)
+        self.assertEqual(len(self.export()["calls"]), 100)
+
+    def test_interrupted_transition_replays_original_times(self):
+        real_write = hook.atomic_write
+        def interrupt(path, *args, **kwargs):
+            if Path(path).name == "state.json":
+                raise OSError("interrupted checkpoint")
+            return real_write(path, *args, **kwargs)
+
+        self.feed("post", payload(invocationNum=20), T0)  # initialize state
+        for event, delta in (("pre", 0), ("post", 37_000_000)):
+            with mock.patch.object(hook, "atomic_write", side_effect=interrupt), self.assertRaises(OSError):
+                self.feed(event, FIXTURE, T0 + delta)
+            records = list((self.usage_dir / "calls/hook").glob("*/*.jsonl"))
+            self.assertEqual(len(records), 1)
+            before = records[0].read_bytes()
+            journal = self.state_dir / hook.TRANSITION_FILE
+            self.assertEqual(stat.S_IMODE(journal.stat().st_mode), 0o600)
+            self.assert_no_private_data(self.state_dir, self.usage_dir)
+            self.feed(event, FIXTURE, T0 + delta + 9_000_000)
+            self.assertEqual(records[0].read_bytes(), before)
+        record = json.loads(before)
+        self.assertEqual((record["b"], record["c"], record["d"]),
+                         (T0 // 1_000_000, T0 // 1_000_000 + 37, 37))
+        self.assertEqual(self.durations(), [37])
+
+    def test_seeds_surviving_identified_entries(self):
+        self.state_dir.mkdir()
+        old = hook.fresh_state()
+        q = hook.session_id(old["salt"], "fixture")
+        c = T0 + 9_123_456
+        old["calls"] = [{"c": c, "d": 3, "q": q}, {"c": T0, "d": 1}]
+        key = hook.pair_key(old["salt"], "fixture", 1)
+        old["pending"][key] = {"q": q, "t": T0}
+        (self.state_dir / "state.json").write_text(json.dumps(old))
+        self.feed("post", FIXTURE, T0 + SEC)
+        root = self.usage_dir / "calls/hook"
+        self.assertEqual(len(list(root.glob("*/*.jsonl"))), 2)
+        legacy = hook.digest16(old["salt"], "legacy-call", c, 3)
+        record = json.loads((root / q / (legacy + ".jsonl")).read_bytes())
+        self.assertEqual((record["b"], record["c"], record["d"]), ((c - 3_000_000)//1_000_000, c//1_000_000, 3))
+        pending = hook.call_id(old["salt"], key, T0)
+        self.assertIsNone(json.loads((root / q / (pending + ".jsonl")).read_bytes())["c"])
+        self.assertEqual(len(self.export()["calls"]), 2)
+
+    def test_unreadable_state_skips_publication(self):
+        self.state_dir.mkdir()
+        path = self.state_dir / "state.json"
+        original = json.dumps(hook.fresh_state()).encode()
+        path.write_bytes(original)
+        real_open = open
+
+        def denied(name, *args, **kwargs):
+            if Path(name).resolve() == path.resolve():
+                raise PermissionError("synthetic read failure")
+            return real_open(name, *args, **kwargs)
+
+        with mock.patch("builtins.open", side_effect=denied), self.assertRaises(PermissionError):
+            self.feed("pre", FIXTURE, T0)
+        self.assertFalse(self.usage_dir.exists())
+        self.assertEqual(path.read_bytes(), original)
+        self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["state.json", "state.lock"])
+
     def test_duration_and_timestamp(self):
         self.feed("pre", FIXTURE, T0)
         self.feed("post", FIXTURE, T0 + 1_234_567_890)

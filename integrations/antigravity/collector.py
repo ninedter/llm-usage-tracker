@@ -140,6 +140,26 @@ def ensure_dir(path: Path, leaf_mode: int, parent_mode: int = PUBLIC_DIR_MODE) -
         os.chmod(directory, mode)
 
 
+def invocation_hook():
+    path = Path(__file__).resolve().parents[2] / "hooks" / "antigravity-invocation.py"
+    spec = importlib.util.spec_from_file_location("antigravity_invocation", path)
+    if spec is None or spec.loader is None:
+        raise ConfigError("cannot load invocation hook")
+    hook = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(hook)
+    return hook
+
+
+def invocation_salt() -> str:
+    hook = invocation_hook()
+    private = hook.configured_dir("ANTIGRAVITY_STATE_DIR", "antigravity-state")
+    published = hook.configured_dir("ANTIGRAVITY_USAGE_DIR", "antigravity")
+    check_separation(Path(published), Path(private))
+    ensure_dir(Path(private), PRIVATE_DIR_MODE)
+    with hook.locked(os.path.join(private, hook.LOCK_FILE)):
+        return hook.read_or_initialize_state(os.path.join(private, hook.STATE_FILE))["salt"]
+
+
 def now_iso(instant: Optional[float] = None) -> str:
     moment = datetime.fromtimestamp(time.time() if instant is None else instant, timezone.utc)
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")

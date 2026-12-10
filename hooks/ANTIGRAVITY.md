@@ -3,10 +3,10 @@
 `antigravity-invocation.py` records Antigravity model calls: which are in
 flight right now, and how long completed ones took. It uses only the
 documented `PreInvocation` and `PostInvocation` hooks
-(<https://antigravity.google/docs/hooks>) and writes two small, sanitized
-files for the tracker to read: `live.json` for the Agent Monitor's live view,
-and `invocations.json` for call-duration history. It uses only the Python 3.9+
-standard library: no network, no installs.
+(<https://antigravity.google/docs/hooks>) and publishes a current record for
+each identified call. It also writes `live.json` for the Agent Monitor and
+`invocations.json` for recent durations. It runs locally with the Python
+3.9+ standard library.
 
 ## Install
 
@@ -57,6 +57,24 @@ atomically with mode `0644`:
   128 characters, becomes `null`.
 - The file appears after the first completed call.
 
+### Per-call records
+
+Each accepted pre writes one newline-terminated JSON object to
+`$ANTIGRAVITY_USAGE_DIR/calls/hook/<s16>/<id16>.jsonl` with mode `0644`.
+The matching post atomically replaces that file. The session and call IDs
+match `live.json`. The start and completion are integer Unix milliseconds,
+and the duration comes from the hook's measurement.
+
+```json
+{"v":1,"t":"hook","s":"1111111111111111","id":"2222222222222222","model":null,"b":1800000000000,"c":null,"d":null}
+```
+
+At completion, `c` holds the end time and `d` holds the elapsed milliseconds.
+These records survive snapshot eviction, planner refreshes and preview expiry.
+On upgrade, the hook exports pending and completed calls still in private
+state that have a session ID. Older anonymous entries stay in the snapshots.
+Already-evicted legacy timings cannot be reconstructed.
+
 ### Live view: `live.json`
 
 Every event (pre and post) replaces `$ANTIGRAVITY_USAGE_DIR/live.json`
@@ -91,7 +109,8 @@ without session attribution.
 `durationMs` is wall-clock time from the end of the PreInvocation hook (the
 host waits for it before calling the model) to the start of the matching
 PostInvocation hook. That is the model call plus the host spawning the post
-hook and that hook's interpreter start-up.
+hook and that hook's interpreter start-up. The pre hook's file syncs after
+its start stamp are also included.
 
 Measured on macOS, a simulated 100 ms call read as about 130 ms with
 Homebrew Python 3.14 and about 143 ms with `/usr/bin/python3`. Treat values
@@ -139,22 +158,27 @@ event is dropped rather than stalling the agent.
   a known UUID either.
 - **Private state:** lives in `$ANTIGRAVITY_STATE_DIR` (default
   `~/.llm-usage-tracker/antigravity-state`). The hook creates that directory
-  as `0700` and its `state.json` as `0600`. State is capped: 256 pending,
-  1024 completed keys, 100 calls.
+  as `0700` and its `state.json` as `0600`. A temporary `0600` transition
+  file records each accepted start or completion under the same lock. The
+  next hook finishes an interrupted write before processing its event.
+  An I/O error reading state skips the event. Missing state creates a salt,
+  and a readable state file with an invalid salt restarts session IDs.
+  State holds up to 256 pending pairs, 1024 completed keys and 100 calls.
 - **Placement:** the hook refuses to run if the state directory is the usage
-  directory or sits inside it. It also refuses relative paths.
+  directory, sits inside it, or contains it. It also refuses relative paths.
 - **Existing paths:** the hook never chmods them. The only modes it sets are
   on the temp files it creates and then renames into place.
 - **Docker:** mount the usage directory read-only for the tracker
   (`docker-compose.antigravity.yml` mounts it at `/antigravity-usage`, and
-  both files live there). Never mount the state directory.
+  all public call records live there). Never mount the state directory.
 
 ## Not covered by the docs
 
 The Antigravity docs don't say whether `command` runs through a shell. The
 quoting above assumes it does, as "shell command" suggests. They also don't
 say whether PostInvocation fires for failed or cancelled calls. If it
-doesn't, the pre expires unmatched after an hour and no call is recorded.
+doesn't, the pair expires after an hour. Its per-call record keeps the
+observed start and a null completion.
 
 ## Tests
 

@@ -42,7 +42,8 @@ matched to the conversation UUID:
      "recent": [{"id": hex16, "session": hex16 | null, "model": str | null,
                  "startedAt": iso, "completedAt": iso}, ...]}
 
-A completed call keeps the id it had while in flight.
+A completed call keeps the id it had while in flight. Each identified call
+also has a durable current record at calls/hook/<session>/<id>.jsonl.
 
 invocations.json holds up to 100 completed calls, newest first. durationMs is wall-clock
 time. The pre side is stamped as late as possible, just before this hook
@@ -97,6 +98,7 @@ MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ._:/@()+\-]{0,127}\Z")
 EVENTS = {"pre": "pre", "preinvocation": "pre", "post": "post", "postinvocation": "post"}
 STATE_FILE = "state.json"
 LOCK_FILE = "state.lock"
+TRANSITION_FILE = "transition.json"
 EXPORT_FILE = "invocations.json"
 LIVE_FILE = "live.json"
 ACTIVE_TTL_NS = 15 * 60 * 10**9  # an unmatched pre counts as in flight for at most this long
@@ -215,21 +217,47 @@ def locked(path: str):
         os.close(fd)  # closing also releases the flock
 
 
+def sync_directory(directory: str) -> None:
+    if os.name == "posix":
+        fd = os.open(directory, os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+
+
+def make_directory(directory: str, mode: int = 0o755) -> None:
+    """Persist new path components before committing records beneath them."""
+    if os.path.isdir(directory):
+        return
+    parent = os.path.dirname(directory)
+    make_directory(parent)
+    try:
+        os.mkdir(directory, mode)
+    except FileExistsError:
+        if not os.path.isdir(directory):
+            raise
+    sync_directory(parent)
+
+
 def atomic_write(path: str, doc: dict, mode: int) -> None:
     """Write via a fresh temp file in the same directory, then rename it over
     path. Readers never see a partial document. Only our own temp file gets
     a mode; existing directories and files are never chmod-ed."""
     fd, tmp = tempfile.mkstemp(prefix="." + os.path.basename(path) + ".", suffix=".tmp", dir=os.path.dirname(path))
     try:
-        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as handle:
             if hasattr(os, "fchmod"):
                 os.fchmod(handle.fileno(), mode)
             else:
                 os.chmod(tmp, mode)
             json.dump(doc, handle, separators=(",", ":"))
+            if os.fspath(path).endswith(".jsonl"):
+                handle.write("\n")
             handle.flush()
             os.fsync(handle.fileno())
         os.replace(tmp, path)
+        sync_directory(os.path.dirname(path))
     except BaseException:
         with contextlib.suppress(OSError):
             os.unlink(tmp)
@@ -246,17 +274,35 @@ def optional_count(value: object) -> int | None:
     return value if is_count(value) else None
 
 
-def load_state(path: str) -> dict:
-    """Read the state file, keeping only well-formed entries. A missing or
-    corrupt file starts fresh, which costs at most the in-flight pairs."""
+def read_json(path: str) -> dict:
+    with open(path, "rb") as handle:
+        data = handle.read(MAX_STATE_BYTES + 1)
+    if len(data) > MAX_STATE_BYTES:
+        raise OSError("private document too large")
+    return json.loads(data)
+
+
+def read_or_initialize_state(path: str) -> dict:
+    """Caller holds state.lock. Only replace missing state or a readable, lost salt."""
     try:
-        with open(path, "rb") as handle:
-            raw = json.loads(handle.read(MAX_STATE_BYTES + 1).decode("utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError):
+        raw = read_json(path)
+    except FileNotFoundError:
         raw = None
+    except (UnicodeDecodeError, ValueError):
+        raw = None
+    if isinstance(raw, dict) and isinstance(raw.get("salt"), str) and SALT_RE.fullmatch(raw["salt"]):
+        return raw
     state = fresh_state()
-    if not isinstance(raw, dict):
-        return state
+    if isinstance(raw, dict):
+        state["calls"] = normalized_state({**state, "calls": raw.get("calls")})["calls"]
+    atomic_write(path, state, 0o600)
+    return state
+
+
+def normalized_state(raw: dict) -> dict:
+    state = {"version": VERSION, "salt": raw["salt"], "pending": {}, "done": {}, "calls": []}
+    if raw.get("hookSeeded") is True:
+        state["hookSeeded"] = True
     calls = raw.get("calls")
     for call in calls if isinstance(calls, list) else []:
         if isinstance(call, dict) and is_ns(call.get("c")) and is_count(call.get("d")):
@@ -267,10 +313,6 @@ def load_state(path: str) -> dict:
             if is_ns(call.get("b")) and call["b"] <= call["c"]:  # exact start, so live.json matches the in-flight stamp
                 kept["b"] = call["b"]
             state["calls"].append(kept)
-    salt = raw.get("salt")
-    if not isinstance(salt, str) or not SALT_RE.match(salt):
-        return state  # keys made under a lost salt can never match again
-    state["salt"] = salt
     for name in ("pending", "done"):
         entries = raw.get(name)
         for key, entry in entries.items() if isinstance(entries, dict) else ():
@@ -317,8 +359,8 @@ def same_invocation(stored: int | None, steps: int | None) -> bool:
     return stored is None or steps is None or stored == steps
 
 
-def apply_event(state: dict, event: str, fields, now_ns: int) -> bool:
-    """Fold one event into state. Return True when a call completed."""
+def apply_event(state: dict, event: str, fields, now_ns: int) -> dict | None:
+    """Fold one event into state. Return the observation for an accepted start or completion."""
     conversation, invocation, steps, model = fields
     state["pending"] = newest(state["pending"], PENDING_TTL_NS, MAX_PENDING, now_ns)
     state["done"] = newest(state["done"], DONE_TTL_NS, MAX_DONE, now_ns)
@@ -328,37 +370,38 @@ def apply_event(state: dict, event: str, fields, now_ns: int) -> bool:
     if event == "pre":
         completed = done.get(key)
         if completed is not None and same_invocation(completed["s"], steps):
-            return False  # replayed PreInvocation of a pair already completed
+            return None  # replayed PreInvocation of a pair already completed
         opened = pending.get(key)
         if opened is not None and same_invocation(opened["s"], steps):
-            return False  # duplicate PreInvocation: the earliest start wins
+            return None  # duplicate PreInvocation: the earliest start wins
         # Otherwise this is a new invocation. A different initialNumSteps under
         # the same key means invocationNum restarted, and it replaces any
         # orphaned pre whose post never came.
         done.pop(key, None)
         pending[key] = {"t": now_ns, "s": steps, "m": model, "q": session_id(state["salt"], conversation)}
         state["pending"] = newest(pending, PENDING_TTL_NS, MAX_PENDING, now_ns)
-        return False
+        return pending_record(state["salt"], key, pending[key])
 
     opened = pending.get(key)
     if opened is None:
-        return False  # unmatched, expired, or a replayed PostInvocation
+        return None  # unmatched, expired, or a replayed PostInvocation
     if not same_invocation(opened["s"], steps):
-        return False  # a late post for an orphaned pre a newer one replaced
+        return None  # a late post for an orphaned pre a newer one replaced
     del pending[key]
     done[key] = {"t": now_ns, "s": opened["s"]}
     state["done"] = newest(done, DONE_TTL_NS, MAX_DONE, now_ns)
     elapsed = now_ns - opened["t"]
     if elapsed < 0:
-        return False  # wall clock stepped backwards: no trustworthy duration
-    calls = [{
+        return None  # wall clock stepped backwards: no trustworthy duration
+    call = {
         "c": now_ns, "d": elapsed // 1_000_000, "m": model or opened["m"],
         "q": opened.get("q") or session_id(state["salt"], conversation),
         "i": call_id(state["salt"], key, opened["t"]), "b": opened["t"],
-    }] + state["calls"]
+    }
+    calls = [call] + state["calls"]
     calls.sort(key=lambda call: call["c"], reverse=True)  # stable: ties keep newest first
     state["calls"] = calls[:MAX_CALLS]
-    return True
+    return completed_record(state["salt"], call)
 
 
 # --- export ----------------------------------------------------------------
@@ -403,6 +446,44 @@ def live_doc(state: dict, now_ns: int) -> dict:
     }
 
 
+def pending_record(salt: str, key: str, entry: dict) -> dict:
+    return {"v": 1, "t": "hook", "s": entry.get("q"), "id": call_id(salt, key, entry["t"]),
+            "model": entry["m"], "b": entry["t"] // 1_000_000, "c": None, "d": None}
+
+
+def completed_record(salt: str, call: dict) -> dict:
+    end, duration = call["c"], call["d"]
+    return {"v": 1, "t": "hook", "s": call.get("q"),
+            "id": call.get("i") or digest16(salt, "legacy-call", end, duration),
+            "model": call["m"], "b": call.get("b", end - duration * 1_000_000) // 1_000_000,
+            "c": end // 1_000_000, "d": duration}
+
+
+def publish_record(usage_dir: str, record: dict) -> None:
+    if not all(isinstance(record.get(k), str) and HEX16_RE.fullmatch(record[k]) for k in ("s", "id")):
+        raise ValueError("invalid observation identity")
+    directory = os.path.join(usage_dir, "calls", "hook", record["s"])
+    make_directory(directory)
+    atomic_write(os.path.join(directory, record["id"] + ".jsonl"), record, 0o644)
+
+
+def publish_snapshots(usage_dir: str, state: dict, now_ns: int, event: str, completed: bool) -> None:
+    make_directory(usage_dir)
+    export_path = os.path.join(usage_dir, EXPORT_FILE)
+    if event == "post" and (completed or (state["calls"] and not os.path.exists(export_path))):
+        atomic_write(export_path, export_doc(state["calls"]), 0o644)
+    atomic_write(os.path.join(usage_dir, LIVE_FILE), live_doc(state, now_ns), 0o644)
+
+
+def finish_transition(state_dir: str, usage_dir: str, prepared: dict) -> None:
+    record, state = prepared["record"], prepared["state"]
+    publish_record(usage_dir, record)
+    atomic_write(os.path.join(state_dir, STATE_FILE), state, 0o600)
+    event = "pre" if record["c"] is None else "post"
+    publish_snapshots(usage_dir, state, prepared["now"], event, event == "post")
+    os.unlink(os.path.join(state_dir, TRANSITION_FILE))
+
+
 def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
     """Record one event. If now_ns is None, the clock is read under the lock."""
     fields = parse_payload(raw)
@@ -410,25 +491,41 @@ def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
         return
     state_dir = configured_dir("ANTIGRAVITY_STATE_DIR", "antigravity-state")
     usage_dir = configured_dir("ANTIGRAVITY_USAGE_DIR", "antigravity")
-    if state_exposed(state_dir, usage_dir):
-        raise ValueError("ANTIGRAVITY_STATE_DIR must not be inside ANTIGRAVITY_USAGE_DIR")
-    if not os.path.isdir(state_dir):
-        os.makedirs(state_dir, mode=0o700, exist_ok=True)  # mode applies only to dirs we create
+    if state_exposed(state_dir, usage_dir) or state_exposed(usage_dir, state_dir):
+        raise ValueError("state and usage directories must be separate")
+    make_directory(state_dir, 0o700)
     with locked(os.path.join(state_dir, LOCK_FILE)):
         state_path = os.path.join(state_dir, STATE_FILE)
-        state = load_state(state_path)
+        state = normalized_state(read_or_initialize_state(state_path))
+        transition_path = os.path.join(state_dir, TRANSITION_FILE)
+        try:
+            prepared = read_json(transition_path)
+        except FileNotFoundError:
+            prepared = None
+        if prepared is not None:
+            finish_transition(state_dir, usage_dir, prepared)
+            state = prepared["state"]
+
+        # Migrate before apply_event prunes old entries or evicts a ring member.
+        if not state.get("hookSeeded"):
+            for key, entry in state["pending"].items():
+                if entry.get("q"):
+                    publish_record(usage_dir, pending_record(state["salt"], key, entry))
+            for call in state["calls"]:
+                if call.get("q"):
+                    publish_record(usage_dir, completed_record(state["salt"], call))
+            state["hookSeeded"] = True
+
         if now_ns is None:
             now_ns = time.time_ns()
-        completed = apply_event(state, event, fields, now_ns)
-        atomic_write(state_path, state, 0o600)
-        export_path = os.path.join(usage_dir, EXPORT_FILE)
-        # Saved state first, so a failed export heals on the next post.
-        if event == "post" and (completed or (state["calls"] and not os.path.exists(export_path))):
-            os.makedirs(usage_dir, exist_ok=True)
-            atomic_write(export_path, export_doc(state["calls"]), 0o644)
-        # The live view changes on every event: a pre opens a call, a post closes it.
-        os.makedirs(usage_dir, exist_ok=True)
-        atomic_write(os.path.join(usage_dir, LIVE_FILE), live_doc(state, now_ns), 0o644)
+        record = apply_event(state, event, fields, now_ns)
+        if record is not None:
+            prepared = {"state": state, "record": record, "now": now_ns}
+            atomic_write(transition_path, prepared, 0o600)
+            finish_transition(state_dir, usage_dir, prepared)
+        else:
+            atomic_write(state_path, state, 0o600)
+            publish_snapshots(usage_dir, state, now_ns, event, False)
 
 
 def main(argv: list | None = None) -> int:
