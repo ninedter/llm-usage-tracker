@@ -41,7 +41,11 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
   const d = getDb();
   const result: SyncResult = {
     machine_id: machine.id,
-    accepted: { sessions: 0, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0 },
+    accepted: {
+      sessions: 0, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0,
+      model_calls: 0, model_calls_backfill: 0, tool_steps: 0, tool_steps_backfill: 0,
+      turns: 0, turns_backfill: 0, quota_samples: 0, deletions: 0,
+    },
     duplicates: 0,
     rejected: [],
   };

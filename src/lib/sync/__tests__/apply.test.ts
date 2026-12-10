@@ -79,7 +79,11 @@ describe("applySyncBatch", () => {
     const result = applySyncBatch(m, batch);
     expect(db.getSession("shared", m.id)).toMatchObject({ machine_id: m.id, machine_label: m.label, project: "collector" });
     expect(db.getSessionTokenUsage("shared", m.id)).toHaveLength(1);
-    expect(result.accepted).toEqual({ sessions: 1, agents: 1, events: 2, token_usage: 1, daily_usage: 1, snapshots: 0 });
+    expect(result.accepted).toEqual({
+      sessions: 1, agents: 1, events: 2, token_usage: 1, daily_usage: 1, snapshots: 0,
+      model_calls: 0, model_calls_backfill: 0, tool_steps: 0, tool_steps_backfill: 0,
+      turns: 0, turns_backfill: 0, quota_samples: 0, deletions: 0,
+    });
     expect(result.rejected).toEqual([]);
   });
 
@@ -120,7 +124,11 @@ describe("applySyncBatch", () => {
       token_usage: bad(token), daily_usage: bad(daily),
       snapshots: bad({ kind: "grok_sessions" as const, generated_at: now, payload: { count: 1 } }),
     });
-    expect(result.accepted).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1, daily_usage: 1, snapshots: 1 });
+    expect(result.accepted).toEqual({
+      sessions: 1, agents: 1, events: 1, token_usage: 1, daily_usage: 1, snapshots: 1,
+      model_calls: 0, model_calls_backfill: 0, tool_steps: 0, tool_steps_backfill: 0,
+      turns: 0, turns_backfill: 0, quota_samples: 0, deletions: 0,
+    });
     expect(result.rejected).toEqual(["sessions", "agents", "events", "token_usage", "daily_usage", "snapshots"].map(stream =>
       expect.objectContaining({ stream, key: "?", reason: expect.any(String) })
     ));

@@ -11,7 +11,10 @@ let sync: typeof import("@/app/api/ingest/v1/sync/route");
 let settings: typeof import("@/app/api/sync/settings/route");
 let machines: typeof import("@/app/api/machines/route");
 const TOKEN = "test-sync-token";
-const streams = ["sessions", "agents", "events", "token_usage", "daily_usage", "snapshots"] as const;
+const streams = [
+  "sessions", "agents", "events", "token_usage", "daily_usage", "snapshots",
+  "model_calls", "tool_steps", "turns", "quota_samples", "deletions",
+] as const;
 
 beforeAll(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), "sync-route-test-"));
@@ -127,9 +130,10 @@ describe("POST /api/ingest/v1/sync", () => {
   });
 
   it.each(streams)("returns 400 BATCH_TOO_LARGE for 501 %s rows", async stream => {
-    const { status, json } = await post({ machine_id: "auriga-macmini", [stream]: Array(MAX_BATCH_SIZE + 1).fill({}) });
+    const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [session()], [stream]: Array(MAX_BATCH_SIZE + 1).fill({}) });
     expect(status).toBe(400);
     expect(json.error.code).toBe("BATCH_TOO_LARGE");
+    expect(db.getDb().prepare("SELECT COUNT(*) FROM sessions").pluck().get()).toBe(0);
     expect((await (await machines.GET()).json()).data).toEqual([]);
   });
 
@@ -140,9 +144,11 @@ describe("POST /api/ingest/v1/sync", () => {
   });
 
   it.each(streams)("returns 400 INVALID_INPUT when %s is present but is not an array", async stream => {
-    const { status, json } = await post({ machine_id: "auriga-macmini", [stream]: {} });
+    const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [session()], [stream]: {} });
     expect(status).toBe(400);
     expect(json.error.code).toBe("INVALID_INPUT");
+    expect(db.getDb().prepare("SELECT COUNT(*) FROM sessions").pluck().get()).toBe(0);
+    expect((await (await machines.GET()).json()).data).toEqual([]);
   });
 
   it("validates the full request before writing any stream", async () => {
@@ -156,7 +162,11 @@ describe("POST /api/ingest/v1/sync", () => {
     expect(status).toBe(200);
     expect(json).toEqual({ success: true, data: {
       machine_id: "auriga-macmini",
-      accepted: { sessions: 1, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0 },
+      accepted: {
+        sessions: 1, agents: 0, events: 0, token_usage: 0, daily_usage: 0, snapshots: 0,
+        model_calls: 0, model_calls_backfill: 0, tool_steps: 0, tool_steps_backfill: 0,
+        turns: 0, turns_backfill: 0, quota_samples: 0, deletions: 0,
+      },
       duplicates: 0, rejected: [], config: { sync_interval_minutes: 10, live_monitor_enabled: true },
     } });
     const list = await (await machines.GET()).json();

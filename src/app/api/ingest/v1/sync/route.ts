@@ -6,7 +6,10 @@ import { applySyncBatch, snapshotKinds } from "@/lib/sync/apply";
 import type { SyncBatch, SyncResponse } from "@/lib/sync/types";
 import type { ApiResponse } from "@/types";
 
-const streams = ["sessions", "agents", "events", "token_usage", "daily_usage", "snapshots"] as const;
+const streams = [
+  "sessions", "agents", "events", "token_usage", "daily_usage", "snapshots",
+  "model_calls", "tool_steps", "turns", "quota_samples", "deletions",
+] as const;
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
 
 function fail(status: number, code: string, message: string): NextResponse<ApiResponse<SyncResponse>> {

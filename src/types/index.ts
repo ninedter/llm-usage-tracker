@@ -435,7 +435,10 @@ export interface MachineSummary {
   last_sync_at: number | null;
 }
 
-export type SyncStream = "sessions" | "agents" | "events" | "token_usage" | "daily_usage";
+export type SyncStream =
+  | "sessions" | "agents" | "events" | "token_usage" | "daily_usage"
+  | "model_calls" | "model_calls_backfill" | "tool_steps" | "tool_steps_backfill"
+  | "turns" | "turns_backfill" | "quota_samples" | "deletions";
 export type SnapshotKind = "grok_sessions" | "antigravity" | "grok_usage" | "antigravity_usage" | "monitor_live";
 export interface CollectorStatus {
   hub_url: string;
