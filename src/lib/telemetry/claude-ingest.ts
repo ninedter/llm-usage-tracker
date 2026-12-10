@@ -347,6 +347,7 @@ const BACKFILL_GUARD = "CASE WHEN json_valid(metadata) THEN json_type(metadata, 
 
 interface Lookups {
   call: Database.Statement;
+  callOwner: Database.Statement;
   step: Database.Statement;
   setParent: Database.Statement;
   widenSession: Database.Statement;
@@ -362,6 +363,7 @@ function lookups(db: Database.Database): Lookups {
   if (!found) {
     found = {
       call: db.prepare("SELECT turn_id, preview FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
+      callOwner: db.prepare("SELECT session_id FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
       step: db.prepare("SELECT * FROM tool_steps WHERE machine_id = ? AND provider = 'anthropic' AND step_id = ?"),
       setParent: db.prepare("UPDATE agents SET parent_agent_id = @parent WHERE machine_id = @machineId AND id = @id AND parent_agent_id IS NOT @parent"),
       widenSession: db.prepare(`
@@ -399,13 +401,17 @@ interface Written {
   stepChildren: Array<{ agentId: string; childAgentId: string }>;
 }
 
+function ownsStep(stored: ToolStepRow | undefined, sessionId: string, agentId: string): stored is ToolStepRow {
+  return stored !== undefined && stored.session_id === sessionId && stored.agent_id === agentId;
+}
+
 /**
  * Hands one parse's rows to the store, returning the model of the last call written (or null).
  * A provisional row is written only while the sequential read has not stored that id (no row,
  * or one with turn_id NULL).
  */
 function writeParsed(
-  out: ParseOutput, provisional: boolean, target: ClaudeFileState, now: number,
+  out: ParseOutput, provisional: boolean, sessionId: string, agentId: string, target: ClaudeFileState, now: number,
   look: Lookups, written: Written,
 ): string | null {
   let lastModel: string | null = null;
@@ -436,7 +442,7 @@ function writeParsed(
   }
   for (const late of out.late) {
     const stored = storedStep(late.step_id);
-    if (!stored) { countSkip(target, "orphan_result"); continue; }
+    if (!ownsStep(stored, sessionId, agentId)) { countSkip(target, "orphan_result"); continue; }
     if (provisional && stored.turn_id !== null) continue;
     written.steps++;
     if (stored.child_agent_id) written.stepChildren.push({ agentId: stored.agent_id, childAgentId: stored.child_agent_id });
@@ -502,11 +508,13 @@ function buildSubagentNodes(ref: ClaudeAgentRef, pinnedId: string, rawAncestors:
   return nodes;
 }
 
-function hasWritableRows(out: ParseOutput | null, provisional: boolean, look: Lookups, shadowed?: ParseOutput | null): boolean {
+function hasWritableRows(
+  out: ParseOutput | null, provisional: boolean, sessionId: string, agentId: string, look: Lookups, shadowed?: ParseOutput | null,
+): boolean {
   if (!out) return false;
   if (!provisional) {
     return out.calls.length > 0 || out.steps.length > 0 || out.turns.length > 0 ||
-      out.late.some((l) => look.step.get(LOCAL_MACHINE_ID, l.step_id) !== undefined);
+      out.late.some((l) => ownsStep(look.step.get(LOCAL_MACHINE_ID, l.step_id) as ToolStepRow | undefined, sessionId, agentId));
   }
   const seqCalls = shadowed?.calls.length ? new Set(shadowed.calls.map((c) => c.call_id)) : null;
   const seqSteps = shadowed?.steps.length ? new Set(shadowed.steps.map((s) => s.step_id)) : null;
@@ -523,7 +531,7 @@ function hasWritableRows(out: ParseOutput | null, provisional: boolean, look: Lo
   for (const late of out.late) {
     if (seqSteps?.has(late.step_id)) continue;
     const stored = look.step.get(LOCAL_MACHINE_ID, late.step_id) as ToolStepRow | undefined;
-    if (stored && stored.turn_id === null) return true;
+    if (ownsStep(stored, sessionId, agentId) && stored.turn_id === null) return true;
   }
   return false;
 }
@@ -662,9 +670,16 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
     const startOffset = append ? cursor.byte_offset : 0;
     const maxLine = opts.maxLineBytes ?? MAX_LINE_BYTES;
     const slice = opts.maxBytes ?? MAX_LINE_BYTES;
+    const db = getDb();
+    const look = lookups(db);
+    const owns = (callId: string): boolean => {
+      const owner = look.callOwner.get(LOCAL_MACHINE_ID, callId) as { session_id: string } | undefined;
+      return !owner || owner.session_id === ref.sessionId;
+    };
     const ctx: ClaudeFileCtx = {
       sessionId: ref.sessionId, agentId: pinnedId, sidechain: ref.sidechain,
       relPath: relative(opts.projectsDir, filePath), cutoverAt: opts.cutoverAt, previewSince: now - PREVIEW_WINDOW_MS, now,
+      owns,
     };
 
     // Sequential read. `state` is always a new object: the stored cursor is never changed in place.
@@ -719,11 +734,9 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
 
     // Write: session/agents, rows, links and cursor in one transaction.
     const written: Written = { calls: 0, steps: 0, turns: 0, changed: false, stepChildren: [] };
-    const db = getDb();
-    const look = lookups(db);
     db.transaction(() => {
-      const seqHasRows = hasWritableRows(sequential, false, look);
-      const provHasRows = hasWritableRows(provisional, true, look, sequential);
+      const seqHasRows = hasWritableRows(sequential, false, ref.sessionId, pinnedId, look);
+      const provHasRows = hasWritableRows(provisional, true, ref.sessionId, pinnedId, look, sequential);
       const hasRows = seqHasRows || provHasRows;
       const nodes = hasRows || metaArrived ? buildSubagentNodes(ref, pinnedId, rawAncestors) : [];
       let thisAgentExisted = true;
@@ -790,8 +803,8 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
         }
       }
 
-      const seqLastModel = sequential ? writeParsed(sequential, false, state, now, look, written) : null;
-      const provLastModel = provisional && state.tail ? writeParsed(provisional, true, state.tail.state, now, look, written) : null;
+      const seqLastModel = sequential ? writeParsed(sequential, false, ref.sessionId, pinnedId, state, now, look, written) : null;
+      const provLastModel = provisional && state.tail ? writeParsed(provisional, true, ref.sessionId, pinnedId, state.tail.state, now, look, written) : null;
 
       // Parent's step as evidence: move any existing child agent under the step's agent.
       if (written.stepChildren.length > 0) {

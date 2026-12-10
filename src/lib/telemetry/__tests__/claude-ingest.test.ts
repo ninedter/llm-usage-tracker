@@ -1,7 +1,7 @@
 import { appendFileSync, mkdirSync, mkdtempSync, openSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { afterAll, beforeEach, expect, it, vi } from "vitest";
+import { afterAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { validateSyncRow } from "@/lib/sync/types";
 import type { IngestOptions } from "@/lib/telemetry/claude-ingest";
 import { apiRequest, asst, NEWER, prompt, result, SID, SID2, sys, T0, text, toolUse, usage } from "./fixtures/claude-lines";
@@ -24,7 +24,7 @@ const { ingestClaudeFile, resolveClaudeAgent, sessionGroupFiles } = await import
 const TABLES = ["model_calls", "tool_steps", "turns", "file_ingest", "token_usage", "daily_usage", "sync_deletions",
   "agent_events", "agents", "sessions", "app_settings"];
 const roots: string[] = [];
-let root: string, P: string, sub: string, main: string, a1: string, b2: string, w3: string, n4: string;
+let root: string, P: string, sub: string, main: string, resumed: string, a1: string, b2: string, w3: string, n4: string;
 
 function file(path: string, content = ""): string {
   mkdirSync(dirname(path), { recursive: true });
@@ -47,6 +47,8 @@ const ingest = (path: string, over: Partial<IngestOptions> = {}) =>
   ingestClaudeFile(path, { projectsDir: root, cutoverAt: 0, now: T0 + 60_000, ...over });
 const state = (path: string) => JSON.parse(store.getFileIngest("anthropic", path)!.state!);
 const callIds = (sid = SID) => store.listSessionCalls(sid).map((c) => c.call_id);
+const turnIds = (sid: string) =>
+  (getDb().prepare("SELECT turn_id FROM turns WHERE session_id = ? ORDER BY started_at").all(sid) as Array<{ turn_id: string }>).map((r) => r.turn_id);
 const agentRow = (id: string) => getDb().prepare(
   "SELECT parent_agent_id, type, subagent_type, status, description, launch_method, link_quality, link_parent_session_id, link_parent_agent_id, transcript_agent_id, model, started_at, ended_at FROM agents WHERE machine_id = 'local' AND id = ?",
 ).get(id);
@@ -84,6 +86,7 @@ beforeEach(() => {
   P = join(root, "-Users-me-myproj");
   sub = join(P, SID, "subagents");
   main = join(P, `${SID}.jsonl`);
+  resumed = join(P, `${SID2}.jsonl`);
   a1 = agent(sub, "a1", { agentType: "Explore", toolUseId: "toolu_A", description: "d", spawnDepth: 1 });
   b2 = agent(sub, "b2", { agentType: "general-purpose", toolUseId: "toolu_B", parentAgentId: "a1", spawnDepth: 2 });
   w3 = agent(join(sub, "workflows", "wf_1"), "w3", { agentType: "workflow-subagent", spawnDepth: 1 });
@@ -481,4 +484,61 @@ it("waits for a meta-grace subagent, an unfinished sibling slice, a provisional 
   const outbox = readOutboxPage(10, ["token_usage"]).batch.token_usage ?? [];
   expect(outbox).toHaveLength(1);
   expect(validateSyncRow("token_usage", outbox[0])).toBeNull();
+});
+
+describe.each([["original first", false], ["resumed session first", true]])("copied history, %s", (_name, resumedFirst) => {
+  it("keeps each call with the session that made it", () => {
+    write(main, prompt({ at: T0, uuid: "u-1" }), asst({ mid: "m1", at: T0 + 10, u: usage(100, 10), block: toolUse("toolu_1", "Bash") }));
+    write(resumed, asst({ mid: "m1", at: T0 + 10, u: usage(100, 10) }),                                // copy that kept the original sessionId
+      asst({ mid: "m1", at: T0 + 10, sid: SID2, u: usage(100, 10), block: toolUse("toolu_1", "Bash"), extra: { requestSessionId: SID } }));   // copy rewritten with the new id
+    const order = resumedFirst ? [resumed, main] : [main, resumed];
+    order.forEach((f) => ingest(f));
+    appendFileSync(resumed, [result({ id: "toolu_1", at: T0 + 200, sid: SID2 }),                       // a copied result, on a later tail
+      prompt({ at: T0 + 5000, uuid: "u-2", sid: SID2 }), asst({ mid: "m2", at: T0 + 5100, sid: SID2, u: usage(30, 3) })].join("\n") + "\n");   // genuinely new work
+    order.forEach((f) => ingest(f));
+    expect([callIds(SID), callIds(SID2)]).toEqual([["m1"], ["m2"]]);
+    expect(store.listSessionSteps(SID)).toEqual([expect.objectContaining({ step_id: "toolu_1", outcome: "running" })]);   // the copy's result did not close it
+    expect(store.listSessionSteps(SID2)).toEqual([]);
+    expect([turnIds(SID), turnIds(SID2)]).toEqual([[`${SID}:turn:u-1`], [`${SID2}:turn:u-2`]]);
+    expect([usageRows(SID)[0].input_tokens, usageRows(SID2)[0].input_tokens]).toEqual([100, 30]);
+    expect(state(resumed).skipped).toMatchObject({ foreign_session: 1, copied_history: 1, orphan_result: 1 });
+  });
+});
+
+it("leaves a copy that carries no provenance with the session that stored it first", () => {
+  write(main, asst({ mid: "m1", at: T0, block: toolUse("toolu_1", "Bash") })); ingest(main);
+  write(resumed, asst({ mid: "m1", at: T0, sid: SID2, block: toolUse("toolu_1", "Bash") }), asst({ mid: "m2", at: T0 + 9, sid: SID2 })); ingest(resumed);
+  expect([callIds(SID), callIds(SID2)]).toEqual([["m1"], ["m2"]]);
+  expect(store.listSessionSteps(SID).map((s) => [s.step_id, s.session_id])).toEqual([["toolu_1", SID]]);
+  expect(state(resumed).skipped.duplicate_other_session).toBe(1);
+});
+
+it("enforces ownership in provisional tails, across agents in one session, and without creating empty sessions", () => {
+  const pad = Array.from({ length: 10 }, (_, i) => asst({ mid: `p${i}`, at: T0 + i }));
+  write(main, ...pad, asst({ mid: "m1", at: T0 + 100, block: toolUse("toolu_1", "Bash") }));
+  expect(ingest(main, { maxBytes: 0, tailBytes: 600 }).remaining).toBeGreaterThan(0);
+  expect(store.listSessionCalls(SID)).toEqual([expect.objectContaining({ call_id: "m1", turn_id: null })]);
+  // Another session's provisional tail with an unmarked copy and copied result touches neither provisional row and creates no session.
+  const tailLines = [asst({ mid: "m1", at: T0 + 100, sid: SID2, block: toolUse("toolu_1", "Bash") }),
+    result({ id: "toolu_1", at: T0 + 200, sid: SID2 })];
+  write(resumed, ...pad, ...tailLines);
+  const tailSize = Buffer.byteLength(tailLines.join("\n") + "\n") + 1;
+  expect(ingest(resumed, { maxBytes: 0, tailBytes: tailSize }).remaining).toBeGreaterThan(0);
+  expect([callIds(SID), callIds(SID2)]).toEqual([["m1"], []]);
+  expect(store.listSessionSteps(SID)).toEqual([expect.objectContaining({ step_id: "toolu_1", outcome: "running", turn_id: null })]);
+  expect(db.getSession(SID2, "local")).toBeUndefined();
+  expect(state(resumed).tail.state.skipped).toMatchObject({ duplicate_other_session: 1, orphan_result: 1 });
+  // Sequential pass on a file with only a copied late result also leaves no phantom session.
+  const sid3 = "22222222-3333-4444-8555-666666666666";
+  const onlyResult = join(P, `${sid3}.jsonl`);
+  write(onlyResult, result({ id: "toolu_1", at: T0 + 250, sid: sid3 }));
+  ingest(onlyResult);
+  expect(db.getSession(sid3, "local")).toBeUndefined();
+  expect(state(onlyResult).skipped.orphan_result).toBe(1);
+  // A subagent in the same session cannot close the main agent's step either.
+  write(a1, result({ id: "toolu_1", at: T0 + 300, sub: "a1" }));
+  ingest(a1);
+  expect(store.listSessionSteps(SID)).toEqual([expect.objectContaining({ step_id: "toolu_1", outcome: "running" })]);
+  expect(agentRow(`${SID}:sub:toolu_A`)).toBeUndefined();
+  expect(state(a1).skipped.orphan_result).toBe(1);
 });
