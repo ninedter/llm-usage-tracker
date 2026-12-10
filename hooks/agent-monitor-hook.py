@@ -5,6 +5,7 @@ every failure path exits 0 fast. -S skips site-packages for ~2-3x faster start."
 import http.client
 import json
 import os
+import re
 import sys
 import threading
 
@@ -58,12 +59,61 @@ def post_bounded(fn, args, deadline_s):
     t.join(deadline_s)
 
 
+DROP_FIELDS = {"session-owner", "session_context", "instructions", "wireToolInputs"}
+ENV_ALLOWLIST = {
+    "CLAUDE_CODE_SESSION_ID", "CLAUDE_PID", "HC_TERMINAL_ID", "CLAUDE_CODE_ENTRYPOINT",
+}
+ENV_FIELDS = {"env", "environment", "envVars"}
+
+try:
+    with open(os.path.join(os.path.dirname(__file__), "secret-patterns.json"), encoding="utf-8") as f:
+        SECRET_PATTERNS = tuple(
+            (re.compile(rule["pattern"], re.ASCII | (re.I if "i" in rule["flags"] else 0)),
+             rule["replacement"])
+            for rule in json.load(f)
+        )
+except (OSError, ValueError, KeyError, TypeError, re.error):
+    SECRET_PATTERNS = ()
+
+
+def mask_secrets(text):
+    if not SECRET_PATTERNS:
+        raise ValueError("Secret patterns unavailable")
+    for pattern, replacement in SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def redact_value(value, key=None):
+    if isinstance(value, str):
+        # Match credential assignments whose names and values are separate JSON fields.
+        if key is not None and mask_secrets(json.dumps(key) + ":" + json.dumps(value)) == "[REDACTED]":
+            return "[REDACTED]"
+        return mask_secrets(value)
+    if isinstance(value, list):
+        return [redact_value(item) for item in value]
+    if isinstance(value, dict):
+        return {
+            mask_secrets(name): redact_value(item, name)
+            for name, item in value.items()
+            if name not in DROP_FIELDS and (key not in ENV_FIELDS or name in ENV_ALLOWLIST)
+        }
+    return value
+
+
+def preview(value):
+    return (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))[:2000]
+
+
 def build_body(d):
+    if not SECRET_PATTERNS:
+        return None
+    d = redact_value(d)
     hook_type = os.environ.get("CLAUDE_HOOK_TYPE", "unknown")
     session_id = d.get("session_id", d.get("agent_id", "unknown"))
     cwd = d.get("cwd", "")
     project = os.path.basename(cwd) if cwd else ""
-    entrypoint = os.environ.get("CLAUDE_CODE_ENTRYPOINT", "unknown")
+    entrypoint = mask_secrets(os.environ.get("CLAUDE_CODE_ENTRYPOINT", "unknown"))
     tool_name = d.get("tool_name", "")
     tool_input = d.get("tool_input", {})
     tool_result = d.get("tool_result", "")
@@ -86,13 +136,13 @@ def build_body(d):
             if isinstance(tool_input, dict)
             else ""
         )
-        summary = str(desc)[:200]
-        content = json.dumps(tool_input)[:2000] if tool_input else ""
+        summary = str(desc)
+        content = preview(tool_input) if tool_input else ""
         if tool_name == "Agent":
             sub_desc = tool_input.get("description", "") if isinstance(tool_input, dict) else ""
             sub_type = tool_input.get("subagent_type", "agent") if isinstance(tool_input, dict) else "agent"
             event_type = "subagent_start"
-            summary = f"Subagent ({sub_type}): {sub_desc}"[:200]
+            summary = f"Subagent ({sub_type}): {sub_desc}"
 
     elif hook_type == "PostToolUse":
         event_type = "tool_result"
@@ -101,8 +151,8 @@ def build_body(d):
             if isinstance(tool_input, dict)
             else ""
         )
-        summary = str(desc)[:200]
-        content = tool_result[:2000] if isinstance(tool_result, str) else json.dumps(tool_result)[:2000]
+        summary = str(desc)
+        content = preview(tool_result)
 
     elif hook_type == "Stop":
         event_type = "stop"
@@ -112,19 +162,19 @@ def build_body(d):
             if stop_reason
             else "Agent stopped — waiting for user input"
         )
-        content = str(stop_reason)[:2000] if stop_reason else ""
+        content = preview(str(stop_reason)) if stop_reason else ""
 
     elif hook_type == "SubagentStop":
         event_type = "subagent_stop"
         sub_desc = tool_input.get("description", "") if isinstance(tool_input, dict) else ""
         sub_type = tool_input.get("subagent_type", "agent") if isinstance(tool_input, dict) else "agent"
-        summary = f"Subagent finished ({sub_type}): {sub_desc}"[:200]
-        content = tool_result[:2000] if isinstance(tool_result, str) else json.dumps(tool_result)[:2000]
+        summary = f"Subagent finished ({sub_type}): {sub_desc}"
+        content = preview(tool_result)
 
     elif hook_type == "SessionStart":
         event_type = "session_start"
         summary = f"Session started in {project}" if project else "Session started"
-        content = json.dumps(
+        content = preview(
             {
                 "cwd": cwd,
                 "entrypoint": entrypoint,
@@ -140,28 +190,30 @@ def build_body(d):
     elif hook_type == "Notification":
         event_type = "notification"
         message = d.get("message", d.get("notification", d.get("tool_result", "")))
-        if isinstance(message, dict):
-            message = json.dumps(message)
-        message = str(message)
+        if isinstance(message, (dict, list)):
+            message = json.dumps(message, ensure_ascii=False)
+        else:
+            message = str(message)
         keywords = ["compact", "compress", "context reduced", "compaction", "context window"]
         if any(kw in message.lower() for kw in keywords):
             event_type = "compaction"
             summary = "Context compaction detected"
         else:
-            summary = message[:200]
-        content = message[:2000]
+            summary = message
+        content = preview(message)
 
     else:
-        event_type = hook_type.lower()
-        summary = f"Hook event: {hook_type}"
-        content = json.dumps(d)[:2000]
+        masked_type = mask_secrets(hook_type)
+        event_type = masked_type.lower()
+        summary = f"Hook event: {masked_type}"
+        content = preview(d)
 
     return {
         "agent_id": session_id,
         "session_id": session_id,
         "event_type": event_type,
         "tool_name": tool_name,
-        "summary": summary,
+        "summary": summary[:200],
         "content": content,
         "files_affected": files,
         "agent_project": project,
@@ -175,7 +227,10 @@ def main():
         d = json.load(sys.stdin)
     except Exception:
         return
-    body = json.dumps(build_body(d))
+    event = build_body(d)
+    if event is None:
+        return
+    body = json.dumps(event)
 
     override = os.environ.get("MONITOR_URL")
     if override:

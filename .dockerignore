@@ -16,7 +16,8 @@ credentials.enc.json
 .claude
 .superpowers
 docs
-hooks
+hooks/*
+!hooks/secret-patterns.json
 *.md
 .DS_Store
 
