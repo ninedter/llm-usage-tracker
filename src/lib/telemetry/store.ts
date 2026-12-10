@@ -1,0 +1,136 @@
+import { createHash } from "node:crypto";
+import type Database from "better-sqlite3";
+import { getDb } from "@/lib/db";
+import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import type { ModelCallRow, ToolStepRow, TurnRow } from "@/types";
+
+type RecordRow = ModelCallRow | ToolStepRow | TurnRow;
+type ContentColumn<R> = Exclude<keyof R & string, "origin" | "updated_at">;
+type WriteOutcome = "written" | "version_only" | "stale" | "unchanged";
+
+const statements = new WeakMap<Database.Database, Map<string, Database.Statement>>();
+
+function prepare(db: Database.Database, sql: string) {
+  let cache = statements.get(db);
+  if (!cache) {
+    cache = new Map();
+    statements.set(db, cache);
+  }
+  let statement = cache.get(sql);
+  if (!statement) {
+    statement = db.prepare(sql);
+    cache.set(sql, statement);
+  }
+  return statement;
+}
+
+function capPreview(text: string): string {
+  if (text.length <= 2000) return text;
+  let end = 0;
+  let count = 0;
+  for (const char of text) {
+    end += char.length;
+    if (++count === 2000) break;
+  }
+  return text.slice(0, end);
+}
+
+// Columns follow the canonical DDL order even on databases upgraded via ALTER TABLE.
+function recordTable<R extends RecordRow>(
+  table: string, id: ContentColumn<R>, fields: readonly ContentColumn<R>[],
+  previews: readonly ContentColumn<R>[],
+) {
+  const keys = ["machine_id", "provider", id];
+  const content = ["machine_id", "provider", id, ...fields];
+  const projection = ["provider", id, ...fields, "origin", "updated_at"].join(", ");
+  const columns = [...content, "origin", "updated_at", "row_hash"];
+  const whereKey = keys.map(key => `${key} = ?`).join(" AND ");
+  const clearance = previews.length ? "previews_cleared_at" : "NULL AS previews_cleared_at";
+  const lookupSql = `SELECT row_hash, updated_at, ${clearance} FROM ${table} WHERE ${whereKey}`;
+  const versionSql = `UPDATE ${table} SET updated_at = ? WHERE ${whereKey}`;
+  const assignments = [...fields, "updated_at", "row_hash"].map(name => `${name} = excluded.${name}`);
+  assignments.push(`origin = CASE WHEN ${table}.origin = 'live' THEN 'live' ELSE excluded.origin END`);
+  const upsertSql = `
+    INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")})
+    ON CONFLICT (${keys.join(", ")}) DO UPDATE SET ${assignments.join(", ")}
+    WHERE ${table}.row_hash IS NOT excluded.row_hash`;
+
+  function write(row: R, machineId: string, inbound: boolean): WriteOutcome {
+    const db = getDb();
+    return db.transaction((): WriteOutcome => {
+      const key = [machineId, row.provider, row[id]];
+      const previous = prepare(db, lookupSql).get(...key) as {
+        updated_at: number; row_hash: string; previews_cleared_at: number | null;
+      } | undefined;
+      if (inbound && previous && row.updated_at < previous.updated_at) return "stale";
+
+      const values = [...key, ...fields.map(field => {
+        const value = row[field];
+        if (!previews.includes(field)) return value;
+        if (previous && previous.previews_cleared_at !== null) return null;
+        return typeof value === "string" ? capPreview(value) : value;
+      })];
+      const hash = createHash("sha1").update(JSON.stringify(values)).digest("hex");
+      if (hash === previous?.row_hash) {
+        if (inbound && row.updated_at > previous.updated_at) {
+          prepare(db, versionSql).run(row.updated_at, ...key);
+          return "version_only";
+        }
+        return "unchanged";
+      }
+      prepare(db, upsertSql).run(...values, row.origin, row.updated_at, hash);
+      return "written";
+    }).immediate();
+  }
+
+  return {
+    projection,
+    upsert: (row: R, machineId = LOCAL_MACHINE_ID): boolean => write(row, machineId, false) === "written",
+    applyInbound: (row: R, machineId: string): WriteOutcome => write(row, machineId, true),
+  };
+}
+
+const calls = recordTable<ModelCallRow>("model_calls", "call_id", [
+  "session_id", "agent_id", "turn_id", "granularity", "model", "started_at", "ended_at",
+  "latency_ms", "latency_source", "input_tokens", "output_tokens", "cache_read_tokens",
+  "cache_write_tokens", "cache_write_1h_tokens", "reasoning_tokens", "usage_quality",
+  "request_count", "model_usage", "stop_reason", "skill", "attribution_plugin", "service_tier",
+  "speed", "context_tokens", "context_window", "preview", "source_ref",
+], ["preview"]);
+
+const steps = recordTable<ToolStepRow>("tool_steps", "step_id", [
+  "session_id", "agent_id", "call_id", "turn_id", "tool_name", "mcp_server", "skill",
+  "child_agent_id", "started_at", "ended_at", "duration_ms", "duration_source", "outcome",
+  "exit_code", "input_preview", "result_preview", "input_bytes", "result_bytes",
+  "files_affected", "source_ref",
+], ["input_preview", "result_preview"]);
+
+const turns = recordTable<TurnRow>("turns", "turn_id", [
+  "session_id", "agent_id", "started_at", "ended_at", "duration_ms", "ttft_ms", "outcome",
+  "compact_pre_tokens", "compact_post_tokens", "hook_ms", "tracker_hook_ms",
+], []);
+
+export const upsertModelCall = calls.upsert;
+export const upsertToolStep = steps.upsert;
+export const upsertTurn = turns.upsert;
+export const applyInboundModelCall = calls.applyInbound;
+export const applyInboundToolStep = steps.applyInbound;
+export const applyInboundTurn = turns.applyInbound;
+
+// The outbox and session reads use the same public row shape.
+export const recordProjections = {
+  model_calls: calls.projection, tool_steps: steps.projection, turns: turns.projection,
+} as const;
+
+const listCallsSql = `SELECT ${recordProjections.model_calls} FROM model_calls
+  WHERE machine_id = ? AND session_id = ? ORDER BY ended_at, call_id, provider`;
+const listStepsSql = `SELECT ${recordProjections.tool_steps} FROM tool_steps
+  WHERE machine_id = ? AND session_id = ? ORDER BY COALESCE(ended_at, started_at, updated_at), step_id, provider`;
+
+export function listSessionCalls(sessionId: string, machineId = LOCAL_MACHINE_ID): ModelCallRow[] {
+  return prepare(getDb(), listCallsSql).all(machineId, sessionId) as ModelCallRow[];
+}
+
+export function listSessionSteps(sessionId: string, machineId = LOCAL_MACHINE_ID): ToolStepRow[] {
+  return prepare(getDb(), listStepsSql).all(machineId, sessionId) as ToolStepRow[];
+}
