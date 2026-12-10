@@ -73,6 +73,60 @@ describe("normalizeEvent", () => {
     assert.equal(event.agent_entrypoint, "");
     assert.equal(event.agent_cwd, "");
   });
+
+  test("forwards Claude hook ids unchanged when valid and omits the key otherwise", () => {
+    const toolUseId = "u".repeat(128);
+    const callerAgentId = "c".repeat(128);
+    const transcriptPath = "p".repeat(1024);
+    const event = normalizeEvent(hookBody({
+      tool_use_id: toolUseId,
+      caller_agent_id: callerAgentId,
+      transcript_path: transcriptPath,
+      tool_outcome: "cancelled",
+      launch: { pid: 1 },
+    }), { now: 1_700_000_000_000 });
+    assert.equal(event.tool_use_id, toolUseId);
+    assert.equal(event.caller_agent_id, callerAgentId);
+    assert.equal(event.transcript_path, transcriptPath);
+    assert.equal(event.tool_outcome, "cancelled");
+    assert.equal("launch" in event, false);
+
+    const errored = normalizeEvent(hookBody({ tool_outcome: "error" }));
+    assert.equal(errored.tool_outcome, "error");
+
+    // One invalid field does not drop the valid ones. Too long, the wrong
+    // type, or any other outcome is absent — not truncated and not null.
+    const mixed = normalizeEvent(hookBody({
+      tool_use_id: "toolu_ok",
+      caller_agent_id: "c".repeat(129),
+      transcript_path: "p".repeat(1025),
+      tool_outcome: "ok",
+    }));
+    assert.equal(mixed.tool_use_id, "toolu_ok");
+    assert.equal("caller_agent_id" in mixed, false);
+    assert.equal("transcript_path" in mixed, false);
+    assert.equal("tool_outcome" in mixed, false);
+
+    const wrongType = normalizeEvent(hookBody({
+      tool_use_id: 7,
+      caller_agent_id: { id: "a1" },
+      transcript_path: ["/tmp/t.jsonl"],
+      tool_outcome: true,
+    }));
+    for (const key of ["tool_use_id", "caller_agent_id", "transcript_path", "tool_outcome"]) {
+      assert.equal(Object.hasOwn(wrongType, key), false);
+    }
+
+    const without = normalizeEvent(hookBody({ timestamp: 1_000 }));
+    const withIds = normalizeEvent(hookBody({
+      timestamp: 1_000,
+      tool_use_id: "toolu_X",
+      caller_agent_id: "a1",
+      transcript_path: "/Users/me/.claude/projects/-Users-me-proj/11111111-2222-4333-8444-555555555555.jsonl",
+      tool_outcome: "error",
+    }));
+    assert.equal(withIds.source_id, without.source_id);
+  });
 });
 
 describe("source_id", () => {

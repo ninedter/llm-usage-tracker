@@ -29,6 +29,14 @@ function files(value) {
   return out.length ? out : null;
 }
 
+/** A string already within `max`. Longer or non-string values are omitted, not cut or coerced. */
+function exactString(value, max) {
+  if (typeof value !== "string" || value.length > max) return undefined;
+  return value;
+}
+
+const TOOL_OUTCOMES = new Set(["cancelled", "error"]);
+
 /**
  * The idempotency key. A caller-supplied `source_id` always wins; otherwise we
  * hash the event's own content *including its millisecond timestamp*, so:
@@ -85,7 +93,20 @@ export function normalizeEvent(raw, opts = {}) {
   };
 
   const supplied = str(raw.source_id, 256);
+  // Hash the event before the optional hook ids are attached. deriveSourceId
+  // does not read them, so a replay of an event spooled without them keeps its id.
   event.source_id = supplied || deriveSourceId(event);
+
+  // Claude hook ids, forwarded only when already valid. `launch` stays dropped.
+  const hookIds = {
+    tool_use_id: exactString(raw.tool_use_id, 128),
+    caller_agent_id: exactString(raw.caller_agent_id, 128),
+    transcript_path: exactString(raw.transcript_path, 1_024),
+    tool_outcome: TOOL_OUTCOMES.has(raw.tool_outcome) ? raw.tool_outcome : undefined,
+  };
+  for (const [key, value] of Object.entries(hookIds)) {
+    if (value !== undefined) event[key] = value;
+  }
   return event;
 }
 

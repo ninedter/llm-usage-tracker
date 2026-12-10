@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, beforeEach, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterAll, vi } from "vitest";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
 import { join } from "path";
@@ -116,5 +116,32 @@ describe("edge -> hub ingest contract", () => {
       body: JSON.stringify(buildBatchBody(EDGE_CONFIG, events)),
     });
     expect((await ingest.POST(req)).status).toBe(401);
+  });
+
+  it("an edge-built subagent_start with tool_use_id names the agent after that id", async () => {
+    const T0 = 1_800_000_000_000;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(T0);
+    try {
+      const sid = "11111111-2222-4333-8444-555555555555";
+      const { status, json } = await shipLikeEdge([hookBody({
+        agent_id: sid,
+        session_id: sid,
+        event_type: "subagent_start",
+        tool_name: "Agent",
+        timestamp: T0,
+        tool_use_id: "toolu_X",
+        // The hub honours tool_use_id only for a verified Claude transcript.
+        transcript_path: `/Users/me/.claude/projects/-Users-me-proj/${sid}.jsonl`,
+        content: '{"subagent_type":"Explore","description":"d"}',
+      })]);
+
+      expect(status).toBe(200);
+      expect(json).toMatchObject({ success: true, data: { accepted: 1, duplicates: 0 } });
+      const subs = db.getDb().prepare("SELECT id FROM agents WHERE id LIKE ? ORDER BY id").all(`${sid}:sub:%`) as { id: string }[];
+      expect(subs.map((row) => row.id)).toEqual([`${sid}:sub:toolu_X`]);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
