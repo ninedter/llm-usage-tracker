@@ -7,8 +7,9 @@ import { DROP_FIELDS, ENV_ALLOWLIST, maskSecrets, toPreview } from "../redact";
 const hookPath = fileURLToPath(new URL("../../../../hooks/agent-monitor-hook.py", import.meta.url));
 const messagingToken = "sentinel-violet-messaging";
 const fake = "sk-ant-" + "X".repeat(48);
-const longSecret = "a".repeat(1994) + fake;
-const description = "d".repeat(198) + fake;
+const contentPrefix = "a".repeat(1993) + " ";
+const longSecret = contentPrefix + fake;
+const description = "d".repeat(197) + " " + fake;
 
 type HookEvent = {
   type: string;
@@ -22,6 +23,7 @@ type HookRun = {
     content: string;
     files_affected: string[];
     agent_cwd: string;
+    agent_project: string;
   }[];
   masks: [string, string][];
   patternLoads: number;
@@ -118,7 +120,7 @@ describe("telemetry redaction", () => {
     const { bodies } = runHook(events.map(([type]) => ({
       type,
       payload: {
-        prefix: "a".repeat(1980) + fake,
+        prefix: "a".repeat(1979) + " " + fake,
         cwd: "/synthetic/" + fake,
         tool_input: {
           description: type === "SubagentStop" ? fake : description,
@@ -143,7 +145,7 @@ describe("telemetry redaction", () => {
       expect(body.content.length).toBeLessThanOrEqual(2000);
       if (body.content) expect(body.content).toContain("[R");
     }
-    expect(bodies[0].content).toBe(("a".repeat(1994) + "[REDACTED]").slice(0, 2000));
+    expect(bodies[0].content).toBe((contentPrefix + "[REDACTED]").slice(0, 2000));
     expect(bodies[0].summary).toHaveLength(200);
 
     const { bodies: [agent, notification, unicode] } = runHook([
@@ -185,6 +187,17 @@ describe("telemetry redaction", () => {
       ["passwd='synthetic phrase'", "passwds=public"],
       ["secret=synthetic", "secretary=public"],
       ['token="synthetic phrase"', "token count=42"],
+      ["DB_PASSWORD=orchid-42", "max_tokens: 4096"],
+      ["NPM_TOKEN=orchid-42", "input_tokens"],
+      ['"access_token": "synthetic.jwt.value"', "token_count=42"],
+      ['"client_secret": "orchid-42"', "task-3-review-dispatch"],
+      ["accessToken: synthetic.jwt.value", "flask-microservice-template"],
+      ["PGPASSWORD=orchid-42", "passwords=public"],
+      ["NPM_AUTH_TOKEN=orchid-42", "display_token_count=42"],
+      ['"oauth__accessToken": "synthetic.jwt.value"', "word-".repeat(8000)],
+      ["db-password=orchid-42", "db-password-policy=public"],
+      ['"refresh_token": "synthetic.jwt.value"', "wordghp_" + "C".repeat(36)],
+      ['"id_token": "synthetic.jwt.value"', "wordxoxb-12345-67890-ABCDEFGHIJKL"],
     ].flatMap(([credential, benign]) => [
       { value: credential, expected: "[REDACTED]" },
       { value: benign, expected: benign },
@@ -270,6 +283,45 @@ describe("telemetry redaction", () => {
       preview: '{"text":"[REDACTED]"}',
       bytes: Buffer.byteLength(JSON.stringify({ text: fake })),
     });
+  });
+
+  it("masks structured credential assignments and preserves ordinary project paths", () => {
+    const raw = {
+      DB_PASSWORD: "orchid-42",
+      NPM_TOKEN: "orchid-42",
+      access_token: "synthetic.jwt.value",
+      client_secret: "orchid-42",
+      accessToken: "synthetic.jwt.value",
+      PGPASSWORD: "orchid-42",
+      max_tokens: 4096,
+      input_tokens: 42,
+      token_count: "42",
+    };
+    const expected = {
+      DB_PASSWORD: "[REDACTED]",
+      NPM_TOKEN: "[REDACTED]",
+      access_token: "[REDACTED]",
+      client_secret: "[REDACTED]",
+      accessToken: "[REDACTED]",
+      PGPASSWORD: "[REDACTED]",
+      max_tokens: 4096,
+      input_tokens: 42,
+      token_count: "42",
+    };
+    const cwd = "/synthetic/flask-microservice-template";
+    const file = cwd + "/task-3-review-dispatch.md";
+    expect(JSON.parse(toPreview(raw).preview!)).toEqual(expected);
+    const { bodies } = runHook(["PreToolUse", "PostToolUse"].map((type) => ({
+      type,
+      payload: { cwd, tool_input: { ...raw, file_path: file }, tool_result: raw },
+    })));
+    expect(JSON.parse(bodies[0].content)).toEqual({ ...expected, file_path: file });
+    expect(JSON.parse(bodies[1].content)).toEqual(expected);
+    for (const body of bodies) {
+      expect(body.agent_cwd).toBe(cwd);
+      expect(body.agent_project).toBe("flask-microservice-template");
+      expect(body.files_affected).toEqual([file]);
+    }
   });
 
   it("loads patterns once and builds large results without transport or subprocesses", () => {
