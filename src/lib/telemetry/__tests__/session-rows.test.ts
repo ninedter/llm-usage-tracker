@@ -111,3 +111,66 @@ it("tracks the lifecycle", () => {
   });
   expect(db.getSession("grok:g1", "local")!.status).toBe("active");
 });
+
+it("keeps the earliest session start and only widens the end", () => {
+  vi.setSystemTime(NOW);
+  const T0 = 1_700_000_000_000;
+  const { ensureTelemetrySession } = rows;
+  ensureTelemetrySession({ ...input, startedAt: T0 + 500, lastActivityAt: T0 + 500 });
+
+  const d = db.getDb();
+  const seq = () => d.prepare("SELECT sync_seq FROM sessions WHERE id='grok:g1' AND machine_id='local'").pluck().get() as number;
+  const before = seq();
+
+  ensureTelemetrySession({ ...input, startedAt: T0, lastActivityAt: T0 + 400 });
+  expect(db.getSession("grok:g1", "local")).toMatchObject({ started_at: T0, ended_at: T0 + 500 });
+  expect(db.getAgent("grok:g1", "local")).toMatchObject({ started_at: T0 });
+  expect(seq()).toBeGreaterThan(before);
+
+  ensureTelemetrySession({ ...input, startedAt: T0 + 900, lastActivityAt: T0 + 900 });
+  expect(db.getSession("grok:g1", "local")).toMatchObject({ started_at: T0, ended_at: T0 + 900 });
+  expect(db.getAgent("grok:g1", "local")).toMatchObject({ started_at: T0 });
+});
+
+it("leaves telemetry sessions to the idle sweep", () => {
+  vi.setSystemTime(NOW);
+  rows.ensureTelemetrySession(input);
+  rows.ensureTelemetrySession({ ...input, provider: "google", sessionId: "google-session" });
+  db.createSession({
+    id: "claude-stale", status: "active", project: "demo", cwd: "/work/demo", entrypoint: "cli",
+    started_at: NOW - 1_000_000, ended_at: NOW - 600_000, metadata: null,
+  }, "anthropic");
+  db.createAgent({
+    id: "claude-stale", session_id: "claude-stale", parent_agent_id: null, type: "main", subagent_type: null,
+    description: "claude", status: "working", current_tool: null,
+    started_at: NOW - 1_000_000, ended_at: null, metadata: null,
+  });
+
+  const xaiBefore = db.getSession("grok:g1", "local")!;
+  const googleBefore = db.getSession("google-session", "local")!;
+  const xaiAgent = db.getAgent("grok:g1", "local")!;
+  const googleAgent = db.getAgent("google-session", "local")!;
+
+  const abandonAt = NOW + 5 * 60 * 1000 + 1;
+  vi.setSystemTime(abandonAt);
+  expect(db.abandonStaleSessions()).toBe(1);
+
+  expect(db.getSession("grok:g1", "local")).toMatchObject({
+    status: "active", ended_at: xaiBefore.ended_at,
+  });
+  expect(db.getSession("google-session", "local")).toMatchObject({
+    status: "active", ended_at: googleBefore.ended_at,
+  });
+  expect(db.getAgent("grok:g1", "local")).toMatchObject({
+    status: xaiAgent.status, started_at: xaiAgent.started_at, ended_at: xaiAgent.ended_at,
+  });
+  expect(db.getAgent("google-session", "local")).toMatchObject({
+    status: googleAgent.status, started_at: googleAgent.started_at, ended_at: googleAgent.ended_at,
+  });
+  expect(db.getSession("claude-stale", "local")).toMatchObject({
+    status: "abandoned", ended_at: abandonAt,
+  });
+  expect(db.getAgent("claude-stale", "local")).toMatchObject({
+    status: "completed", ended_at: abandonAt,
+  });
+});

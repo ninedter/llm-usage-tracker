@@ -1249,10 +1249,12 @@ export function runRetentionIfDue(nowMs: number): import("@/types").PurgeResult 
   return result;
 }
 
-// Abandon stale sessions (idle > 5 minutes)
+// Abandon stale sessions (idle > 5 minutes). xai/google stay active here:
+// closeIdleTelemetrySessions owns their lifecycle, and stamping ended_at
+// with the wall clock would stick because ensureTelemetrySession only widens it.
 export function abandonStaleSessions(): number {
   const cutoff = Date.now() - STALE_SESSION_MS;
-  const result = prep("UPDATE sessions SET status = 'abandoned', ended_at = ? WHERE status = 'active' AND updated_at < ?").run(Date.now(), cutoff);
+  const result = prep("UPDATE sessions SET status = 'abandoned', ended_at = ? WHERE status = 'active' AND updated_at < ? AND provider NOT IN ('xai','google')").run(Date.now(), cutoff);
   // Also complete their agents
   if (result.changes > 0) {
     prep(`UPDATE agents SET status = 'completed', ended_at = ? WHERE status IN ('working', 'idle') AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = agents.session_id AND s.machine_id = agents.machine_id AND s.status = 'abandoned')`).run(Date.now());

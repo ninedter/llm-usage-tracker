@@ -39,6 +39,13 @@ export function ensureTelemetrySession(input: TelemetrySessionInput, machine: Ma
         if (merged !== session.metadata) updates.metadata = merged;
       }
       if (Object.keys(updates).length) updateSession(sessionId, updates, machine.id);
+      // updateSession cannot change started_at. A later ingest of an older
+      // record must pull the start back; the comparison keeps it from rising.
+      if (input.startedAt < session.started_at) {
+        getDb().prepare(
+          "UPDATE sessions SET started_at = ? WHERE machine_id = ? AND id = ? AND started_at > ?"
+        ).run(input.startedAt, machine.id, sessionId, input.startedAt);
+      }
     }
 
     const agent = getAgent(sessionId, machine.id);
@@ -48,8 +55,13 @@ export function ensureTelemetrySession(input: TelemetrySessionInput, machine: Ma
         description: input.description, status: agentState, current_tool: null,
         started_at: input.startedAt, ended_at: null, metadata: null,
       }, machine.id);
-    } else if (agent.status !== agentState) {
-      updateAgent(sessionId, { status: agentState }, machine.id);
+    } else {
+      if (agent.status !== agentState) updateAgent(sessionId, { status: agentState }, machine.id);
+      if (input.startedAt < agent.started_at) {
+        getDb().prepare(
+          "UPDATE agents SET started_at = ? WHERE machine_id = ? AND id = ? AND started_at > ?"
+        ).run(input.startedAt, machine.id, sessionId, input.startedAt);
+      }
     }
     if (input.model !== undefined && input.model !== (agent?.model ?? null)) {
       setAgentFields(sessionId, { model: input.model }, machine.id);
