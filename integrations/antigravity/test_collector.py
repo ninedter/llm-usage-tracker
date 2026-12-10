@@ -955,6 +955,15 @@ class Planner(TempDirs):
             self.assertNotIn(raw, rej_blob)
 
 
+def iso_ms(ms: int) -> str:
+    """Format an integer epoch millisecond as UTC ISO-8601. Whole seconds omit the fraction."""
+    seconds, millis = divmod(ms, 1000)
+    text = datetime.fromtimestamp(seconds, timezone.utc).strftime("%Y-%m-%dT%H:%M:%S")
+    if millis:
+        return f"{text}.{millis:03d}Z"
+    return text + "Z"
+
+
 def planner_line(step, created_at, *, status="DONE", content="reply-marker", tools=None, target=None):
     """One synthetic PLANNER_RESPONSE line. ``target`` is the minimum encoded size, including the LF."""
     row = {
@@ -1145,7 +1154,9 @@ class CallScan(TempDirs):
         self.assertEqual(reply_only[0]["reply"], "reply-edited")
         self.assertEqual(reply_only[0]["tools"][0]["name"], "tool_b")
         self.assertEqual(reply_only[2], after_path[2])
-        self.assertNotEqual(reply_only[0]["rev"], after_tools_only_change["rev"])
+        # Preview text is outside rev: a reply-only edit keeps the digest and still replaces the file.
+        self.assertEqual(reply_only[0]["rev"], after_tools_only_change["rev"])
+        self.assertNotEqual(reply_only[1], after_path[1])
         self.assertTrue(reply_only[1].endswith(b"\n"))
 
         running_path = self.transcript("conv-old-2")
@@ -1278,6 +1289,179 @@ class CallScan(TempDirs):
             rebuilt[(record["s"], record["step"])] = record
         self.assertEqual(rebuilt[(self.s16("conv-old-1"), 99)]["origin"], "live")
         self.assertEqual(len(rebuilt), len(self.planner_files()))
+
+    def test_expiry_at_mount(self):
+        T = int(datetime(2026, 12, 10, tzinfo=timezone.utc).timestamp() * 1000)
+        DAY30 = 30 * 86_400_000
+        self.assertEqual(int((T / 1000) * 1000), T)
+        cutoff = T - DAY30
+        tool = [{"name": "read_file", "args": {"k": "safe-marker"}}]
+        expected_bytes = len(json.dumps(tool[0]["args"], ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+        conversation = "conv-expire"
+        self.transcript(conversation).write_bytes(
+            planner_line(7, iso_ms(cutoff), content="safe-marker", tools=tool)
+            + planner_line(8, iso_ms(cutoff - 1), content="cutoff-minus", tools=tool)
+            + planner_line(9, iso_ms(T - 31 * 86_400_000), content="seen-31-days", tools=tool)
+        )
+        now = T / 1000
+        self.sweep(now)
+
+        published = self.published
+
+        def every_file(root: Path):
+            found = []
+            if not root.exists():
+                return found
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for name in filenames:
+                    found.append(Path(dirpath) / name)
+            return found
+
+        def read_step(step):
+            found = self.read_record(conversation, step)
+            self.assertIsNotNone(found, step)
+            return found[0]
+
+        # The public root, including hidden temp names, holds the fresh preview and nothing older.
+        public_files = every_file(published)
+        self.assertTrue(public_files)
+        self.assertTrue(any(b"safe-marker" in path.read_bytes() for path in public_files))
+        self.assertFalse(any(b"cutoff-minus" in path.read_bytes() or b"seen-31-days" in path.read_bytes() for path in public_files))
+        self.assertFalse(any(path.name.endswith((".tmp", ".bak")) or path.name.startswith(".") for path in public_files))
+        self.assertEqual(read_step(7)["at"], cutoff)
+        self.assertEqual(read_step(8)["at"], cutoff - 1)
+        self.assertEqual(read_step(9)["at"], T - 31 * 86_400_000)
+        self.assertIsNone(read_step(9)["reply"])
+        self.assertIsNone(read_step(8)["tools"][0]["input"])
+        self.assertIsNone(read_step(9)["tools"][0]["input"])
+        identity_and_bytes = (read_step(7)["s"], read_step(7)["step"], read_step(7)["tools"][0]["inputBytes"])
+        self.assertEqual(identity_and_bytes[2], expected_bytes)
+        kept = {
+            "rev": read_step(7)["rev"],
+            "origin": read_step(7)["origin"],
+            "sourceOffset": read_step(7)["sourceOffset"],
+            "sourceLine": read_step(7)["sourceLine"],
+            "inputTokens": read_step(7)["inputTokens"],
+            "outputTokens": read_step(7)["outputTokens"],
+            "cacheReadTokens": read_step(7)["cacheReadTokens"],
+            "model": read_step(7)["model"],
+            "status": read_step(7)["status"],
+            "name": read_step(7)["tools"][0]["name"],
+            "i": read_step(7)["tools"][0]["i"],
+        }
+        step8_bytes = self.read_record(conversation, 8)[1]
+        step9_bytes = self.read_record(conversation, 9)[1]
+        names_before = sorted(str(path.relative_to(published)) for path in public_files)
+        hook_body = b'{"v":1,"t":"hook","marker":"keep-hook"}\n'
+        hook_path = published / "calls" / "hook" / ("ab" * 8) / (("cd" * 8) + ".jsonl")
+        hook_path.parent.mkdir(parents=True)
+        hook_path.write_bytes(hook_body)
+
+        stage = self.private / "call-stage"
+        stage.mkdir(mode=0o700, exist_ok=True)
+        abandoned = stage / "abandoned-preview"
+        abandoned.write_bytes(b"abandoned-stage-marker")
+
+        self.assertEqual(read_step(7)["reply"], "safe-marker")
+        self.assertIsNone(read_step(8)["reply"])
+        self.assertEqual(collector.expire_call_exports(T+1),1)
+        self.assertFalse(any(b"safe-marker" in p.read_bytes() for p in published.rglob("*") if p.is_file()))
+        self.assertEqual((read_step(7)["s"], read_step(7)["step"], read_step(7)["tools"][0]["inputBytes"]), identity_and_bytes)
+        self.assertIsNone(read_step(7)["tools"][0]["input"])
+        self.assertFalse(abandoned.exists())
+        self.assertFalse(any(b"abandoned-stage-marker" in path.read_bytes() for path in every_file(self.private)))
+        self.assertFalse(any(b"safe-marker" in path.read_bytes() for path in every_file(published)))
+        self.assertIsNone(read_step(7)["reply"])
+        self.assertIsNone(read_step(7)["tools"][0]["result"])
+        for key, value in kept.items():
+            if key in ("name", "i"):
+                self.assertEqual(read_step(7)["tools"][0][key], value)
+            else:
+                self.assertEqual(read_step(7)[key], value)
+        self.assertEqual(self.read_record(conversation, 8)[1], step8_bytes)
+        self.assertEqual(self.read_record(conversation, 9)[1], step9_bytes)
+        self.assertEqual(hook_path.read_bytes(), hook_body)
+        self.assertEqual(stat.S_IMODE(self.read_record(conversation, 7)[2].stat().st_mode), 0o644)
+        names_after = sorted(str(path.relative_to(published)) for path in every_file(published))
+        self.assertEqual(names_after, sorted(names_before + [str(hook_path.relative_to(published))]))
+        self.assertFalse((published / ".call-stage").exists())
+        self.assertFalse((published / "calls" / "planner-live.index").exists())
+        self.assertFalse((published / "calls" / "planner-backfill.index").exists())
+        self.assertFalse(any(path.name.endswith((".tmp", ".bak")) or ".index" in path.name for path in every_file(published)))
+        if stage.exists():
+            self.assertEqual([path.name for path in stage.iterdir()], [])
+        with mock.patch.object(collector.time, "time", side_effect=AssertionError("wall clock")):
+            self.assertEqual(collector.expire_call_exports(T + 1), 0)
+
+        # A due file whose age is refreshed after staging is compared again and left intact.
+        race = "conv-race"
+        race_tool = [{"name": "read_file", "args": {"k": "race-input"}}]
+        self.transcript(race).write_bytes(planner_line(1, iso_ms(cutoff), content="race-marker", tools=race_tool))
+        self.sweep(now)
+        self.assertEqual(self.read_record(race, 1)[0]["reply"], "race-marker")
+
+        def refresh_age(path: Path):
+            if path.name != "1.jsonl":
+                return
+            record = json.loads(path.read_bytes().decode("utf-8"))
+            record["at"] = T
+            record["reply"] = "race-marker"
+            path.write_bytes((json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8"))
+
+        collector._expire_before_replace = refresh_age
+        try:
+            with mock.patch.object(collector.time, "time", side_effect=AssertionError("wall clock")):
+                self.assertEqual(collector.expire_call_exports(T+1), 0)
+        finally:
+            collector._expire_before_replace = None
+        self.assertEqual(self.read_record(race, 1)[0]["reply"], "race-marker")
+        self.assertEqual(self.read_record(race, 1)[0]["at"], T)
+        self.assertFalse(any(b"safe-marker" in path.read_bytes() for path in every_file(published)))
+
+        # Delete the private scan checkpoint and restart an offline consumer.
+        # The transcript is unchanged, and the original clock would republish the preview.
+        for name in ("calls.db", "calls.db-journal"):
+            leftover = self.private / name
+            if leftover.exists():
+                leftover.unlink()
+        restarted = importlib.util.module_from_spec(SPEC)
+        SPEC.loader.exec_module(restarted)
+        restarted.write_calls(now=now)
+        self.assertIsNone(read_step(7)["reply"])
+        self.assertIsNone(read_step(7)["tools"][0]["input"])
+        self.assertEqual(read_step(7)["rev"], kept["rev"])
+        self.assertEqual((read_step(7)["s"], read_step(7)["step"], read_step(7)["tools"][0]["inputBytes"]), identity_and_bytes)
+        self.assertFalse(any(b"safe-marker" in path.read_bytes() for path in every_file(published)))
+
+        # The raw transcript is gone and the deadline index was deleted with the checkpoint.
+        # Rebuilding from the export still clears a preview that is now due.
+        fresh = "conv-source-gone"
+        self.transcript(fresh).write_bytes(planner_line(4, iso_ms(T), content="source-gone-marker", tools=tool))
+        self.sweep(now)
+        self.assertEqual(self.read_record(fresh, 4)[0]["reply"], "source-gone-marker")
+        fresh_rev = self.read_record(fresh, 4)[0]["rev"]
+        self.transcript(fresh).unlink()
+        self.transcript(conversation).unlink()
+        self.transcript(race).unlink()
+        for name in ("calls.db", "calls.db-journal"):
+            leftover = self.private / name
+            if leftover.exists():
+                leftover.unlink()
+        # The race file is also due at this clock: its transcript age is the cutoff.
+        with mock.patch.object(collector.time, "time", side_effect=AssertionError("wall clock")):
+            self.assertEqual(collector.expire_call_exports(T + DAY30 + 1), 2)
+        self.assertIsNone(self.read_record(fresh, 4)[0]["reply"])
+        self.assertIsNone(self.read_record(fresh, 4)[0]["tools"][0]["input"])
+        self.assertEqual(self.read_record(fresh, 4)[0]["tools"][0]["inputBytes"], expected_bytes)
+        self.assertEqual(self.read_record(fresh, 4)[0]["rev"], fresh_rev)
+        gone = self.read_record(fresh, 4)[0]
+        self.assertEqual((gone["s"], gone["step"], gone["inputTokens"]), (self.s16(fresh), 4, 3))
+        self.assertFalse(any(
+            needle in path.read_bytes()
+            for path in every_file(published)
+            for needle in (b"safe-marker", b"source-gone-marker", b"race-marker", b"cutoff-minus", b"seen-31-days")
+        ))
+        self.assertFalse(self.transcript(fresh).exists())
 
 
 if __name__ == "__main__":

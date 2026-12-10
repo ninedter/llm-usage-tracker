@@ -7,8 +7,9 @@ The collector reads:
   step count and last-modified time columns. Titles, previews, workspaces and
   the protobuf summary blob are never selected.
 * CLI ``transcript_full.jsonl`` planner rows, projected to masked per-call
-  records under ``calls/planner/<s16>/<step>.jsonl``. Raw conversation ids are
-  not written into published names or record bodies.
+  records under ``calls/planner/<s16>/<step>.jsonl``. Reply and tool previews
+  older than 30 days are cleared in place. Raw conversation ids are not
+  written into published names or record bodies.
 * The documented CLI ``statusLine`` JSON payload on stdin.
 * Its own private ledger and the private calls checkpoint.
 
@@ -24,6 +25,7 @@ Runs on the system Python 3.9+ standard library.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import hmac
 import importlib.util
@@ -75,6 +77,9 @@ CALLS_POLL_SECONDS = 2.0
 # Test seam: raised after a planner file is replaced and before the checkpoint
 # row is saved, so a crash there republishes the same step instead of losing it.
 _calls_after_publish = None
+# Test seam: called after an expiry replacement is staged and before its age
+# is compared again. Production leaves this unset.
+_expire_before_replace = None
 KNOWN_NON_PLANNER_TYPES = frozenset({"USER_INPUT", "GENERIC", "SYSTEM_MESSAGE"})
 REJECTION_REASONS = frozenset({
     "invalid_row",
@@ -1148,6 +1153,13 @@ CREATE TABLE IF NOT EXISTS sources (
   idle_size INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS sources_queue ON sources(queue_pos, relpath);
+CREATE TABLE IF NOT EXISTS export_deadlines (
+  relpath TEXT PRIMARY KEY,
+  deadline_ms INTEGER NOT NULL,
+  rev TEXT NOT NULL,
+  has_text INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS export_deadlines_due ON export_deadlines(has_text, deadline_ms);
 """
 
 _SOURCE_FIELDS = (
@@ -1444,8 +1456,23 @@ def _has_work(source: Dict[str, Any], size: int) -> bool:
     return False
 
 
+def _rev_body(projected: Dict[str, Any]) -> Dict[str, Any]:
+    """Identity, usage, tool names and source position. Preview text is not part of ``rev``."""
+    body = {key: value for key, value in projected.items() if key != "reply"}
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        revised_tools = []
+        for tool in tools:
+            if isinstance(tool, dict):
+                revised_tools.append({key: value for key, value in tool.items() if key not in ("input", "result")})
+            else:
+                revised_tools.append(tool)
+        body["tools"] = revised_tools
+    return body
+
+
 def _call_rev(projected: Dict[str, Any], source_offset: int, source_line: int) -> str:
-    body = json.dumps(projected, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    body = json.dumps(_rev_body(projected), sort_keys=True, separators=(",", ":"), ensure_ascii=False)
     digest = hashlib.sha256()
     digest.update(body.encode("utf-8"))
     digest.update(b"\0")
@@ -1455,27 +1482,125 @@ def _call_rev(projected: Dict[str, Any], source_offset: int, source_line: int) -
     return digest.hexdigest()
 
 
-def _atomic_public_bytes(path: Path, payload: bytes) -> None:
-    ensure_dir(path.parent, PUBLIC_DIR_MODE)
-    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+def _stage_directories(dest_parent: Path) -> List[Path]:
+    """First staging dir on ``dest_parent``'s filesystem. Prefer a directory outside the mount.
+
+    Later candidates are not created once an earlier one is usable, so a same-filesystem
+    private directory never leaves a stage folder inside the published tree.
+    """
+    published = output_dir()
+    private = state_dir()
+    ensure_dir(private, PRIVATE_DIR_MODE)
+    candidates = [private / "call-stage"]
     try:
-        os.write(fd, payload)
-        os.fchmod(fd, PUBLIC_FILE_MODE)
-        os.fsync(fd)
-        os.close(fd)
-        fd = -1
-        os.replace(name, path)
-    except BaseException:
-        if fd >= 0:
+        sibling = published.resolve().parent / ".antigravity-call-stage"
+        if published.resolve() not in sibling.resolve().parents:
+            candidates.append(sibling)
+    except OSError:
+        pass
+    candidates.append(published / ".call-stage")
+    try:
+        dest_dev = dest_parent.stat().st_dev
+    except OSError:
+        dest_dev = None
+    for directory in candidates:
+        try:
+            parent_dev = directory.parent.stat().st_dev
+        except OSError:
+            continue
+        if dest_dev is not None and parent_dev != dest_dev:
+            continue
+        try:
+            ensure_dir(directory, PRIVATE_DIR_MODE)
+            if dest_dev is not None and directory.stat().st_dev != dest_dev:
+                continue
+        except OSError:
+            continue
+        return [directory]
+    return []
+
+
+def _clean_abandoned_staging() -> None:
+    """Drop leftover stage files. Never removes a public record or a backup copy."""
+    published = output_dir()
+    directories = [state_dir() / "call-stage", published / ".call-stage"]
+    try:
+        directories.append(published.resolve().parent / ".antigravity-call-stage")
+    except OSError:
+        pass
+    for directory in directories:
+        try:
+            info = directory.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(info.st_mode):
+            continue
+        try:
+            children = list(directory.iterdir())
+        except OSError:
+            continue
+        for child in children:
             try:
-                os.close(fd)
+                child_info = child.lstat()
+            except OSError:
+                continue
+            if stat.S_ISREG(child_info.st_mode):
+                try:
+                    child.unlink()
+                except OSError:
+                    pass
+
+
+def _atomic_public_bytes(path: Path, payload: bytes, recheck=None) -> bool:
+    """Replace ``path`` from a stage file outside the mount when the filesystem allows.
+
+    ``recheck`` runs after the stage file is durable and immediately before
+    ``os.replace``. A false result discards the stage file and leaves ``path``.
+    """
+    ensure_dir(path.parent, PUBLIC_DIR_MODE)
+    directories = _stage_directories(path.parent)
+    last_error: Optional[BaseException] = None
+    for directory in directories:
+        fd, name = tempfile.mkstemp(prefix=".ag-stage-", dir=str(directory))
+        try:
+            os.write(fd, payload)
+            os.fchmod(fd, PUBLIC_FILE_MODE)
+            os.fsync(fd)
+            os.close(fd)
+            fd = -1
+            if recheck is not None and not recheck():
+                os.unlink(name)
+                return False
+            os.replace(name, path)
+            return True
+        except OSError as error:
+            last_error = error
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(name)
             except OSError:
                 pass
-        try:
-            os.unlink(name)
-        except FileNotFoundError:
-            pass
-        raise
+            if error.errno == errno.EXDEV:
+                continue
+            raise
+        except BaseException:
+            if fd >= 0:
+                try:
+                    os.close(fd)
+                except OSError:
+                    pass
+            try:
+                os.unlink(name)
+            except OSError:
+                pass
+            raise
+    if last_error is not None:
+        raise last_error
+    raise OSError(errno.EXDEV, "no staging directory on the export filesystem")
 
 
 def _read_public(path: Path) -> Optional[bytes]:
@@ -1493,6 +1618,192 @@ def _read_public(path: Path) -> Optional[bytes]:
         os.close(fd)
 
 
+def _serialize_record(record: Dict[str, Any]) -> bytes:
+    return (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
+
+
+def _without_previews(record: Dict[str, Any]) -> Dict[str, Any]:
+    body = dict(record)
+    body["reply"] = None
+    tools = body.get("tools")
+    if isinstance(tools, list):
+        cleaned = []
+        for tool in tools:
+            if isinstance(tool, dict):
+                item = dict(tool)
+                item["input"] = None
+                item["result"] = None
+                cleaned.append(item)
+            else:
+                cleaned.append(tool)
+        body["tools"] = cleaned
+    return body
+
+
+def _preview_text(record: Dict[str, Any]) -> bool:
+    if record.get("reply") is not None:
+        return True
+    tools = record.get("tools")
+    if isinstance(tools, list):
+        for tool in tools:
+            if isinstance(tool, dict) and (tool.get("input") is not None or tool.get("result") is not None):
+                return True
+    return False
+
+
+def _clear_previews(record: Dict[str, Any]) -> Dict[str, Any]:
+    """Drop reply/input/result text. ``rev`` and every count stay as they are."""
+    return _without_previews(json.loads(json.dumps(record)))
+
+
+def _due_preview(record: Dict[str, Any], now_ms: int) -> bool:
+    at_ms = record.get("at")
+    if isinstance(at_ms, bool) or not isinstance(at_ms, int):
+        return False
+    return now_ms - at_ms > PREVIEW_MAX_AGE_MS
+
+
+def _null_text_applied(existing: bytes, record: Dict[str, Any]) -> bool:
+    """True when ``existing`` matches ``record`` except that its preview text is already NULL."""
+    try:
+        current = json.loads(existing.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(current, dict) or _preview_text(current):
+        return False
+    return _without_previews(current) == _without_previews(record)
+
+
+_EXPORT_REL = re.compile(r"calls/planner/([0-9a-f]{16})/([0-9]+)\.jsonl")
+
+
+def _planner_relpath(record: Dict[str, Any]) -> Optional[str]:
+    session = record.get("s")
+    step = record.get("step")
+    if not isinstance(session, str) or HEX16_RE.fullmatch(session) is None:
+        return None
+    if isinstance(step, bool) or not isinstance(step, int) or step < 0:
+        return None
+    return f"calls/planner/{session}/{step}.jsonl"
+
+
+def _export_path(published: Path, relpath: str) -> Optional[Path]:
+    match = _EXPORT_REL.fullmatch(relpath)
+    if match is None:
+        return None
+    path = published / "calls" / "planner" / match.group(1) / f"{match.group(2)}.jsonl"
+    try:
+        path.resolve().relative_to(published.resolve())
+    except (OSError, ValueError):
+        return None
+    return path
+
+
+def _upsert_deadline(db: sqlite3.Connection, relpath: str, deadline_ms: int, rev: str, has_text: int) -> None:
+    db.execute(
+        "INSERT INTO export_deadlines (relpath, deadline_ms, rev, has_text) VALUES (?, ?, ?, ?) "
+        "ON CONFLICT(relpath) DO UPDATE SET deadline_ms = excluded.deadline_ms, rev = excluded.rev, "
+        "has_text = excluded.has_text",
+        (relpath, deadline_ms, rev, has_text),
+    )
+
+
+def _deadline_from_record(relpath: str, record: Dict[str, Any]) -> Optional[Tuple[str, int, str, int]]:
+    at_ms = record.get("at")
+    rev = record.get("rev")
+    if isinstance(at_ms, bool) or not isinstance(at_ms, int) or not isinstance(rev, str):
+        return None
+    return relpath, at_ms + PREVIEW_MAX_AGE_MS, rev, 1 if _preview_text(record) else 0
+
+
+def _commit_deadline(db: sqlite3.Connection, relpath: str, record: Dict[str, Any]) -> None:
+    fields = _deadline_from_record(relpath, record)
+    if fields is None:
+        return
+    db.execute("BEGIN IMMEDIATE")
+    try:
+        _upsert_deadline(db, *fields)
+        db.execute("COMMIT")
+    except BaseException:
+        if db.in_transaction:
+            db.execute("ROLLBACK")
+        raise
+
+
+def _remember_export(db: sqlite3.Connection, published: Path, record: Dict[str, Any]) -> None:
+    """Index the deadline of the bytes actually on disk. Does not store preview text."""
+    relpath = _planner_relpath(record)
+    if relpath is None:
+        return
+    path = _export_path(published, relpath)
+    if path is None:
+        return
+    raw = _read_public(path)
+    if raw is None:
+        return
+    try:
+        current = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return
+    if isinstance(current, dict):
+        _commit_deadline(db, relpath, current)
+
+
+def _walk_exports(published: Path) -> List[Tuple[str, Dict[str, Any]]]:
+    found: List[Tuple[str, Dict[str, Any]]] = []
+    root = published / "calls" / "planner"
+    if not root.is_dir():
+        return found
+    try:
+        session_names = [entry.name for entry in os.scandir(root) if entry.is_dir(follow_symlinks=False)]
+    except OSError:
+        return found
+    for session in session_names:
+        if HEX16_RE.fullmatch(session) is None:
+            continue
+        session_dir = root / session
+        try:
+            filenames = [entry.name for entry in os.scandir(session_dir) if entry.is_file(follow_symlinks=False)]
+        except OSError:
+            continue
+        for name in filenames:
+            relpath = f"calls/planner/{session}/{name}"
+            path = _export_path(published, relpath)
+            if path is None:
+                continue
+            raw = _read_public(path)
+            if raw is None:
+                continue
+            try:
+                record = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(record, dict):
+                continue
+            if record.get("s") != session or str(record.get("step")) != name[:-6]:
+                continue
+            found.append((relpath, record))
+    return found
+
+
+def _rebuild_deadlines(db: sqlite3.Connection, published: Path) -> None:
+    db.execute("DELETE FROM export_deadlines")
+    for relpath, record in _walk_exports(published):
+        fields = _deadline_from_record(relpath, record)
+        if fields is not None:
+            _upsert_deadline(db, *fields)
+
+
+def _index_untracked(db: sqlite3.Connection, published: Path) -> None:
+    known = {row[0] for row in db.execute("SELECT relpath FROM export_deadlines")}
+    for relpath, record in _walk_exports(published):
+        if relpath in known:
+            continue
+        fields = _deadline_from_record(relpath, record)
+        if fields is not None:
+            _upsert_deadline(db, *fields)
+
+
 def _publish_planner(published: Path, record: Dict[str, Any]) -> bool:
     global _calls_after_publish
     session = record.get("s")
@@ -1502,10 +1813,15 @@ def _publish_planner(published: Path, record: Dict[str, Any]) -> bool:
     if isinstance(step, bool) or not isinstance(step, int) or step < 0:
         return False
     path = published / "calls" / "planner" / session / f"{step}.jsonl"
-    payload = (json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False) + "\n").encode("utf-8")
-    if _read_public(path) == payload:
+    payload = _serialize_record(record)
+    existing = _read_public(path)
+    if existing == payload:
         return False
-    _atomic_public_bytes(path, payload)
+    # A recovery walk must not put preview text back onto a file expiry already cleared.
+    if existing is not None and _null_text_applied(existing, record):
+        return False
+    if not _atomic_public_bytes(path, payload):
+        return False
     hook = _calls_after_publish
     if hook is not None:
         hook()
@@ -1584,6 +1900,7 @@ def _scan_region(
     session: str,
     published: Path,
     use_hist_line: bool,
+    db: Optional[sqlite3.Connection] = None,
 ) -> _Scan:
     """Read one cursor. Lines that start before ``min_start`` are aligned past, not published."""
     scan = _Scan()
@@ -1719,6 +2036,8 @@ def _scan_region(
         envelope["rev"] = _call_rev(projected, line_start, source_line)
         if _publish_planner(published, envelope):
             scan.written += 1
+        if db is not None:
+            _remember_export(db, published, envelope)
     else:
         stopped_on_budget = False
     if (
@@ -1753,12 +2072,107 @@ def _load_sources(db: sqlite3.Connection) -> List[Dict[str, Any]]:
     return [_source_from_row(row) for row in rows]
 
 
+def _expire_one(db: sqlite3.Connection, published: Path, relpath: str, now_ms: int) -> bool:
+    path = _export_path(published, relpath)
+    if path is None:
+        return False
+    original = _read_public(path)
+    if original is None:
+        return False
+    try:
+        record = json.loads(original.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return False
+    if not isinstance(record, dict):
+        return False
+    if not _due_preview(record, now_ms) or not _preview_text(record):
+        _commit_deadline(db, relpath, record)
+        return False
+    cleared = _clear_previews(record)
+    payload = _serialize_record(cleared)
+    if payload == original:
+        _commit_deadline(db, relpath, cleared)
+        return False
+
+    def recheck() -> bool:
+        global _expire_before_replace
+        hook = _expire_before_replace
+        if hook is not None:
+            hook(path)
+        current = _read_public(path)
+        if current != original:
+            return False
+        try:
+            again = json.loads(current.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return False
+        return isinstance(again, dict) and _due_preview(again, now_ms) and _preview_text(again)
+
+    if not _atomic_public_bytes(path, payload, recheck=recheck):
+        current = _read_public(path)
+        if current is not None:
+            try:
+                again = json.loads(current.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                again = None
+            if isinstance(again, dict):
+                _commit_deadline(db, relpath, again)
+        return False
+    _commit_deadline(db, relpath, cleared)
+    return True
+
+
+def expire_call_exports(now_ms: int) -> int:
+    """Clear due reply, input and result previews. Returns how many files changed.
+
+    The clock is ``now_ms``. This function does not read the wall clock. It takes
+    the publication lock, rebuilds the private deadline index when that index is
+    missing, and replaces each due file in place without a notice or a new ``rev``.
+    """
+    if isinstance(now_ms, bool) or not isinstance(now_ms, int) or now_ms < 0:
+        raise ConfigError("invalid clock")
+    published, private = output_dir(), state_dir()
+    check_separation(published, private)
+    lock = _CallsLock(private)
+    _clean_abandoned_staging()
+    db = _calls_db(private)
+    cleared = 0
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            if _meta_get(db, "expiry_indexed") is None:
+                _rebuild_deadlines(db, published)
+                _meta_set(db, "expiry_indexed", "1")
+            else:
+                _index_untracked(db, published)
+            due = [
+                row[0]
+                for row in db.execute(
+                    "SELECT relpath FROM export_deadlines WHERE has_text = 1 AND deadline_ms < ? ORDER BY relpath",
+                    (now_ms,),
+                )
+            ]
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        for relpath in due:
+            if _expire_one(db, published, relpath, now_ms):
+                cleared += 1
+        return cleared
+    finally:
+        db.close()
+        lock.close()
+
+
 def write_calls(now: Optional[float] = None, *, max_bytes: int = CALLS_MAX_BYTES, max_entries: int = CALLS_MAX_ENTRIES) -> Dict[str, int]:
     """Publish planner steps from CLI transcripts under a byte and entry budget.
 
-    Post-watermark appends are read before historical bytes. A historical slice
-    is reserved whenever both kinds of work exist. The checkpoint advances only
-    after the planner file is in place.
+    Due previews are cleared before any transcript is read, including on startup,
+    on every watch tick and on each pass of a manual sweep. Post-watermark appends
+    are read before historical bytes. A historical slice is reserved whenever both
+    kinds of work exist. The checkpoint advances only after the planner file is in place.
     """
     published, private = output_dir(), state_dir()
     check_separation(published, private)
@@ -1768,6 +2182,8 @@ def write_calls(now: Optional[float] = None, *, max_bytes: int = CALLS_MAX_BYTES
     now_ms = int(instant * 1000)
     if max_bytes < 0 or max_entries < 0:
         raise ConfigError("invalid budget")
+    # Expire before taking the scan lock: expire_call_exports locks the same file.
+    expire_call_exports(now_ms)
     gemini = gemini_dir()
     lock = _CallsLock(private)
     db = _calls_db(private)
@@ -1882,7 +2298,7 @@ def write_calls(now: Optional[float] = None, *, max_bytes: int = CALLS_MAX_BYTES
                         transcript, source, prefix=prefix, min_start=min_start, max_start=max_start,
                         hard_end=hard_end, file_size=size, budget_bytes=budget_bytes, budget_entries=budget_entries,
                         now_ms=now_ms, cutover_ms=cutover_ms, session=session_for(source["relpath"]),
-                        published=published, use_hist_line=use_hist,
+                        published=published, use_hist_line=use_hist, db=db,
                     )
                     if prefix == "tail":
                         source["tail_pos"] = int(source.get("tail_fill", source["tail_pos"]))
@@ -1985,7 +2401,10 @@ def write_calls(now: Optional[float] = None, *, max_bytes: int = CALLS_MAX_BYTES
 
 
 def run_calls(now: Optional[float] = None) -> Dict[str, int]:
-    """Finite sweep of the transcripts visible when the command starts, in bounded passes."""
+    """Finite sweep of the transcripts visible when the command starts, in bounded passes.
+
+    Every pass clears due export previews before it reads.
+    """
     totals = {"readBytes": 0, "visited": 0, "written": 0, "skipped": 0, "pending": 0}
     for _ in range(100000):
         result = write_calls(now=now)
