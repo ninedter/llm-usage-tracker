@@ -85,7 +85,7 @@ same bytes again does not append a second copy of that line.
 
 Context observations are not written by this hook. They live at
 `calls/context/<s16>/<observedMs>.jsonl`, with a separate metadata-only
-context index in the same generation-and-notice style. Those files carry no
+context index `calls/context.index` in the same generation-and-notice style. Those files carry no
 prompt or reply text.
 
 ### Live view: `live.json`

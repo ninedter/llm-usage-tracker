@@ -20,6 +20,9 @@ export async function register(): Promise<void> {
   const { startGrokTelemetryWatcher } = await import("@/lib/telemetry/grok-watcher");
   startGrokTelemetryWatcher();
 
+  const { startAntigravityTelemetryWatcher } = await import("@/lib/telemetry/antigravity-watcher");
+  startAntigravityTelemetryWatcher();
+
   const { startForwarder } = await import("@/lib/sync/forwarder");
   startForwarder();
 }
