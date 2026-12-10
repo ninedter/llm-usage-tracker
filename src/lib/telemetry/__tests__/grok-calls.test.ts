@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { grokCallRows, grokCtx, readUsageTurns, type GrokApiRow } from "../grok-calls";
+import { EMPTY_UPDATE_STATE, grokCallRows, grokCtx, parseGrokUpdates, readUsageTurns, type GrokApiRow } from "../grok-calls";
 
 const day = 86_400_000;
 const endedAt = "2026-12-10T10:00:30.250000+00:00";
@@ -100,5 +100,123 @@ describe("Grok per-turn calls", () => {
         source_ref: row.source_ref, origin: "backfill", updated_at: later });
       expect(origin).toHaveBeenCalledWith(end);
     }
+  });
+});
+
+const updateOpts = { path: "proj/g1/updates.jsonl", now };
+const start = { offset: 0, line: 1 };
+const ctx = grokCtx("g1");
+const seconds = 1796896830;
+function updateLine(sessionUpdate: string, fields: object, clock: object = { timestamp: seconds }) {
+  return JSON.stringify({ ...clock, params: { update: { sessionUpdate, ...fields } } }) + "\n";
+}
+function message(text: string) {
+  return updateLine("agent_message_chunk", { content: { type: "text", text } });
+}
+function toolStart(toolCallId: string, name: string, path: string, timestamp = seconds - 1) {
+  return updateLine("tool_call", { toolCallId, rawInput: { path }, _meta: { "x.ai/tool": { name, namespace: "test" } } },
+    { timestamp, timestamp_us: timestamp * 1_000_000 + 123456 });
+}
+function toolEnd(toolCallId: string, content: string) {
+  return updateLine("tool_call_update", { toolCallId, status: "completed", rawOutput: { content } });
+}
+const usage = { ...counts, apiDurationMs: 8200 };
+const turnEnd = updateLine("turn_completed", { usage });
+
+describe("Grok update stream", () => {
+  beforeEach(() => { vi.useFakeTimers(); vi.setSystemTime(now); });
+  afterEach(() => { vi.useRealTimers(); });
+
+  it("keys steps by tool id and assembles replies per turn", () => {
+    const secret = "sk-ant-" + "X".repeat(48);
+    const chunks = message("Done. ") + message("All set " + secret);
+    const text = chunks + toolStart("t1", "read_file", "/a") + toolEnd("t1", "AAA")
+      + toolStart("t2", "run_command", "/b") + turnEnd + message("Next turn")
+      + updateLine("turn_completed", { status: "cancelled", usage: { ...tokens(3, 1), apiDurationMs: 1 } });
+    const r = parseGrokUpdates(text, start, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(r.steps).toHaveLength(2);
+    expect(r.steps.find(s => s.step_id === "t1")).toMatchObject({ provider: "xai", session_id: "grok:g1",
+      agent_id: "grok:g1", tool_name: "read_file", mcp_server: null, started_at: (seconds - 1) * 1000 + 123,
+      outcome: "ok", input_preview: '{"path":"/a"}', input_bytes: 13, result_preview: '{"content":"AAA"}',
+      updated_at: now, source_ref: JSON.stringify({ path: updateOpts.path, offset: Buffer.byteLength(chunks), line: 3 }) });
+    expect(r.steps.find(s => s.step_id === "t2")).toMatchObject({ outcome: "running", ended_at: null, result_preview: null });
+    expect(r.api).toHaveLength(2);
+    expect(r.api[0]).toEqual({ ...api, reply: { text: "Done. All set [REDACTED]", bytes: Buffer.byteLength("Done. All set " + secret),
+      offset: 0, line: 1 } });
+    expect(r.api[1]).toMatchObject({ input: 3, output: 1, reply: { text: "Next turn" } });
+    expect(r.state).toEqual({ reply: null });
+    const prefix = message("Done. ");
+    const partial = parseGrokUpdates(prefix, start, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(parseGrokUpdates(text.slice(prefix.length), { offset: Buffer.byteLength(prefix), line: 2 },
+      partial.state, ctx, updateOpts)).toEqual(r);
+  });
+
+  it("pairs overlapping tools by ID and emits result-only completion patches across reads", () => {
+    const starts = toolStart("a", "mcp__test__read", "/a") + toolStart("b", "mcp__test__read", "/b");
+    const ends = toolEnd("b", "second") + toolEnd("a", "first");
+    const both = parseGrokUpdates(starts + ends, start, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(both.steps).toMatchObject([
+      { step_id: "a", mcp_server: "test", input_preview: '{"path":"/a"}', result_preview: '{"content":"first"}' },
+      { step_id: "b", mcp_server: "test", input_preview: '{"path":"/b"}', result_preview: '{"content":"second"}' },
+    ]);
+    const r = parseGrokUpdates(ends, { offset: Buffer.byteLength(starts), line: 3 }, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(r.steps[0]).toMatchObject({ step_id: "b", outcome: "ok", ended_at: seconds * 1000, updated_at: now,
+      result_preview: '{"content":"second"}', result_bytes: 20 });
+    for (const key of ["started_at", "tool_name", "mcp_server", "input_preview", "input_bytes", "source_ref"]) {
+      expect(r.steps[0]).not.toHaveProperty(key);
+    }
+  });
+
+  it("emits start and result fields when a later chunk completes a tool with rawInput and rawOutput", () => {
+    const firstChunk = toolStart("t1", "read_file", "/a");
+    const first = parseGrokUpdates(firstChunk, start, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(first.steps).toMatchObject([{ step_id: "t1", tool_name: "read_file", outcome: "running" }]);
+
+    const secondChunk = updateLine("tool_call_update", {
+      toolCallId: "t1", status: "completed", rawInput: { path: "/b" }, rawOutput: { content: "AAA" },
+    });
+    const at = { offset: Buffer.byteLength(firstChunk), line: 2 };
+    const second = parseGrokUpdates(secondChunk, at, first.state, ctx, updateOpts);
+    expect(second.steps).toMatchObject([{
+      step_id: "t1", started_at: seconds * 1000, tool_name: "other", mcp_server: null,
+      input_preview: '{"path":"/b"}', input_bytes: 13, source_ref: JSON.stringify({ path: updateOpts.path, ...at }),
+      ended_at: seconds * 1000, outcome: "ok", result_preview: '{"content":"AAA"}', result_bytes: 17,
+    }]);
+  });
+
+  it("caps the raw reply buffer and masks assembled text before truncating its preview", () => {
+    const prefix = "讀".repeat(1985) + " sk-";
+    const suffix = "ant-" + "X".repeat(48) + " " + "z".repeat(8500);
+    const skipped = "bad agent_message_chunk\n" + updateLine("irrelevant", { title: "字" });
+    const r = parseGrokUpdates(skipped + message(prefix) + message(suffix), start, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(r.state.reply).toEqual({ text: (prefix + suffix).slice(0, 8000), bytes: Buffer.byteLength(prefix + suffix),
+      offset: Buffer.byteLength(skipped), line: 3 });
+    const [row] = parseGrokUpdates(turnEnd, start, r.state, ctx, updateOpts).api;
+    expect(row.reply).toEqual({ ...r.state.reply, text: ("讀".repeat(1985) + " [REDACTED] " + "z".repeat(20)).slice(0, 2000) });
+  });
+
+  it("captures raw input on an update and resets the reply at a completion with missing usage", () => {
+    const input = updateLine("tool_call_update", { toolCallId: "t", rawInput: "first",
+      _meta: { "x.ai/tool": { name: "read_file" } } }, { timestamp: seconds - 1 });
+    const repeated = updateLine("tool_call_update", { toolCallId: "t", rawInput: "second" });
+    const r = parseGrokUpdates(input + repeated + message("discard") + updateLine("turn_completed", {})
+      + message("new reply") + turnEnd, start, EMPTY_UPDATE_STATE, ctx, updateOpts);
+    expect(r.steps).toMatchObject([{ step_id: "t", tool_name: "read_file", input_preview: "first",
+      started_at: (seconds - 1) * 1000, source_ref: JSON.stringify({ path: updateOpts.path, offset: 0, line: 1 }) }]);
+    expect(r.api).toMatchObject([{ reply: { text: "new reply", line: 5 } }]);
+  });
+
+  it("expires input, result and reply previews by their own timestamps", () => {
+    const later = end + 40 * day;
+    vi.setSystemTime(later);
+    const recent = seconds + 20 * day / 1000;
+    const text = toolStart("old", "not a name", "/old") + toolEnd("old", "old") + message("old") + turnEnd
+      + toolStart("spans", "read_file", "/old") + updateLine("tool_call_update",
+        { toolCallId: "spans", status: "completed", rawOutput: "recent" }, { timestamp: recent * 1000 });
+    const r = parseGrokUpdates(text, start, EMPTY_UPDATE_STATE, ctx, { ...updateOpts, now: later });
+    expect(r.steps[0]).toMatchObject({ step_id: "old", tool_name: "other", outcome: "ok", input_preview: null,
+      input_bytes: 15, result_preview: null, result_bytes: 17, updated_at: later });
+    expect(r.steps[1]).toMatchObject({ input_preview: null, result_preview: "recent", ended_at: recent * 1000 });
+    expect(r.api).toEqual([{ ...api, reply: null }]);
   });
 });

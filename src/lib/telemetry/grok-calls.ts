@@ -1,5 +1,5 @@
 import { dirname, join } from "node:path";
-import type { ModelCallRow, RowOrigin } from "@/types";
+import type { ModelCallRow, RowOrigin, ToolStepRow } from "@/types";
 import { toPreview } from "./redact";
 
 const modelName = /^[A-Za-z0-9][A-Za-z0-9 ._:/()+-]{0,63}$/;
@@ -169,4 +169,113 @@ export function grokCallRows(
       origin: opts.origin(turn.endedAt), updated_at: opts.now,
     };
   });
+}
+
+export type StepPatch = Partial<ToolStepRow> & { step_id: string };
+export interface GrokUpdateState {
+  reply: GrokApiRow["reply"];
+}
+export const EMPTY_UPDATE_STATE: GrokUpdateState = { reply: null };
+
+const toolName = /^[a-z\d][a-z\d_.:-]{0,95}$/i;
+const replyBufferLimit = 8000;
+
+function updateTime(row: Record<string, unknown>): number | null {
+  const { timestamp_us, timestamp } = row;
+  if (count(timestamp_us)) return Math.floor(timestamp_us / 1000);
+  if (typeof timestamp !== "number") return null;
+  const ms = Math.floor(timestamp < 1e11 ? timestamp * 1000 : timestamp);
+  return count(ms) ? ms : null;
+}
+
+function collectToolUpdate(
+  steps: Map<string, StepPatch>, update: Record<string, unknown>, ctx: GrokCtx,
+  ts: number | null, fresh: boolean, ref: { path: string; offset: number; line: number }, now: number,
+) {
+  const id = update.toolCallId;
+  if (typeof id !== "string" || !id) return;
+  const started = update.sessionUpdate === "tool_call" || update.rawInput !== undefined;
+  const completed = update.status === "completed";
+  if (!started && !completed) return;
+
+  const step = steps.get(id) ?? { step_id: id, provider: "xai", session_id: ctx.sessionId,
+    agent_id: ctx.agentId, updated_at: now };
+  if (started && step.started_at === undefined) {
+    const meta = record(record(update._meta)?.["x.ai/tool"]);
+    const name = meta?.name;
+    step.tool_name = typeof name === "string" && toolName.test(name) ? name : "other";
+    step.mcp_server = step.tool_name.startsWith("mcp__") && typeof meta?.namespace === "string"
+      && toolName.test(meta.namespace) ? meta.namespace : null;
+    step.started_at = ts;
+    step.source_ref = JSON.stringify(ref);
+    step.outcome ??= "running";
+    step.ended_at ??= null;
+    step.result_preview ??= null;
+  }
+  if (started && step.input_bytes == null) {
+    const input = toPreview(update.rawInput);
+    step.input_bytes = input.bytes;
+    step.input_preview = fresh ? input.preview : null;
+  }
+  if (completed) {
+    const result = toPreview(update.rawOutput);
+    step.outcome = "ok";
+    step.ended_at = ts;
+    step.result_bytes = result.bytes;
+    step.result_preview = fresh ? result.preview : null;
+  }
+  steps.set(id, step);
+}
+
+export function parseGrokUpdates(
+  text: string, at: { offset: number; line: number }, state: GrokUpdateState, ctx: GrokCtx,
+  opts: { path: string; now: number },
+): { steps: StepPatch[]; api: GrokApiRow[]; state: GrokUpdateState } {
+  const steps = new Map<string, StepPatch>();
+  const api: GrokApiRow[] = [];
+  let reply = state.reply && { ...state.reply };
+  let { offset, line } = at;
+  for (const raw of text.split("\n")) {
+    const rowOffset = offset;
+    const rowLine = line++;
+    offset += Buffer.byteLength(raw) + 1;
+    if (!/"(?:toolCallId|agent_message_chunk|turn_completed)"/.test(raw)) continue;
+    let row: Record<string, unknown> | null;
+    try {
+      row = record(JSON.parse(raw));
+    } catch {
+      continue;
+    }
+    if (!row) continue;
+    const update = record(record(row.params)?.update);
+    if (!update) continue;
+    const ts = updateTime(row);
+    const fresh = ts !== null && ts >= opts.now - previewAgeMs;
+    switch (update.sessionUpdate) {
+      case "tool_call":
+      case "tool_call_update":
+        collectToolUpdate(steps, update, ctx, ts, fresh, { path: opts.path, offset: rowOffset, line: rowLine }, opts.now);
+        break;
+      case "agent_message_chunk": {
+        const content = record(update.content);
+        if (content?.type !== "text" || typeof content.text !== "string" || !content.text) break;
+        reply ??= { text: "", bytes: 0, offset: rowOffset, line: rowLine };
+        reply.text += content.text.slice(0, replyBufferLimit - reply.text.length);
+        reply.bytes += Buffer.byteLength(content.text);
+        break;
+      }
+      case "turn_completed": {
+        const usage = record(update.usage);
+        const tokens = tokenCounts(usage);
+        if (ts !== null && tokens && count(usage?.apiDurationMs)) {
+          const preview = fresh && reply ? toPreview(reply.text).preview : null;
+          api.push({ at: ts, ...tokens, apiDurationMs: usage.apiDurationMs,
+            reply: reply && preview !== null ? { ...reply, text: preview } : null });
+        }
+        reply = null;
+        break;
+      }
+    }
+  }
+  return { steps: [...steps.values()], api, state: { reply } };
 }
