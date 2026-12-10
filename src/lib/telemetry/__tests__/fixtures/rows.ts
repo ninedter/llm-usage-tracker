@@ -1,4 +1,4 @@
-import type { ModelCallRow, ToolStepRow, TurnRow } from "@/types";
+import type { ModelCallRow, QuotaSampleRow, ToolStepRow, TurnRow } from "@/types";
 
 const common = {
   provider: "anthropic", session_id: "s", agent_id: "s", origin: "live", updated_at: 100,
@@ -31,5 +31,12 @@ export function turn(overrides: Partial<TurnRow> = {}): TurnRow {
     ...common, turn_id: "s:t", started_at: 100, ended_at: null, duration_ms: null,
     ttft_ms: null, outcome: "running", compact_pre_tokens: null, compact_post_tokens: null,
     hook_ms: null, tracker_hook_ms: null, ...overrides,
+  };
+}
+
+export function sample(overrides: Partial<QuotaSampleRow> = {}): QuotaSampleRow {
+  return {
+    provider: "openai", account_key: "default", window_key: "codex:10080m", used_percent: 12.5,
+    resets_at: null, observed_at: 1000, source: "rollout", thread_id: null, ...overrides,
   };
 }

@@ -3,7 +3,7 @@ import type Database from "better-sqlite3";
 import { getDb, getSessionTokenUsage, setSetting, upsertTokenUsage } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { grokHookSessionIds } from "@/lib/monitor/grok-live";
-import type { AgentLink, AgentRecord, DbProvider, FileIngestRow, ModelCallRow, ToolStepRow, TurnRow } from "@/types";
+import type { AgentLink, AgentRecord, DbProvider, FileIngestRow, ModelCallRow, QuotaSampleRow, ToolStepRow, TurnRow } from "@/types";
 import { deletionKeyColumns, encodeDeletionKey, type DeletionTable } from "./deletion-key";
 
 type RecordRow = ModelCallRow | ToolStepRow | TurnRow;
@@ -123,6 +123,40 @@ export const applyInboundTurn = turns.applyInbound;
 export const recordProjections = {
   model_calls: calls.projection, tool_steps: steps.projection, turns: turns.projection,
 } as const;
+
+function resetMinute(resetsAt: number | null): number | null {
+  return resetsAt === null ? null : Math.round(resetsAt / 60_000);
+}
+
+export function recordQuotaSample(
+  s: QuotaSampleRow, opts?: { heartbeatMs?: number }, machineId = LOCAL_MACHINE_ID,
+): boolean {
+  const db = getDb();
+  return db.transaction(() => {
+    const latest = prepare(db, `
+      SELECT used_percent, resets_at, observed_at FROM quota_samples
+      WHERE provider = @provider AND account_key = @account_key AND window_key = @window_key
+      ORDER BY observed_at DESC, machine_id ASC LIMIT 1
+    `).get(s) as Pick<QuotaSampleRow, "used_percent" | "resets_at" | "observed_at"> | undefined;
+
+    let source = s.source;
+    if (latest && latest.used_percent === s.used_percent && resetMinute(latest.resets_at) === resetMinute(s.resets_at)) {
+      const heartbeatMs = opts?.heartbeatMs;
+      const isHeartbeat = s.source === "poll" && (s.provider === "anthropic" || s.provider === "openai") &&
+        heartbeatMs !== undefined && s.observed_at - latest.observed_at > heartbeatMs;
+      if (!isHeartbeat) return false;
+      source = "heartbeat";
+    }
+
+    return prepare(db, `
+      INSERT INTO quota_samples (machine_id, provider, account_key, window_key, used_percent,
+        resets_at, observed_at, source, thread_id)
+      VALUES (@machineId, @provider, @account_key, @window_key, @used_percent,
+        @resets_at, @observed_at, @source, @thread_id)
+      ON CONFLICT (machine_id, provider, account_key, window_key, observed_at) DO NOTHING
+    `).run({ ...s, machineId, source }).changes > 0;
+  }).immediate();
+}
 
 function deleteTargetSql(table: DeletionTable): string {
   const [first, second] = deletionKeyColumns[table];
