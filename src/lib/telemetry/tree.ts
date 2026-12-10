@@ -1,7 +1,8 @@
 import { getDb, STALE_SESSION_MS } from "@/lib/db";
+import { normalizeMachineId } from "@/lib/machine";
 import { grokHookScope } from "@/lib/monitor/grok-hook-scope";
 import { isDbProvider } from "@/lib/provider-param";
-import type { AgentLink, DbProvider, SourceRef } from "@/types";
+import type { AgentLink, DbProvider, ModelCallRow, SourceRef, ToolStepRow, TurnRow } from "@/types";
 import {
   agentOwnershipKey,
   type BurnActor,
@@ -20,6 +21,7 @@ import {
   sessionOwnershipKey,
 } from "./burn";
 import { listPrices, makeWeigher, type PricedComponent, type Weigher } from "./prices";
+import { recordProjections } from "./store";
 
 export type TreeKind = "machine" | "session" | "agent" | "unknown_agent" | "model" | "call" | "step";
 
@@ -1150,4 +1152,33 @@ export function readLiveTree(n: number, machine?: string, session?: string): Liv
     roots: kept,
     removed_sessions: kept.length === 0 ? [{ machine_id: machine, session_id: session }] : [],
   };
+}
+
+export interface CallDetail {
+  machine_id: string;
+  call: ModelCallRow;
+  steps: ToolStepRow[];
+  turn: TurnRow | null;
+  tracker_hook_ms: number | null;
+}
+
+/**
+ * One stored call by its composite key, with its steps in chronological order and its turn.
+ * Previews are the persisted masked values, for local and synced calls alike. Null when no
+ * such call exists.
+ */
+export function getCallDetail(machine: string, provider: DbProvider, callId: string): CallDetail | null {
+  if (normalizeMachineId(machine) !== machine) throw new BurnQueryError("INVALID_MACHINE", "machine is not a valid machine id");
+  if (!isDbProvider(provider)) reject("provider must be anthropic, openai, xai or google");
+  if (typeof callId !== "string" || callId === "") reject("callId must be a nonempty string");
+  const database = getDb();
+  const call = database.prepare(`SELECT ${recordProjections.model_calls} FROM model_calls
+    WHERE machine_id = ? AND provider = ? AND call_id = ?`).get(machine, provider, callId) as ModelCallRow | undefined;
+  if (!call) return null;
+  const steps = database.prepare(`SELECT ${recordProjections.tool_steps} FROM tool_steps
+    WHERE machine_id = ? AND provider = ? AND call_id = ?
+    ORDER BY COALESCE(started_at, ended_at, updated_at) ASC, step_id ASC`).all(machine, provider, callId) as ToolStepRow[];
+  const turn = call.turn_id === null ? null : database.prepare(`SELECT ${recordProjections.turns} FROM turns
+    WHERE machine_id = ? AND provider = ? AND turn_id = ?`).get(machine, provider, call.turn_id) as TurnRow | undefined ?? null;
+  return { machine_id: machine, call, steps, turn, tracker_hook_ms: turn?.tracker_hook_ms ?? null };
 }

@@ -276,6 +276,29 @@ table and troubleshooting: [`edge/README.md`](../edge/README.md).
 - `machine` is validated against the same charset ingest enforces (`[A-Za-z0-9._:-]`, 1-128 chars). A malformed value is a **400**, never a silent fall back to unscoped — showing four machines' rows under one machine's heading would be worse than an error.
 - **The live SSE stream stays global.** `/api/monitor/stream` has no per-connection subscription filter (it never had one for providers either), so the Monitor filters incoming frames client-side and the REST/poll views do the real scoping server-side. Scoping the stream itself would be a protocol change and is out of scope here.
 
+## Call detail and machine-local full text
+
+`GET /api/monitor/calls/:machine/:provider/:callId` returns one stored call (`machine_id`, `call`, its `steps` in chronological order, its `turn` and `tracker_hook_ms`). Previews are the stored masked values, capped at 2,000 characters, for local and synced calls alike, and expire after 30 days. A missing call is a **404**; a malformed machine, provider or call id is a **400**.
+
+`GET .../full` returns `{ "available": true, "text" }` with the complete masked reply, or `{ "available": false, "machine_label" }` naming the machine that holds the source. It is always sent with `Cache-Control: no-store`. Full text is read only on the machine that wrote the call, from that machine's own source file (Claude transcript, Codex rollout or archive, Grok `updates.jsonl`); the hub never asks a collector for it. Antigravity calls are always unavailable: the mounted export holds only the masked preview.
+
+**Full text is off by default.** The base `docker-compose.yml` publishes the tracker on every interface, so the server cannot tell a browser on the same Mac from one on the network. Without the overlay below, every `/full` request, including one from the same machine and one that sends `X-Tracker-Local-View: 1` itself, gets `{ "available": false, "machine_label" }` and no source file is opened.
+
+To read full text on a machine, start it with the private-ingress overlay:
+
+```bash
+docker compose -f docker-compose.yml -f docker-compose.full-text.yml up -d
+```
+
+The overlay stops publishing the tracker's own port and puts an nginx proxy (`integrations/local-full-text/nginx.conf`) in front of it:
+
+| Listener | Who | Full text |
+|----------|-----|-----------|
+| `:3789` | Everyone, as before (UI, API, SSE) | Unavailable. The proxy strips any incoming `X-Tracker-Local-View` header. |
+| `127.0.0.1:3790` | This machine only, same origin | Available for this machine's calls. The proxy accepts only a loopback `Host`/`Origin` and sets `X-Tracker-Local-View: 1` itself. |
+
+The tracker trusts that header only when `TELEMETRY_PRIVATE_INGRESS=1`, which the overlay sets and nothing else does. Open `http://127.0.0.1:3790` to see full text for calls made on this machine; calls synced from other machines stay unavailable there too. Other containers attached to this Compose project's network can also reach the local listener (`full-text-proxy:3790`) and the tracker itself (`tracker:3000`), so don't attach untrusted containers to it. Use the same overlay on a collector for its own local viewer. Combine it with the other overlays (local watchers, Antigravity, Grok) as needed. Known gap: until the overlay is deployed on a machine, no full text is available for that machine's calls.
+
 ## API reference
 
 All routes return `{ "success": true, "data": ... }` or `{ "success": false, "error": { "code", "message" } }`.
@@ -306,6 +329,8 @@ All routes return `{ "success": true, "data": ... }` or `{ "success": false, "er
 | `/api/monitor/purge` | GET/POST | Preview / run age-based purge (`?days`), keeps daily summaries |
 | `/api/monitor/retention` | GET/POST | Auto-retention setting (daily purge while the tracker runs) |
 | `/api/monitor/clear` | DELETE | Wipe all monitor data |
+| `/api/monitor/calls/:machine/:provider/:callId` | GET | One call with its steps, turn and stored masked preview (404 when missing) |
+| `/api/monitor/calls/:machine/:provider/:callId/full` | GET | Complete masked reply on its own machine through the private-ingress overlay, else `{ available: false, machine_label }`; `Cache-Control: no-store` |
 | `/api/ingest/v1` | POST | **Multi-machine ingestion** — Bearer-authenticated batch of events from a remote machine (401 without the token, 503 when `INGEST_TOKEN` is unset) |
 | `/api/ingest/v1/sync` | POST | Bearer-authenticated collector telemetry and snapshots; returns the hub sync interval |
 | `/api/sync/settings` | GET/PUT | Read or set the hub's collector sync interval |

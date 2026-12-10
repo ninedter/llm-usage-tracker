@@ -6,7 +6,7 @@ const modelName = /^[A-Za-z0-9][A-Za-z0-9 ._:/()+-]{0,63}$/;
 const previewAgeMs = 30 * 86_400_000;
 const joinWindowMs = 5000;
 
-interface TokenCounts {
+export interface TokenCounts {
   input: number; // As reported, including cached reads, for matching updates.
   output: number;
   cached: number;
@@ -55,7 +55,7 @@ function count(value: unknown): value is number {
   return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
 }
 
-function tokenCounts(block: Record<string, unknown> | null): TokenCounts | null {
+export function tokenCounts(block: Record<string, unknown> | null): TokenCounts | null {
   if (!block) return null;
   const { inputTokens: input, outputTokens: output, cachedReadTokens: cached,
     cacheCreationTokens: created, reasoningTokens: reasoning } = block;
@@ -108,7 +108,7 @@ export function readUsageTurns(usage: unknown): GrokUsageTurn[] {
   return turns;
 }
 
-function tokenKey({ input, output, cached, created, reasoning }: TokenCounts): string {
+export function tokenKey({ input, output, cached, created, reasoning }: TokenCounts): string {
   return `${input}/${output}/${cached}/${created}/${reasoning}`;
 }
 
@@ -256,6 +256,25 @@ function collectToolUpdate(
   steps.set(id, step);
 }
 
+/** One updates.jsonl line as its row and its `params.update` object; null when it is not one. */
+export function grokUpdateLine(raw: string): { row: Record<string, unknown>; update: Record<string, unknown> } | null {
+  let row: Record<string, unknown> | null;
+  try {
+    row = record(JSON.parse(raw));
+  } catch {
+    return null;
+  }
+  const update = record(record(row?.params)?.update);
+  return row && update ? { row, update } : null;
+}
+
+/** The public reply text an `agent_message_chunk` update carries; null for any other update. */
+export function grokReplyChunk(update: Record<string, unknown>): string | null {
+  if (update.sessionUpdate !== "agent_message_chunk") return null;
+  const content = record(update.content);
+  return content?.type === "text" && typeof content.text === "string" && content.text ? content.text : null;
+}
+
 export function parseGrokUpdates(
   text: string, at: { offset: number; line: number }, state: GrokUpdateState, ctx: GrokCtx,
   opts: { path: string; now: number },
@@ -269,15 +288,9 @@ export function parseGrokUpdates(
     const rowLine = line++;
     offset += Buffer.byteLength(raw) + 1;
     if (!/"(?:toolCallId|agent_message_chunk|turn_completed)"/.test(raw)) continue;
-    let row: Record<string, unknown> | null;
-    try {
-      row = record(JSON.parse(raw));
-    } catch {
-      continue;
-    }
-    if (!row) continue;
-    const update = record(record(row.params)?.update);
-    if (!update) continue;
+    const parsed = grokUpdateLine(raw);
+    if (!parsed) continue;
+    const { row, update } = parsed;
     const ts = updateTime(row);
     const fresh = ts !== null && ts >= opts.now - previewAgeMs;
     switch (update.sessionUpdate) {
@@ -286,11 +299,11 @@ export function parseGrokUpdates(
         collectToolUpdate(steps, update, ctx, ts, fresh, { path: opts.path, offset: rowOffset, line: rowLine }, opts.now);
         break;
       case "agent_message_chunk": {
-        const content = record(update.content);
-        if (content?.type !== "text" || typeof content.text !== "string" || !content.text) break;
+        const chunk = grokReplyChunk(update);
+        if (chunk === null) break;
         reply ??= { text: "", bytes: 0, offset: rowOffset, line: rowLine };
-        reply.text += content.text.slice(0, replyBufferLimit - reply.text.length);
-        reply.bytes += Buffer.byteLength(content.text);
+        reply.text += chunk.slice(0, replyBufferLimit - reply.text.length);
+        reply.bytes += Buffer.byteLength(chunk);
         break;
       }
       case "turn_completed": {

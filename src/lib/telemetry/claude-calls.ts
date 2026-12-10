@@ -213,8 +213,28 @@ function readUsage(u: Obj): CallUsage {
   };
 }
 
+/** Joins one call's text blocks, from all of its rows, into its reply. */
+export const CLAUDE_REPLY_SEPARATOR = "\n";
+
+/** A row whose session id names another session (the line gate). */
+export function isForeignClaudeRow(row: Obj, sessionId: string): boolean {
+  const sid = row.sessionId ?? row.session_id;
+  return sid != null && (typeof sid !== "string" || !sameSession(sid, sessionId));
+}
+
+/** An assistant row copied from another session's history (the assistant gate). */
+export function isCopiedClaudeRow(row: Obj, sessionId: string): boolean {
+  const copiedFrom = row.requestSessionId;
+  return typeof copiedFrom === "string" && !sameSession(copiedFrom, sessionId);
+}
+
+/** A user row that starts a turn: a prompt, not tool results or the compaction summary (meta rows start one only when none is open). */
+export function opensClaudeTurn(row: Obj): boolean {
+  return toolResults(row).length === 0 && row.isCompactSummary !== true;
+}
+
 /** Text blocks of one assistant row, in order; thinking and tool blocks are not reply text. */
-function replyText(message: Obj): string[] {
+export function claudeReplyText(message: Obj): string[] {
   const { content } = message;
   if (typeof content === "string") return content ? [content] : [];
   if (!Array.isArray(content)) return [];
@@ -336,8 +356,7 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     // Line gate.
     const type = row.type;
     if (typeof type !== "string" || !LINE_TYPES.has(type)) { skip("other_type"); continue; }
-    const sid = row.sessionId ?? row.session_id;
-    if (sid != null && (typeof sid !== "string" || !sameSession(sid, ctx.sessionId))) { skip("foreign_session"); continue; }
+    if (isForeignClaudeRow(row, ctx.sessionId)) { skip("foreign_session"); continue; }
 
     if (type === "api-request") {
       const requestId = str(row.id);
@@ -362,7 +381,7 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     if (type === "user") {
       const results = toolResults(row);
       // Turn bounds: tool results and the compaction summary never start a turn; a meta row starts one only when none is open.
-      const opener = !ctx.provisional && results.length === 0 && row.isCompactSummary !== true;
+      const opener = !ctx.provisional && opensClaudeTurn(row);
       if (current && opener && row.isMeta !== true) {
         // A new prompt: the open turn was abandoned if it had a call, else it is replaced.
         if (current.call) closeTurn(current, "aborted", current.last);
@@ -390,8 +409,7 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     if (current) touchLast(current, at);
 
     // Assistant gate.
-    const copiedFrom = row.requestSessionId;
-    if (typeof copiedFrom === "string" && !sameSession(copiedFrom, ctx.sessionId)) { skip("copied_history"); continue; }
+    if (isCopiedClaudeRow(row, ctx.sessionId)) { skip("copied_history"); continue; }
     const message = row.message;
     if (!isObj(message)) { skip("malformed"); continue; }
     const id = str(message.id);
@@ -433,7 +451,7 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     call.ref = str(row.requestRef) ?? call.ref;
     if (call.started === null && call.ref !== null && call.ref in state.requests) call.started = state.requests[call.ref];
     touch(state.calls, id, call);
-    texts.get(id)!.push(...replyText(message));
+    texts.get(id)!.push(...claudeReplyText(message));
 
     if (!ctx.provisional) {
       if (firstRow) {
@@ -513,7 +531,7 @@ function toRow(id: string, call: OpenCall, text: string[], ctx: ClaudeFileCtx): 
     cache_write_1h_tokens: u.cacheWrite1h, reasoning_tokens: u.reasoning, usage_quality: "exact",
     stop_reason: call.stop, skill: call.skill, attribution_plugin: call.plugin, service_tier: u.tier, speed: u.speed,
     context_tokens: Number.isSafeInteger(context) ? context : null, context_window: null,
-    preview: ended >= ctx.previewSince && text.length ? toPreview(text.join("\n")).preview : null,
+    preview: ended >= ctx.previewSince && text.length ? toPreview(text.join(CLAUDE_REPLY_SEPARATOR)).preview : null,
     source_ref: JSON.stringify(call.src),
     origin: ended < ctx.cutoverAt ? "backfill" : "live",
     updated_at: ctx.now,

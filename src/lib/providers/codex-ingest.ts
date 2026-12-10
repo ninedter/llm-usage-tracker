@@ -66,7 +66,7 @@ function checkpoint(cursor: CodexIngestRow | null, cutoff: number): Checkpoint {
 
 // Yield bounded batches ending at physical newlines. A single large record can
 // span multiple reads. An unexpected EOF aborts the transaction for this pass.
-class CompleteLines {
+export class CompleteLines {
   private pending: Buffer[] = [];
 
   push(chunk: Buffer): Buffer | null {
@@ -458,7 +458,7 @@ export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) =>
 
 // Node 22's native decoder can emit "end" for a truncated final block. Check
 // RFC 8878 section 3.1 frame extents too. The native stream checks the payload.
-async function* frameEnds(fd: number, size: number) {
+export async function* frameEnds(fd: number, size: number) {
   const buf = Buffer.allocUnsafe(5);
   let pos = 0;
   function header(length: number) {

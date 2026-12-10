@@ -11,7 +11,7 @@ import { PREVIEW_MAX_AGE_MS, recordProjections } from "./store";
 // checked record from the decompressed archive. Neither travels in the cursor.
 export type CodexRecordLookup = (ref: SourceRef) => { ref: SourceRef; record: unknown } | null | undefined;
 
-interface ReplyCandidate {
+export interface ReplyCandidate {
   ref: SourceRef;
   turn: string;
   responseId: string | null;
@@ -86,8 +86,12 @@ function deletedVersion(id: string, table: "model_calls" | "turns" | "tool_steps
   return deletedAt ?? -1;
 }
 
-function selectReply(
-  interval: ReplyCandidate[], ref: SourceRef, row: ModelCallRow,
+/**
+ * The reply an exact usage record at `ref` owns: the candidate naming its response, else the
+ * interval's only implicit candidate. Same thread, same turn, earlier in the same file.
+ */
+export function selectCodexReply(
+  interval: ReplyCandidate[], ref: SourceRef, row: Pick<ModelCallRow, "call_id" | "session_id" | "turn_id">,
 ): ReplyCandidate | undefined {
   const matching = interval.filter(c => turnIdFor(row.session_id, c.turn) === row.turn_id &&
     c.ref.path === ref.path && integer(c.ref.offset) && c.ref.offset < ref.offset &&
@@ -97,15 +101,30 @@ function selectReply(
   if (matching.length === 1 && matching[0].responseId === null) return matching[0];
 }
 
-function replyPreview(candidate: ReplyCandidate, state: CodexState, lookup?: CodexRecordLookup): string | null {
-  let entry;
-  try {
-    entry = lookup?.(candidate.ref);
-  } catch {
-    return null; // The source can disappear between collection and accounting.
-  }
+/** A new turn (or a record of another turn) drops the reply candidates collected so far. */
+export function resetReplyTurn(candidates: ReplyCandidate[], nativeTurn: string | null, startsTurn: boolean): void {
+  if ((nativeTurn || startsTurn) && candidates[0]?.turn !== nativeTurn) candidates.length = 0;
+}
+
+/** The reply candidate a completed AgentMessage of a known turn adds; null for any other record. */
+export function codexReplyCandidate(record: unknown, ref: SourceRef): ReplyCandidate | null {
+  const r = object(record);
+  const p = object(r?.payload);
+  const item = object(p?.item);
+  if (r?.type !== "event_msg" || p?.type !== "item_completed" || item?.type !== "AgentMessage") return null;
+  const turn = text(p.turn_id);
+  return turn ? { ref, turn, responseId: text(item.response_id) ?? text(p.response_id), itemId: text(item.id) } : null;
+}
+
+/**
+ * The unmasked reply text of `candidate`, read from the record found at its position. Null unless
+ * that record is the owner's completed AgentMessage the candidate describes.
+ */
+export function codexReplyText(
+  entry: { ref: SourceRef; record: unknown } | null | undefined, candidate: ReplyCandidate, ownerThreadId: string,
+): string | null {
   if (!entry || entry.ref.path !== candidate.ref.path || entry.ref.line !== candidate.ref.line ||
-      entry.ref.offset !== candidate.ref.offset || !ownsCodexRecord(entry.record, state.ownerThreadId, null)) return null;
+      entry.ref.offset !== candidate.ref.offset || !ownsCodexRecord(entry.record, ownerThreadId, null)) return null;
   const record = object(entry.record);
   const p = object(record?.payload);
   const item = object(p?.item);
@@ -124,7 +143,17 @@ function replyPreview(candidate: ReplyCandidate, state: CodexState, lookup?: Cod
     }
     value = text(parts.join(""));
   }
-  return toPreview(value).preview;
+  return value;
+}
+
+function replyPreview(candidate: ReplyCandidate, state: CodexState, lookup?: CodexRecordLookup): string | null {
+  let entry;
+  try {
+    entry = lookup?.(candidate.ref);
+  } catch {
+    return null; // The source can disappear between collection and accounting.
+  }
+  return toPreview(codexReplyText(entry, candidate, state.ownerThreadId)).preview;
 }
 
 function enrichWindow(state: CodexState, window: number | null, nowMs: number, lookup?: CodexRecordLookup): ModelCallRow | null {
@@ -157,7 +186,7 @@ export function decodeCodexUsage(
   const explicitModel = text(p?.model);
 
   const candidates = state.replyCandidates ??= [];
-  if ((nativeTurn || r?.type === "turn_context") && candidates[0]?.turn !== nativeTurn) candidates.length = 0;
+  resetReplyTurn(candidates, nativeTurn, r?.type === "turn_context");
   if (r?.type === "turn_context") {
     state.activeTurn = turn;
     state.activeModel = explicitModel ?? (turn && state.modelByTurn[turn]) ?? "codex";
@@ -223,7 +252,7 @@ export function decodeCodexUsage(
     };
   }
   const usageSource = JSON.stringify(ref);
-  let reply = exact ? selectReply(interval, ref, row) : undefined;
+  let reply = exact ? selectCodexReply(interval, ref, row) : undefined;
   // Only the original accounting line can supply an implicit reply on replay.
   // A later duplicate may add a reply only with an explicit response ID.
   const originalLine = row.source_ref === usageSource || (!!reply && row.source_ref === JSON.stringify(reply.ref));
@@ -333,9 +362,10 @@ export function decodeCodexStep(
   const turn = text(p.turn_id);
   const responseId = text(item.response_id) ?? text(p.response_id);
   const candidates = state.replyCandidates ??= [];
-  if (turn && candidates[0]?.turn !== turn) candidates.length = 0;
+  if (turn) resetReplyTurn(candidates, turn, false);
   if (item.type === "AgentMessage") {
-    if (turn) candidates.push({ ref, turn, responseId, itemId: text(item.id) });
+    const candidate = codexReplyCandidate(record, ref);
+    if (candidate) candidates.push(candidate);
     return null;
   }
 

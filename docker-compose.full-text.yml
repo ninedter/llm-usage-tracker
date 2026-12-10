@@ -1,0 +1,44 @@
+# Optional overlay: machine-local full reply text ("Show full" on a call).
+#
+#   docker compose -f docker-compose.yml -f docker-compose.full-text.yml up -d
+#
+# Without it, /api/monitor/calls/.../full always answers
+# { available: false, machine_label } — the base file publishes the tracker on
+# every interface, so the server cannot tell a browser on this machine from one
+# on the network. This overlay puts a two-listener reverse proxy in front of a
+# private tracker, on the same machine:
+#
+#   :3789            shared UI/API, as before. The proxy strips any incoming
+#                    X-Tracker-Local-View header, so remote viewers keep getting
+#                    the unavailable envelope.
+#   127.0.0.1:3790   same-origin local UI/API, reachable only from this machine.
+#                    The proxy accepts only a loopback Host/Origin and sets
+#                    X-Tracker-Local-View: 1 itself.
+#
+# TELEMETRY_PRIVATE_INGRESS=1 is what makes the tracker honour that header; it is
+# set here and nowhere else, and the tracker's own port is no longer published.
+# Use it the same way on a collector for that machine's own viewer: full text is
+# read only on the machine that wrote the call, never through the hub.
+# Other containers attached to this Compose project's network can also reach the
+# local listener (full-text-proxy:3790) and the tracker itself (tracker:3000), so
+# don't attach untrusted containers to it.
+# Combine it with the other overlays (local watchers, Antigravity, Grok) as needed.
+services:
+  tracker:
+    ports: !reset []
+    expose:
+      - "3000"
+    environment:
+      TELEMETRY_PRIVATE_INGRESS: "1"
+
+  full-text-proxy:
+    image: nginx:1.27-alpine
+    container_name: llm-usage-tracker-proxy
+    restart: unless-stopped
+    depends_on:
+      - tracker
+    ports:
+      - "3789:3789"
+      - "127.0.0.1:3790:3790"
+    volumes:
+      - ./integrations/local-full-text/nginx.conf:/etc/nginx/nginx.conf:ro
