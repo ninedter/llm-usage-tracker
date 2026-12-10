@@ -1,4 +1,4 @@
-import type { AgentEventType } from "@/types";
+import type { AgentEventType, SourceRef } from "@/types";
 import { extractExecCommand } from "@/lib/exec-classify";
 
 // Pure mapper for Codex CLI rollout logs (~/.codex/sessions/**/rollout-*.jsonl).
@@ -23,6 +23,9 @@ export interface CodexMappedEvent {
 
 export interface CodexSessionInfo {
   thread_id: string;
+  parent_thread_id: string | null;
+  history_start_ordinal: number | null;
+  kind: "work" | "approval_review";
   root_id: string; // parent thread for a subagent, else itself
   is_subagent: boolean;
   project: string; // basename(cwd), same rule the Claude hook uses
@@ -43,6 +46,8 @@ export interface CodexTokenTotals {
 interface Rec {
   timestamp?: string;
   type?: string;
+  thread_id?: unknown;
+  ordinal?: unknown;
   payload?: Record<string, unknown>;
 }
 
@@ -50,18 +55,51 @@ const asRec = (x: unknown): Rec => (x && typeof x === "object" ? (x as Rec) : {}
 const ms = (r: Rec): number => (r.timestamp ? Date.parse(r.timestamp) : 0);
 const basename = (p: string): string => p.split("/").filter(Boolean).pop() || p;
 
-export function parseRolloutLines(text: string): unknown[] {
-  const out: unknown[] = [];
-  for (const line of text.split("\n")) {
-    const s = line.trim();
-    if (!s) continue;
-    try {
-      out.push(JSON.parse(s));
-    } catch {
-      // A truncated or malformed line is skipped rather than failing the file.
+// Input is a batch of complete lines. Byte chunks may split a UTF-8 character.
+// offset and line refer to the first byte and physical line of this batch.
+export function readCodexLines(
+  text: string | Uint8Array | readonly Uint8Array[],
+  path: string,
+  offset: number,
+  line: number,
+): Array<{ record: unknown; ref: SourceRef }> {
+  let bytes: Buffer;
+  if (typeof text === "string") bytes = Buffer.from(text);
+  else if (text instanceof Uint8Array) bytes = Buffer.from(text.buffer, text.byteOffset, text.byteLength);
+  else bytes = Buffer.concat(text);
+
+  const out: Array<{ record: unknown; ref: SourceRef }> = [];
+  for (let start = 0; start < bytes.length; line++) {
+    const newline = bytes.indexOf(0x0a, start);
+    const end = newline === -1 ? bytes.length : newline;
+    const json = bytes.toString("utf8", start, end).trim();
+    if (json) {
+      try {
+        out.push({ record: JSON.parse(json), ref: { path, offset: offset + start, line } });
+      } catch {
+        // Malformed lines still occupy bytes and a physical line number.
+      }
     }
+    start = end + 1;
   }
   return out;
+}
+
+export function parseRolloutLines(text: string): unknown[] {
+  return readCodexLines(text, "", 0, 1).map(({ record }) => record);
+}
+
+function isOrdinal(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 0;
+}
+
+export function ownsCodexRecord(record: unknown, threadId: string, startOrdinal: number | null): boolean {
+  const r = asRec(record);
+  if (!r.type || r.type === "session_meta") return false;
+  if (r.thread_id != null && r.thread_id !== threadId) return false;
+  const payloadThread = r.payload?.thread_id;
+  if (payloadThread != null && payloadThread !== threadId) return false;
+  return startOrdinal === null || (isOrdinal(r.ordinal) && r.ordinal >= startOrdinal);
 }
 
 // Latest wall-clock time seen in a chunk, across *all* record types — not just
@@ -87,8 +125,11 @@ export function readSessionInfo(records: unknown[]): CodexSessionInfo | null {
 
   const subagent = (p.source as { subagent?: { thread_spawn?: Record<string, unknown> } } | undefined)?.subagent;
   const spawn = subagent?.thread_spawn ?? {};
-  const is_subagent = p.thread_source === "subagent" || subagent != null;
-  const root_id = String(p.parent_thread_id ?? spawn.parent_thread_id ?? thread_id);
+  const parent = p.parent_thread_id ?? spawn.parent_thread_id;
+  const parent_thread_id = typeof parent === "string" && parent.length > 0 ? parent : null;
+  const kind = p.thread_source === "guardian_review" ? "approval_review" : "work";
+  const is_subagent = parent_thread_id !== null || kind === "approval_review" || p.thread_source === "subagent" || subagent != null;
+  const root_id = parent_thread_id ?? thread_id;
 
   const cwd = String(p.cwd ?? "");
   const originator = String(p.originator ?? "");
@@ -104,6 +145,9 @@ export function readSessionInfo(records: unknown[]): CodexSessionInfo | null {
 
   return {
     thread_id,
+    parent_thread_id,
+    history_start_ordinal: isOrdinal(p.subagent_history_start_ordinal) ? p.subagent_history_start_ordinal : null,
+    kind,
     root_id,
     is_subagent,
     project: basename(cwd),
