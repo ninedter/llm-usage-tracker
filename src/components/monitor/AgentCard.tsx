@@ -1,7 +1,7 @@
 "use client";
 
 import { useState, useMemo, memo } from "react";
-import { MONITOR_EVENT_LABELS, MONITOR_LABELS, type MonitorAgent as AgentRecord, type MonitorEvent as AgentEvent } from "@/lib/monitor/frontier-types";
+import { MONITOR_EVENT_LABELS, MONITOR_LABELS, type MonitorAgent as AgentRecord, type MonitorEvent as AgentEvent, type MonitorProvider } from "@/lib/monitor/frontier-types";
 import { FONT_CLASSES, type MonitorFontSize } from "@/hooks/use-monitor-settings";
 import { useNow } from "@/hooks/use-now";
 
@@ -22,9 +22,10 @@ const STATUS_CONFIG: Record<string, { dot: string; bg: string; text: string; lab
   cancelled: { dot: "bg-zinc-600", bg: "border-zinc-700/50 bg-zinc-900/30", text: "text-zinc-600", label: "Cancelled" },
 };
 
-const PROVIDER_BADGES = {
+const PROVIDER_BADGES: Record<MonitorProvider, string> = {
   anthropic: "bg-amber-500/15 text-amber-400", openai: "bg-emerald-500/15 text-emerald-400",
   grok: "bg-violet-500/15 text-violet-400", antigravity: "bg-blue-500/15 text-blue-400",
+  xai: "bg-violet-500/15 text-violet-400", google: "bg-blue-500/15 text-blue-400",
 };
 
 const EVENT_ICONS: Record<string, string> = {

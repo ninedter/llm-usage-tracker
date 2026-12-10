@@ -65,7 +65,7 @@ const MAX_MS = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z, so day math nev
 const MS_PATTERN = /^\d{1,15}$/;
 // codex-rollout.ts names a rollout "codex" when no turn_context carried a
 // model. That is a placeholder, not a model.
-const PLACEHOLDER_MODELS: Record<DbProvider, readonly string[]> = { anthropic: [], openai: ["codex"] };
+const PLACEHOLDER_MODELS: Record<DbProvider, readonly string[]> = { anthropic: [], openai: ["codex"], xai: [], google: [] };
 // integrations/antigravity/collector.py DAILY_DAYS: each daily series is the
 // 90 days ending at its latest recorded day.
 const ANTIGRAVITY_DAILY_DAYS = 90;

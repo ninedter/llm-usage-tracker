@@ -7,7 +7,7 @@ type ModelDay = {date:string; model:string; input:number; output:number; cacheRe
 
 // Use the same session-start window as the existing usage API. Counts are
 // queried independently of model rows so a multi-model session counts once.
-export function readDbSessionSource(provider: DbProvider, query: SessionQuery) {
+export function readDbSessionSource(provider: Extract<DbProvider, "anthropic" | "openai">, query: SessionQuery) {
   const source = emptySessionSource(provider);
   const { from, to, machine, tab } = query;
   const db = getAnalyticsDb();

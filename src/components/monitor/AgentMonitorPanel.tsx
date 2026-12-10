@@ -5,7 +5,7 @@ import { AgentCard } from "@/components/monitor/AgentCard";
 import { useState, useEffect, useMemo, useCallback, memo } from "react";
 import { useMonitorSettings, type MonitorFontSize } from "@/hooks/use-monitor-settings";
 import { useNow } from "@/hooks/use-now";
-import { MONITOR_EVENT_LABELS, MONITOR_LABELS, MONITOR_PROVIDERS, type MonitorFilter, type MonitorFeed,
+import { MONITOR_EVENT_LABELS, MONITOR_LABELS, MONITOR_PROVIDERS, type MonitorFilter, type MonitorFeed, type MonitorProvider,
   type MonitorEvent as AgentEvent, type MonitorAgent as AgentRecord, type MonitorSession as AgentSession } from "@/lib/monitor/frontier-types";
 import { MachineFilter } from "@/components/ui/MachineFilter";
 import { useMachines } from "@/hooks/use-machines";
@@ -483,11 +483,13 @@ export function AgentMonitorPanel() {
   );
 }
 
-const SOURCE_HINTS = {
+const SOURCE_HINTS: Record<MonitorProvider, string> = {
   anthropic: "Waiting for a Claude Code hook event",
   openai: "Waiting for a Codex session",
   grok: "Waiting for Grok Build activity",
   antigravity: "Waiting for the first recorded model call",
+  xai: "Waiting for Grok Build activity",
+  google: "Waiting for the first recorded model call",
 };
 
 function SourceStatus({ feed, fc }: { feed: MonitorFeed; fc: ReturnType<typeof useMonitorSettings>["fontClasses"] }) {

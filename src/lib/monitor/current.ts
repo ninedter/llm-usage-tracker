@@ -1,5 +1,6 @@
 import { getDb, listAgents, listMachineSnapshots, listRecentEvents, listSessions } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
+import { isDbProvider } from "@/lib/provider-param";
 import { ageRemoteSource, parseMonitorLive } from "@/lib/sync/monitor-live";
 import type { DbProvider } from "@/types";
 import { readAntigravityLive } from "./antigravity-live";
@@ -80,7 +81,7 @@ export function localFeed(provider: LocalProvider, source: FrontierSource, machi
 
 export function readMonitorFeed(provider: MonitorProvider, machine?: string, now = Date.now()): MonitorFeed {
   try {
-    if (provider === "anthropic" || provider === "openai") return databaseFeed(provider, machine);
+    if (isDbProvider(provider)) return databaseFeed(provider, machine);
     const local = () => localFeed(provider, provider === "grok" ? readGrokLive(now) : readAntigravityLive(now));
     if (machine === LOCAL_MACHINE_ID) return local();
     const remoteRows = listMachineSnapshots("monitor_live", machine).filter(row => row.machine_id !== LOCAL_MACHINE_ID);

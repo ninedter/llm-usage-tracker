@@ -1,4 +1,5 @@
-import type { AgentEvent, AgentRecord, DbProvider, SessionRecord, SnapshotKind, SyncStream, TokenUsage } from "@/types";
+import { isDbProvider } from "@/lib/provider-param";
+import type { AgentEvent, AgentRecord, SessionRecord, SnapshotKind, SyncStream, TokenUsage } from "@/types";
 
 export type SyncSessionRow = Omit<SessionRecord, "machine_id" | "machine_label">;
 export type SyncAgentRow = Omit<AgentRecord, "machine_id" | "provider">;
@@ -88,7 +89,7 @@ export function validateSyncRow(stream: SyncStream, row: unknown): string | null
   if (stream === "token_usage" || stream === "daily_usage") {
     if (typeof r.cost !== "number" || !Number.isFinite(r.cost) || r.cost < 0) return "invalid cost";
   }
-  if ((stream === "sessions" || stream === "events" || stream === "token_usage") && !(["anthropic", "openai"] satisfies DbProvider[]).includes(r.provider as DbProvider)) return "invalid provider";
+  if ((stream === "sessions" || stream === "events" || stream === "token_usage") && !isDbProvider(r.provider)) return "invalid provider";
   if (stream === "sessions" && !["active", "completed", "error", "abandoned"].includes(r.status as string)) return "invalid status";
   if (stream === "agents" && !["idle", "working", "completed", "failed", "cancelled", "archived"].includes(r.status as string)) return "invalid status";
   return null;

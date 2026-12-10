@@ -1,5 +1,9 @@
 import type { DbProvider } from "@/types";
 
+export function isDbProvider(value: unknown): value is DbProvider {
+  return value === "anthropic" || value === "openai" || value === "xai" || value === "google";
+}
+
 /**
  * Read a validated `?provider=` filter off a request URL.
  *
@@ -8,6 +12,6 @@ import type { DbProvider } from "@/types";
  * param behave identically.
  */
 export function readProvider(url: URL): DbProvider | undefined {
-  const p = url.searchParams.get("provider");
-  return p === "openai" || p === "anthropic" ? p : undefined;
+  const provider = url.searchParams.get("provider");
+  return isDbProvider(provider) ? provider : undefined;
 }

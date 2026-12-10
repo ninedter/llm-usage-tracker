@@ -219,10 +219,138 @@ export type AgentEventType =
   | "subagent_stop"
   | "compaction";
 
-// DB-row provider discriminator ('anthropic' | 'openai'). Distinct from
+// DB-row provider discriminator. Distinct from
 // ProviderId above (which uses 'claude' and drives the dashboard usage
 // cards) — this is the value stored in sessions/agent_events/token_usage.
-export type DbProvider = "anthropic" | "openai";
+export type DbProvider = "anthropic" | "openai" | "xai" | "google";
+
+export type RowOrigin = "live" | "backfill";
+
+export interface SourceRef {
+  path: string; // Relative to the provider root.
+  offset: number;
+  line: number;
+}
+
+export interface ModelCallRow {
+  provider: DbProvider;
+  call_id: string;
+  session_id: string;
+  agent_id: string;
+  turn_id: string | null;
+  granularity: "call" | "turn";
+  request_count: number | null; // NULL has an effective count of 1. A Grok turn can report modelCalls.
+  model_usage: string | null; // JSON per-model token split when available.
+  model: string;
+  started_at: number | null;
+  ended_at: number;
+  latency_ms: number | null;
+  latency_source: "api_request" | "turn_api_duration" | "hook" | null;
+  input_tokens: number;
+  output_tokens: number;
+  cache_read_tokens: number;
+  cache_write_tokens: number;
+  cache_write_1h_tokens: number | null;
+  reasoning_tokens: number;
+  usage_quality: "exact" | "delta" | "none";
+  stop_reason: string | null;
+  skill: string | null;
+  attribution_plugin: string | null;
+  service_tier: string | null;
+  speed: string | null;
+  context_tokens: number | null;
+  context_window: number | null;
+  preview: string | null;
+  source_ref: string | null;
+  origin: RowOrigin;
+  updated_at: number;
+}
+
+export interface ToolStepRow {
+  provider: DbProvider;
+  step_id: string;
+  session_id: string;
+  agent_id: string;
+  call_id: string | null;
+  turn_id: string | null;
+  tool_name: string;
+  mcp_server: string | null;
+  skill: string | null;
+  child_agent_id: string | null;
+  started_at: number | null;
+  ended_at: number | null;
+  duration_ms: number | null;
+  duration_source: "timestamps" | "native" | "hook" | null;
+  outcome: "ok" | "error" | "cancelled" | "running" | "unknown";
+  exit_code: number | null;
+  input_preview: string | null;
+  result_preview: string | null;
+  input_bytes: number | null;
+  result_bytes: number | null;
+  files_affected: string | null;
+  source_ref: string | null;
+  origin: RowOrigin;
+  updated_at: number;
+}
+
+export interface TurnRow {
+  provider: DbProvider;
+  turn_id: string;
+  session_id: string;
+  agent_id: string;
+  started_at: number;
+  ended_at: number | null;
+  duration_ms: number | null;
+  ttft_ms: number | null;
+  outcome: "running" | "completed" | "aborted" | "error";
+  compact_pre_tokens: number | null;
+  compact_post_tokens: number | null;
+  hook_ms: number | null;
+  tracker_hook_ms: number | null;
+  origin: RowOrigin;
+  updated_at: number;
+}
+
+export interface QuotaSampleRow {
+  provider: DbProvider;
+  account_key: string;
+  window_key: string;
+  used_percent: number;
+  resets_at: number | null;
+  observed_at: number;
+  source: "poll" | "heartbeat" | "rollout" | "file";
+  thread_id: string | null;
+}
+
+export interface AgentLink {
+  launch_method: "agent_tool" | "native_subagent" | "exec_child" | "herdr_child" | "unknown";
+  link_quality: "exact" | "strong" | "guess";
+  link_parent_session_id: string | null;
+  link_parent_agent_id: string | null;
+}
+
+export interface LaunchInfo {
+  claude_code_session_id?: string;
+  claude_pid?: number;
+  claude_ancestor_pid?: number;
+  hc_terminal_id?: string;
+  hc_parent_terminal?: string;
+  entrypoint?: string;
+  host?: string;
+  cwd?: string;
+  started_at: number;
+}
+
+export interface FileIngestRow {
+  provider: DbProvider;
+  file_path: string;
+  byte_offset: number;
+  file_size: number;
+  mtime_ms: number;
+  state: string | null;
+  last_seen_at: number;
+  status: "active" | "done" | "missing";
+}
 
 export interface SessionRecord {
   id: string;
@@ -260,6 +388,14 @@ export interface AgentRecord {
   ended_at: number | null;
   metadata: string | null; // JSON string
   created_at: number;
+  launch_method?: AgentLink["launch_method"] | null;
+  link_quality?: AgentLink["link_quality"] | null;
+  link_parent_session_id?: string | null;
+  link_parent_agent_id?: string | null;
+  transcript_agent_id?: string | null;
+  herdr_terminal?: string | null;
+  model?: string | null;
+  kind?: "work" | "approval_review" | null;
 }
 
 export interface AgentEvent {

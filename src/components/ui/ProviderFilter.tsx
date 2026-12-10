@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { ANALYTICS_PROVIDERS, analyticsHref, type AnalyticsProvider, type AnalyticsSection, type AnalyticsTab } from "@/lib/analytics-tabs";
+import { MONITOR_LABELS } from "@/lib/monitor/frontier-types";
 import type { DbProvider } from "@/types";
 
 /** "all" means no filter — the API treats an unrecognised provider as unscoped. */
@@ -55,8 +56,7 @@ export function ProviderFilter({
 }
 
 /**
- * Small provider tag. Agents inherit their provider from their session, so this
- * is what tells a Codex agent apart from a Claude one at a glance.
+ * Small provider tag for the provider an agent inherits from its session.
  */
 export function ProviderBadge({ provider }: { provider?: DbProvider }) {
   if (!provider) return null;
@@ -69,7 +69,7 @@ export function ProviderBadge({ provider }: { provider?: DbProvider }) {
           : "bg-violet-500/15 text-violet-700 dark:text-violet-400"
       }`}
     >
-      {isOpenAI ? "OpenAI" : "Claude"}
+      {MONITOR_LABELS[provider]}
     </span>
   );
 }

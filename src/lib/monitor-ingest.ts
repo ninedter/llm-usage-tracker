@@ -13,6 +13,7 @@ import {
 } from "@/lib/db";
 import { broadcastEvent } from "@/lib/ws";
 import { LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
+import { isDbProvider } from "@/lib/provider-param";
 import type { AgentEvent, DbProvider } from "@/types";
 
 /**
@@ -73,7 +74,7 @@ export function processMonitorEvent(input: MonitorEventInput, opts: ProcessOptio
   const machine = opts.machine ?? LOCAL_MACHINE;
   // Never trust an inbound provider string: it lands in a column the whole
   // analytics layer filters on.
-  const provider: DbProvider = input.provider === "openai" || input.provider === "anthropic" ? input.provider : "anthropic";
+  const provider = isDbProvider(input.provider) ? input.provider : "anthropic";
   const sourceId = input.source_id ?? null;
   const {
     agent_id, event_type, tool_name, summary, content,

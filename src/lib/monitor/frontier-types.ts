@@ -21,6 +21,7 @@ export type MonitorFilter = "all" | MonitorProvider;
 export const MONITOR_PROVIDERS = ["anthropic", "openai", "grok", "antigravity"] as const;
 export const MONITOR_LABELS: Record<MonitorProvider, string> = {
   anthropic: "Claude", openai: "OpenAI", grok: "Grok", antigravity: "Antigravity",
+  xai: "Grok", google: "Antigravity",
 };
 export type MonitorEvent = Omit<AgentEvent, "provider" | "id" | "event_type"> & {
   id: number | string;
