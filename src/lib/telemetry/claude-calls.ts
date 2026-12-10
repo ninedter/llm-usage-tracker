@@ -135,13 +135,16 @@ export interface StepResult {
 export interface ParseOutput {
   calls: ModelCallRow[];
   continued: string[];                    // call ids whose first row was in an earlier chunk: `preview` holds only this chunk's text
-  steps: ToolStepRow[]; late: StepResult[]; turns: TurnRow[]; state: ClaudeFileState;
+  steps: ToolStepRow[];                   // each tool_use in this chunk, already closed by its result when that is in this chunk too
+  late: StepResult[];                     // results whose tool_use is not in this chunk: the caller applies them to the stored step
+  turns: TurnRow[]; state: ClaudeFileState;
   info: { cwd: string | null; entrypoint: string | null };
 }
 
 const KEEP_CALLS = 16;
 const KEEP_DROPPED = 64;
 const KEEP_REQUESTS = 64;
+const KEEP_OPEN_STEPS = 64;
 // Claude Code writes API errors and aborts as assistant rows under this pseudo-model.
 const SYNTHETIC_MODEL = "<synthetic>";
 const LINE_TYPES = new Set(["assistant", "user", "system", "api-request"]);
@@ -224,7 +227,20 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
   const touched: string[] = [];                 // call ids in order of first appearance in this chunk
   const texts = new Map<string, string[]>();    // this chunk's reply text per call id
   const continued: string[] = [];
+  const steps = new Map<string, ToolStepRow>(); // tool_use id → step opened in this chunk
+  const late: StepResult[] = [];
   const skip = (reason: string) => { state.skipped[reason] = (state.skipped[reason] ?? 0) + 1; };
+  const unlistOpen = (stepId: string) => {
+    const i = state.openSteps.indexOf(stepId);
+    if (i >= 0) state.openSteps.splice(i, 1);
+  };
+  // A result closes its step: merged here when the tool_use is in this chunk, else returned for the caller.
+  const closeStep = (r: StepResult) => {
+    unlistOpen(r.step_id);
+    const step = steps.get(r.step_id);
+    if (step) steps.set(r.step_id, applyStepResult(step, r, ctx.now));
+    else late.push(r);
+  };
 
   for (const raw of lines) {
     const line = ++state.line;
@@ -251,7 +267,26 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     if (state.lastTs === null || at > state.lastTs) state.lastTs = at;
     info.cwd ??= str(row.cwd);
     info.entrypoint ??= str(row.entrypoint);
-    if (type !== "assistant") continue;         // user and system rows: Tasks 2 and 3
+    if (type === "user") {
+      // Tool results. Only timestamped event rows count: api-request-blob copies never reach here.
+      const results = toolResults(row);
+      const tur = isObj(row.toolUseResult) ? row.toolUseResult : null;
+      for (const block of results) {
+        const stepId = str(block.tool_use_id);
+        if (!stepId) { skip("malformed"); continue; }
+        const detail = toPreview(block.content);
+        closeStep({
+          step_id: stepId, ended_at: at,
+          outcome: tur?.interrupted === true ? "cancelled" : block.is_error === true ? "error" : "ok",
+          // toolUseResult describes the row, so it times a block only when the row holds one.
+          native_duration_ms: results.length === 1 ? nativeDuration(tur) : null,
+          result_preview: (steps.get(stepId)?.started_at ?? at) >= ctx.previewSince ? detail.preview : null,
+          result_bytes: detail.bytes,
+        });
+      }
+      continue;
+    }
+    if (type !== "assistant") continue;         // system rows: Task 3
 
     // Assistant gate.
     const copiedFrom = row.requestSessionId;
@@ -293,12 +328,25 @@ export function parseClaudeLines(lines: RawLine[], input: ClaudeFileState, ctx: 
     if (call.started === null && call.ref !== null && call.ref in state.requests) call.started = state.requests[call.ref];
     touch(state.calls, id, call);
     texts.get(id)!.push(...replyText(message));
+
+    // Each tool_use block opens a step.
+    for (const block of Array.isArray(message.content) ? message.content : []) {
+      if (!isObj(block) || block.type !== "tool_use") continue;
+      const stepId = str(block.id);
+      const name = str(block.name);
+      if (!stepId || !name) { skip("malformed"); continue; }
+      if (steps.has(stepId)) continue;          // a repeated row: the first one opened it
+      steps.set(stepId, toStep(stepId, name, block.input, id, call.turn, at, { path: ctx.relPath, offset: raw.offset, line }, ctx));
+      unlistOpen(stepId);
+      state.openSteps.push(stepId);
+    }
   }
 
   const calls = touched.map((id) => toRow(id, state.calls[id], texts.get(id)!, ctx));
   keepNewest(state.calls, KEEP_CALLS);
   keepNewest(state.requests, KEEP_REQUESTS);
-  return { calls, continued, steps: [], late: [], turns: [], state, info };
+  if (state.openSteps.length > KEEP_OPEN_STEPS) state.openSteps.splice(0, state.openSteps.length - KEEP_OPEN_STEPS);
+  return { calls, continued, steps: [...steps.values()], late, turns: [], state, info };
 }
 
 function toRow(id: string, call: OpenCall, text: string[], ctx: ClaudeFileCtx): ModelCallRow {
@@ -318,6 +366,71 @@ function toRow(id: string, call: OpenCall, text: string[], ctx: ClaudeFileCtx): 
     preview: ended >= ctx.previewSince && text.length ? toPreview(text.join("\n")).preview : null,
     source_ref: JSON.stringify(call.src),
     origin: ended < ctx.cutoverAt ? "backfill" : "live",
+    updated_at: ctx.now,
+  };
+}
+
+/** "mcp__<server>__<tool>" → "<server>", split at the first "__" after the prefix. */
+export function mcpServerOf(toolName: string): string | null {
+  const prefix = "mcp__";
+  if (!toolName.startsWith(prefix)) return null;
+  const end = toolName.indexOf("__", prefix.length);
+  return end > prefix.length ? toolName.slice(prefix.length, end) : null;
+}
+
+/**
+ * Close a step with its result. A tool-reported duration wins over the timestamp difference; a result
+ * with no time (Task 3's `unknown`) leaves the time fields alone.
+ */
+export function applyStepResult(step: ToolStepRow, r: StepResult, now: number): ToolStepRow {
+  const next: ToolStepRow = { ...step, outcome: r.outcome, result_preview: r.result_preview, result_bytes: r.result_bytes, updated_at: now };
+  if (r.ended_at === null) return next;
+  const elapsed = step.started_at !== null && r.ended_at >= step.started_at ? r.ended_at - step.started_at : null;
+  next.ended_at = r.ended_at;
+  next.duration_ms = r.native_duration_ms ?? elapsed;
+  next.duration_source = r.native_duration_ms !== null ? "native" : elapsed !== null ? "timestamps" : null;
+  return next;
+}
+
+/** The tool_result blocks of a user row. */
+function toolResults(row: Obj): Obj[] {
+  const content = isObj(row.message) ? row.message.content : null;
+  return Array.isArray(content) ? content.filter((b): b is Obj => isObj(b) && b.type === "tool_result") : [];
+}
+
+// Tool-reported duration: Agent `totalDurationMs`, WebSearch `durationSeconds`. Never `usage`/`totalTokens`.
+// Anything that would not be a non-negative safe integer of milliseconds counts as not reported.
+function nativeDuration(tur: Obj | null): number | null {
+  const ms = (v: unknown) => {
+    const rounded = typeof v === "number" && v >= 0 ? Math.round(v) : NaN;
+    return Number.isSafeInteger(rounded) ? rounded : null;
+  };
+  if (!tur) return null;
+  return ms(tur.totalDurationMs) ?? (typeof tur.durationSeconds === "number" ? ms(tur.durationSeconds * 1000) : null);
+}
+
+const FILE_KEYS = ["file_path", "notebook_path", "path"] as const;
+
+function toStep(stepId: string, name: string, input: unknown, callId: string, turn: string | null, at: number,
+  src: SourceRef, ctx: ClaudeFileCtx): ToolStepRow {
+  const args = isObj(input) ? input : {};
+  const detail = toPreview(input);
+  // File paths get the same masking (and 2,000-char cap) as every preview.
+  const files = FILE_KEYS.flatMap((k) => {
+    const path = str(args[k]);
+    const masked = path === null ? null : toPreview(path).preview;
+    return masked === null ? [] : [masked];
+  });
+  return {
+    provider: "anthropic", step_id: stepId, session_id: ctx.sessionId, agent_id: ctx.agentId, call_id: callId, turn_id: turn,
+    tool_name: name, mcp_server: mcpServerOf(name), skill: name === "Skill" ? str(args.skill) : null,
+    child_agent_id: name === "Agent" || name === "Task" ? `${ctx.sessionId}:sub:${stepId}` : null,
+    started_at: at, ended_at: null, duration_ms: null, duration_source: null, outcome: "running", exit_code: null,
+    input_preview: at >= ctx.previewSince ? detail.preview : null, result_preview: null,
+    input_bytes: detail.bytes, result_bytes: null,
+    files_affected: files.length ? JSON.stringify(files) : null,
+    source_ref: JSON.stringify(src),
+    origin: at < ctx.cutoverAt ? "backfill" : "live",
     updated_at: ctx.now,
   };
 }

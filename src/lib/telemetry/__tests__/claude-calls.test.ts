@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { validateSyncRow } from "@/lib/sync/types";
-import { newClaudeState, parseClaudeLines } from "@/lib/telemetry/claude-calls";
-import { apiRequest, asst, ctx, lines, NEWER, SID, SID2, T0, text, toolUse, usage } from "./fixtures/claude-lines";
+import { applyStepResult, mcpServerOf, newClaudeState, parseClaudeLines } from "@/lib/telemetry/claude-calls";
+import { apiRequest, asst, blob, ctx, lines, NEWER, result, SID, SID2, T0, text, toolUse, usage } from "./fixtures/claude-lines";
 
 describe("parseClaudeLines: calls", () => {
   it("stores one call per message.id with the last row's usage and the newer fields", () => {
@@ -75,5 +75,82 @@ describe("parseClaudeLines: calls", () => {
       c.cache_write_1h_tokens, c.reasoning_tokens, c.context_tokens])).toEqual([
       ["frac", 0, 10, 0, 0, 0, 0, 0], ["split", 0, 20, 30, 40, 40, 20, 70], ["big", 1, 1, Number.MAX_SAFE_INTEGER, 10, null, 0, null]]);
     expect(out.state.skipped).toEqual({ malformed: 1 });
+  });
+});
+
+describe("parseClaudeLines: steps", () => {
+  it("pairs tool_use with tool_result and records where each duration came from", () => {
+    const out = parseClaudeLines(lines(
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_bash", "Bash", { command: "x", description: "d" }) }),
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_web", "WebSearch", { query: "q" }) }),
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_agent", "Agent", { description: "d", subagent_type: "Explore", prompt: "p" }) }),
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_mcp", "mcp__claude_ai_Notion__notion-search", { query: "q" }) }),
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_skill", "Skill", { skill: "superpowers:brainstorming" }) }),
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_edit", "Edit", { file_path: "/repo/a.ts", old_string: "a", new_string: "b" }) }),
+      result({ id: "toolu_bash", at: T0 + 172 }),
+      blob("toolu_bash"),                                                              // untimestamped copy: must change nothing
+      result({ id: "toolu_web", at: T0 + 5465, tur: { durationSeconds: 5.276 } }),
+      result({ id: "toolu_agent", at: T0 + 56505, tur: { status: "completed", totalDurationMs: 56143, totalTokens: 113787,
+        usage: { input_tokens: 2, output_tokens: 7504, cache_read_input_tokens: 74366, cache_creation_input_tokens: 31915 } } }),
+      result({ id: "toolu_edit", at: T0 + 300, isError: true, content: "boom" }),
+    ), newClaudeState(), ctx());
+    const step = (id: string) => out.steps.find((s) => s.step_id === id)!;
+    expect(step("toolu_bash")).toMatchObject({ provider: "anthropic", session_id: SID, agent_id: SID, call_id: "m1", tool_name: "Bash",
+      mcp_server: null, skill: null, child_agent_id: null, outcome: "ok", exit_code: null, started_at: T0, ended_at: T0 + 172,
+      duration_ms: 172, duration_source: "timestamps", result_preview: "ok", result_bytes: 2, files_affected: null, origin: "live" });
+    expect(step("toolu_web")).toMatchObject({ duration_ms: 5276, duration_source: "native" });
+    expect(step("toolu_agent")).toMatchObject({ duration_ms: 56143, duration_source: "native", outcome: "ok", child_agent_id: `${SID}:sub:toolu_agent` });
+    expect(step("toolu_mcp")).toMatchObject({ tool_name: "mcp__claude_ai_Notion__notion-search", mcp_server: "claude_ai_Notion",
+      outcome: "running", ended_at: null, duration_ms: null, duration_source: null });
+    expect(step("toolu_skill")).toMatchObject({ tool_name: "Skill", skill: "superpowers:brainstorming" });
+    expect(step("toolu_edit")).toMatchObject({ outcome: "error", files_affected: '["/repo/a.ts"]', result_preview: "boom" });
+    expect(JSON.parse(step("toolu_web").source_ref!)).toEqual({ path: `-Users-me-myproj/${SID}.jsonl`, offset: 1000, line: 2 });
+    expect(out.calls).toHaveLength(1);                                                  // the Agent result's usage made no call
+    expect(out.calls[0]).toMatchObject({ input_tokens: 10, output_tokens: 5, cache_read_tokens: 0 });
+    expect(out.state.openSteps).toEqual(["toolu_mcp", "toolu_skill"]);
+  });
+
+  it("returns a result whose tool_use it has not seen as late, and opens no step for a dropped call", () => {
+    const a = parseClaudeLines(lines(asst({ mid: "m1", at: T0, block: toolUse("toolu_1", "Bash", { command: "x" }) })), newClaudeState(), ctx());
+    const b = parseClaudeLines(lines(result({ id: "toolu_1", at: T0 + 250, tur: { interrupted: true } })), a.state, ctx());
+    expect(b.steps).toEqual([]);
+    expect(b.late).toEqual([{ step_id: "toolu_1", ended_at: T0 + 250, outcome: "cancelled", native_duration_ms: null, result_preview: "ok", result_bytes: 2 }]);
+    expect(applyStepResult(a.steps[0], b.late[0], T0 + 300)).toMatchObject({ outcome: "cancelled", ended_at: T0 + 250,
+      duration_ms: 250, duration_source: "timestamps", result_preview: "ok", updated_at: T0 + 300 });
+    expect(b.state.openSteps).toEqual([]);
+    const c = parseClaudeLines(lines(asst({ mid: "dup", at: T0, block: toolUse("toolu_x", "Bash") }), result({ id: "toolu_x", at: T0 + 5 })),
+      newClaudeState(), ctx({ owns: () => false }));
+    expect([c.calls, c.steps, c.state.openSteps]).toEqual([[], [], []]);
+    expect(c.late.map((r) => r.step_id)).toEqual(["toolu_x"]);                          // the caller checks who owns the stored step (Task 8)
+    expect(mcpServerOf("mcp__plugin_brand-voice_figma__authenticate")).toBe("plugin_brand-voice_figma");
+    expect(mcpServerOf("Bash")).toBeNull();
+  });
+
+  it("keeps tool-reported time to one-result rows, withholds old previews and emits only wire-valid steps", () => {
+    const iso = (ms: number) => new Date(ms).toISOString();
+    const twoResults = JSON.stringify({ type: "user", uuid: "00000000-0000-4000-8000-0000000000aa", sessionId: SID, timestamp: iso(T0 + 400),
+      toolUseResult: { durationSeconds: 9 }, message: { role: "user", content: [
+        { type: "tool_result", tool_use_id: "toolu_nb", content: [{ type: "text", text: "done" }] },
+        { type: "tool_result", tool_use_id: "toolu_task", content: "bare", is_error: true }] } });
+    const out = parseClaudeLines(lines(
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_nb", "NotebookEdit", { notebook_path: "/n.ipynb", path: "/d/token=abc", file_path: 7 }) }),
+      asst({ mid: "m1", at: T0, block: toolUse("toolu_task", "Task", { prompt: "p" }) }),
+      asst({ mid: "m1", at: T0 + 1, block: toolUse("toolu_late", "Skill", { skill: 3 }) }),
+      asst({ mid: "m1", at: T0 + 1, block: { type: "tool_use", id: "", name: "Bash", input: {} } }),      // no id: no step
+      asst({ mid: "m1", at: T0 + 1, block: toolUse("toolu_nb", "NotebookEdit", { notebook_path: "/again" }) }),  // repeated row: first one stands
+      twoResults,
+      result({ id: "toolu_late", at: T0 - 50, tur: "Error: bare string" }),           // result stamped before its tool_use
+    ), newClaudeState(), ctx({ cutoverAt: T0 + 1, previewSince: T0 + 1 }));
+    expect(out.steps.map((s) => [s.step_id, s.outcome, s.duration_ms, s.duration_source, s.origin, s.input_preview, s.result_preview])).toEqual([
+      ["toolu_nb", "ok", 400, "timestamps", "backfill", null, null], ["toolu_task", "error", 400, "timestamps", "backfill", null, null],
+      ["toolu_late", "ok", null, null, "live", '{"skill":3}', "ok"]]);
+    const step = (id: string) => out.steps.find((s) => s.step_id === id)!;
+    expect(step("toolu_nb")).toMatchObject({ files_affected: '["/n.ipynb","/d/[REDACTED]"]', input_bytes: 64, result_bytes: 31 });
+    expect(step("toolu_task")).toMatchObject({ child_agent_id: `${SID}:sub:toolu_task`, skill: null, mcp_server: null });
+    expect(step("toolu_late")).toMatchObject({ skill: null, ended_at: T0 - 50, child_agent_id: null });
+    expect(out.steps.map((s) => validateSyncRow(s.origin === "backfill" ? "tool_steps_backfill" : "tool_steps", s))).toEqual([null, null, null]);
+    expect([out.state.openSteps, out.late, out.state.skipped.malformed]).toEqual([[], [], 1]);
+    expect(applyStepResult(step("toolu_late"), { step_id: "toolu_late", ended_at: null, outcome: "unknown", native_duration_ms: null,
+      result_preview: null, result_bytes: null }, T0 + 9)).toMatchObject({ outcome: "unknown", ended_at: T0 - 50, updated_at: T0 + 9 });
   });
 });
