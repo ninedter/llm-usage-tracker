@@ -7,7 +7,7 @@ import { readInvocations } from "./antigravity-invocations";
 import { invocationTiming } from "@/lib/usage/antigravity";
 import { CLAUDE_OAUTH_EXPIRED_MESSAGE, UpstreamAuthError } from "./errors";
 import { claudeUsageCache, openaiUsageCache } from "./usage-cache";
-import type { AntigravityUsageData, ClaudeUsageData, GrokUsageData, OpenAIUsageData } from "@/types";
+import type { AntigravityUsageData, ClaudeUsageData, GrokUsageData, OpenAIUsageData, QuotaObservation, QuotaSampleRow } from "@/types";
 import { selectGrokUsage, selectAntigravityUsage } from "@/lib/sync/remote-usage";
 
 export type UsageErrorCode = "MISSING_CREDENTIALS" | "MISSING_SOURCE" | "AUTH_EXPIRED" | "FETCH_ERROR";
@@ -43,7 +43,7 @@ function savedClaudeSession(): ClaudeSessionCreds | null {
   return { sessionKey: claude.sessionKey, organizationId: claude.organizationId };
 }
 
-export async function getClaudeUsage(
+async function readClaudeUsage(
   opts: UsageOpts = {}
 ): Promise<UsageResult<ClaudeUsageData>> {
   try {
@@ -61,20 +61,13 @@ export async function getClaudeUsage(
     const data = await claudeUsageCache.get("claude", () =>
       new ClaudeClient(session).fetchUsage()
     );
-    // Presentation override for Ultra accounts whose usage endpoint still
-    // returns session metrics. Keep those metrics available to API consumers.
-    return {
-      ok: true,
-      data: process.env.CLAUDE_USAGE_WINDOW === "weekly"
-        ? { ...data, hideSessionWindow: true }
-        : data,
-    };
+    return { ok: true, data };
   } catch (error) {
     return toFailure(error, "Failed to fetch Claude usage");
   }
 }
 
-export async function getOpenAIUsage(
+async function readOpenAIUsage(
   opts: UsageOpts = {}
 ): Promise<UsageResult<OpenAIUsageData>> {
   try {
@@ -88,6 +81,34 @@ export async function getOpenAIUsage(
   } catch (error) {
     return toFailure(error, "Failed to fetch OpenAI usage");
   }
+}
+
+function dashboardData<T extends { quotaObservation?: QuotaObservation }>(data: T) {
+  const copy = { ...data };
+  delete copy.quotaObservation;
+  return copy;
+}
+
+export async function getClaudeUsage(opts: UsageOpts = {}): Promise<UsageResult<ClaudeUsageData>> {
+  const result = await readClaudeUsage(opts);
+  if (!result.ok) return result;
+  const data = dashboardData(result.data);
+  if (process.env.CLAUDE_USAGE_WINDOW === "weekly") data.hideSessionWindow = true;
+  return { ok: true, data };
+}
+
+export async function getOpenAIUsage(opts: UsageOpts = {}): Promise<UsageResult<OpenAIUsageData>> {
+  const result = await readOpenAIUsage(opts);
+  return result.ok ? { ok: true, data: dashboardData(result.data) } : result;
+}
+
+export async function getPolledWindows(provider: "anthropic" | "openai"): Promise<QuotaSampleRow[]> {
+  const readUsage = provider === "anthropic" ? readClaudeUsage : readOpenAIUsage;
+  const result = await readUsage({ fresh: true });
+  const observation = result.ok ? result.data.quotaObservation : undefined;
+  if (!observation) return [];
+  const { account_key, observed_at, windows } = observation;
+  return windows.map(window => ({ ...window, provider, account_key, observed_at, source: "poll", thread_id: null }));
 }
 
 export async function getGrokUsage(): Promise<UsageResult<GrokUsageData>> {

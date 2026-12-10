@@ -3,6 +3,7 @@ import type {
   OpenAIRateWindow,
   OpenAIResetCredit,
   OpenAIUsageData,
+  QuotaObservation,
 } from "@/types";
 import { getUsageLevel } from "../constants";
 
@@ -83,12 +84,12 @@ function parseWindow(
 ): OpenAIRateWindow | null {
   if (!win || win.used_percent == null) return null;
   const pct = win.used_percent;
+  const reset = typeof win.reset_at === "number" ? new Date(win.reset_at * 1000) : null;
   return {
     label: label ?? windowLabel(win.limit_window_seconds),
     windowSeconds: win.limit_window_seconds ?? 0,
     percentage: pct,
-    resetTime:
-      win.reset_at != null ? new Date(win.reset_at * 1000).toISOString() : null,
+    resetTime: reset && Number.isFinite(reset.getTime()) ? reset.toISOString() : null,
     level: getUsageLevel(pct),
   };
 }
@@ -113,9 +114,28 @@ function reachedTypeString(raw: WhamUsageResponse["rate_limit_reached_type"]): s
   return "";
 }
 
+export function openAIQuotaObservation(
+  windows: OpenAIRateWindow[], accountId: string | undefined, observedAt: number
+): QuotaObservation {
+  const observed: QuotaObservation["windows"] = [];
+  for (const { windowSeconds, percentage, resetTime } of windows) {
+    const minutes = windowSeconds / 60;
+    if (typeof windowSeconds !== "number" || !Number.isSafeInteger(minutes) || minutes <= 0) continue;
+    if (!Number.isFinite(percentage) || percentage < 0 || percentage > 100) continue;
+    const resetMs = resetTime === null ? NaN : Date.parse(resetTime);
+    observed.push({
+      window_key: `codex:${minutes}m`,
+      used_percent: percentage,
+      resets_at: Number.isFinite(resetMs) ? resetMs : null,
+    });
+  }
+  return { account_key: accountId ?? "default", observed_at: observedAt, windows: observed };
+}
+
 export function parseOpenAIUsage(
   usage: WhamUsageResponse,
-  creditDetails: WhamResetCreditsResponse | null
+  creditDetails: WhamResetCreditsResponse | null,
+  observedAt = Date.now()
 ): OpenAIUsageData {
   const windows: OpenAIRateWindow[] = [];
   const primary = parseWindow(usage.rate_limit?.primary_window);
@@ -168,6 +188,6 @@ export function parseOpenAIUsage(
     creditsDepleted:
       reachedTypeString(usage.rate_limit_reached_type).endsWith("credits_depleted") ||
       usage.credits?.overage_limit_reached === true,
-    lastUpdated: new Date().toISOString(),
+    lastUpdated: new Date(observedAt).toISOString(),
   };
 }

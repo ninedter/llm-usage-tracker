@@ -208,7 +208,8 @@ export class ClaudeClient {
       ? this.fetchExtras(this.session)
       : Promise.resolve({ prepaid: null, spendLimit: null });
 
-    const usage = await this.fetchUsageBody(oauthToken);
+    const { usage, requestAccount } = await this.fetchUsageBody(oauthToken);
+    const observedAt = Date.now();
     // OAuth can omit either credit bucket. Fill both from one best-effort web
     // request without replacing the OAuth quota windows.
     if (oauthToken && this.session &&
@@ -222,22 +223,21 @@ export class ClaudeClient {
       }
     }
     const extras = await extrasPromise;
-    return parseClaudeUsage(usage, extras);
+    return parseClaudeUsage(usage, extras, requestAccount ?? "default", observedAt);
   }
 
-  private async fetchUsageBody(oauthToken: string | null): Promise<ClaudeUsageResponse> {
-    if (!oauthToken) return this.fetchSessionUsage(this.session!);
-
-    try {
-      return await ClaudeClient.fetchOAuthUsage(oauthToken);
-    } catch (err) {
-      // Only a rejected credential makes the token suspect. Don't invalidate
-      // outright — that would re-spawn the Keychain probe on every poll while
-      // auth stays broken; shorten its life so the next probe is within a minute.
-      if (err instanceof UpstreamAuthError) ClaudeClient.markTokenSuspect();
-      if (!this.session) throw err;
-      return this.fetchSessionUsage(this.session);
+  private async fetchUsageBody(oauthToken: string | null) {
+    if (oauthToken) {
+      try {
+        return { usage: await ClaudeClient.fetchOAuthUsage(oauthToken), requestAccount: null };
+      } catch (err) {
+        // Keep a rejected token only briefly so polling doesn't repeatedly probe Keychain.
+        if (err instanceof UpstreamAuthError) ClaudeClient.markTokenSuspect();
+        if (!this.session) throw err;
+      }
     }
+    const session = this.session!;
+    return { usage: await this.fetchSessionUsage(session), requestAccount: session.organizationId };
   }
 
   private async fetchSessionUsage(session: ClaudeSessionCreds): Promise<ClaudeUsageResponse> {

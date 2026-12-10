@@ -55,7 +55,15 @@ export interface ClaudeExtraUsage {
 
 // --- Provider-specific Usage ---
 
+export interface QuotaObservation {
+  account_key: string;
+  observed_at: number;
+  windows: Pick<QuotaSampleRow, "window_key" | "used_percent" | "resets_at">[];
+}
+
 export interface ClaudeUsageData {
+  /** Internal receipt, stripped by the usage service. */
+  quotaObservation?: QuotaObservation;
   session: UsageWindow | null; // null when no active session window is reported
   hideSessionWindow?: boolean; // display preference; upstream session metrics are retained
   weekly: UsageWindow;
@@ -107,6 +115,8 @@ export interface OpenAICredits {
 }
 
 export interface OpenAIUsageData {
+  /** Internal receipt, stripped by the usage service. */
+  quotaObservation?: QuotaObservation;
   planType: string;
   windows: OpenAIRateWindow[];
   featureLimits: OpenAIRateWindow[];

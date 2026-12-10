@@ -3,6 +3,7 @@ import { homedir } from "os";
 import { join } from "path";
 import type { OpenAIUsageData } from "@/types";
 import {
+  openAIQuotaObservation,
   parseOpenAIUsage,
   type WhamResetCreditsResponse,
   type WhamUsageResponse,
@@ -42,14 +43,17 @@ export class OpenAIClient {
   async fetchUsage(): Promise<OpenAIUsageData> {
     // Reset-credit details are best-effort — the card still renders if only
     // the usage endpoint succeeds
-    const [usage, resetCredits] = await Promise.all([
-      this.getJson<WhamUsageResponse>("https://chatgpt.com/backend-api/wham/usage"),
+    const [{ usage, observedAt }, resetCredits] = await Promise.all([
+      this.getJson<WhamUsageResponse>("https://chatgpt.com/backend-api/wham/usage")
+        .then(usage => ({ usage, observedAt: Date.now() })),
       this.getJson<WhamResetCreditsResponse>(
         "https://chatgpt.com/backend-api/wham/rate-limit-reset-credits"
       ).catch(() => null),
     ]);
 
-    return parseOpenAIUsage(usage, resetCredits);
+    const data = parseOpenAIUsage(usage, resetCredits, observedAt);
+    data.quotaObservation = openAIQuotaObservation(data.windows, this.accountId, observedAt);
+    return data;
   }
 
   private async getJson<T>(url: string): Promise<T> {

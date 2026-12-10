@@ -1,4 +1,4 @@
-import type { ClaudeCloudCredits, ClaudeExtraUsage, ClaudeUsageData, MoneyAmount, ResetCredit } from "@/types";
+import type { ClaudeCloudCredits, ClaudeExtraUsage, ClaudeUsageData, MoneyAmount, QuotaObservation, ResetCredit } from "@/types";
 import { getUsageLevel } from "../constants";
 
 // Pure parsing for Claude usage payloads, kept free of fetch/Keychain so the
@@ -53,6 +53,8 @@ export interface ClaudeSpendLimitRaw {
 }
 
 export interface ClaudeUsageResponse {
+  organization_id?: string | null;
+  account_id?: string | null;
   cedar_ember?: ClaudeCedarEmberRaw | null;
   // Observed cloud-session promotional credit bucket. Amounts are DOLLARS,
   // unlike the cents returned by the prepaid and extra-usage endpoints.
@@ -220,7 +222,9 @@ export function parsePrepaid(raw: ClaudePrepaidRaw | null | undefined): MoneyAmo
 
 export function parseClaudeUsage(
   usage: ClaudeUsageResponse,
-  extras?: { prepaid?: ClaudePrepaidRaw | null; spendLimit?: ClaudeSpendLimitRaw | null }
+  extras?: { prepaid?: ClaudePrepaidRaw | null; spendLimit?: ClaudeSpendLimitRaw | null },
+  requestAccount = "default",
+  observedAt = Date.now()
 ): ClaudeUsageData {
   const resets = parseResetCredits(usage.cedar_ember, { limits: usage.limits, fiveHour: usage.five_hour });
   // New format: five_hour.utilization (0-100), seven_day.utilization (0-100)
@@ -236,6 +240,21 @@ export function parseClaudeUsage(
   const weeklyPct =
     sevenDayUtil != null ? sevenDayUtil : (usage.weekly_usage_percent ?? 0) * 100;
 
+  const windows: QuotaObservation["windows"] = [];
+  function observe(key: string, percent: number | null | undefined, reset?: string | null) {
+    if (typeof percent !== "number" || !Number.isFinite(percent) || percent < 0 || percent > 100) return;
+    const resetMs = typeof reset === "string" ? Date.parse(reset) : NaN;
+    windows.push({ window_key: key, used_percent: percent, resets_at: Number.isFinite(resetMs) ? resetMs : null });
+  }
+
+  // A present five_hour bucket takes precedence even if it has no measurement.
+  const observedSession = usage.five_hour === undefined && typeof usage.session_usage_percent === "number"
+    ? usage.session_usage_percent * 100 : fiveHourUtil;
+  if ((observedSession ?? 0) > 0 || fiveHourReset != null) {
+    observe("claude:5h", observedSession, fiveHourReset);
+  }
+  observe("claude:7d", sevenDayUtil, sevenDayReset);
+
   // Per-model breakdown from scoped limits entries (e.g. Fable, Opus).
   // The scoped percent shares the weekly window, so it renders alongside
   // the 7-day bar the same way the old seven_day_* buckets did.
@@ -244,6 +263,8 @@ export function parseClaudeUsage(
   for (const limit of usage.limits ?? []) {
     const modelName = limit.scope?.model?.display_name;
     if (modelName && limit.percent != null) {
+      const family = modelName.trim().toLowerCase().replace(/\s+/g, "-");
+      if (family) observe(`claude:7d:${family}`, limit.percent, limit.resets_at ?? sevenDayReset);
       modelBreakdown.push({
         modelId: modelName.toLowerCase(),
         modelName,
@@ -260,6 +281,7 @@ export function parseClaudeUsage(
   if (modelBreakdown.length === 0) {
     if (usage.seven_day_opus?.utilization != null) {
       const opusUtil = usage.seven_day_opus.utilization;
+      observe("claude:7d:opus", opusUtil, usage.seven_day_opus.resets_at ?? sevenDayReset);
       modelBreakdown.push({
         modelId: "opus",
         modelName: "Opus",
@@ -273,6 +295,7 @@ export function parseClaudeUsage(
 
     if (usage.seven_day_sonnet?.utilization != null) {
       const sonnetUtil = usage.seven_day_sonnet.utilization;
+      observe("claude:7d:sonnet", sonnetUtil, usage.seven_day_sonnet.resets_at ?? sevenDayReset);
       modelBreakdown.push({
         modelId: "sonnet",
         modelName: "Sonnet",
@@ -285,6 +308,9 @@ export function parseClaudeUsage(
     }
   }
 
+  const accountKey = [usage.organization_id, usage.account_id].find(
+    id => typeof id === "string" && id.trim().length > 0
+  ) ?? requestAccount;
   return {
     // Verified Ultra accounts can still receive a zeroed five_hour placeholder.
     // No reset and no usage is not evidence of a live five-hour window. This
@@ -308,6 +334,11 @@ export function parseClaudeUsage(
     prepaidBalance: parsePrepaid(extras?.prepaid),
     cloudCredits: parseCloudCredits(usage.iguana_necktie),
     ...resets,
-    lastUpdated: new Date().toISOString(),
+    lastUpdated: new Date(observedAt).toISOString(),
+    quotaObservation: {
+      account_key: accountKey,
+      observed_at: observedAt,
+      windows,
+    },
   };
 }
