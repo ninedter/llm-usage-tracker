@@ -14,7 +14,8 @@ const actualOpenSync = (await vi.importActual<typeof import("node:fs")>("node:fs
 
 const dataDir = mkdtempSync(join(tmpdir(), "claude-ingest-db-"));
 process.env.LLM_DATA_DIR = dataDir;
-const { getDb } = await import("@/lib/db");
+const db = await import("@/lib/db");
+const { getDb } = db;
 const store = await import("@/lib/telemetry/store");
 const { clearExpiredPreviews } = await import("@/lib/telemetry/retention");
 const { readOutboxPage } = await import("@/lib/sync/outbox");
@@ -46,6 +47,25 @@ const ingest = (path: string, over: Partial<IngestOptions> = {}) =>
   ingestClaudeFile(path, { projectsDir: root, cutoverAt: 0, now: T0 + 60_000, ...over });
 const state = (path: string) => JSON.parse(store.getFileIngest("anthropic", path)!.state!);
 const callIds = (sid = SID) => store.listSessionCalls(sid).map((c) => c.call_id);
+const agentRow = (id: string) => getDb().prepare(
+  "SELECT parent_agent_id, type, subagent_type, status, description, launch_method, link_quality, link_parent_session_id, link_parent_agent_id, transcript_agent_id, model, started_at, ended_at FROM agents WHERE machine_id = 'local' AND id = ?",
+).get(id);
+
+function hookRows(...toolUseIds: string[]): void {
+  db.createSession({ id: SID, status: "active", project: "hook-proj", cwd: "/hook", entrypoint: "cli", started_at: T0, ended_at: null, metadata: null }, "anthropic");
+  db.createAgent({
+    id: SID, session_id: SID, parent_agent_id: null, type: "main", subagent_type: null, description: "hook main",
+    status: "working", current_tool: null, started_at: T0, ended_at: null, metadata: null,
+  }, "local");
+  for (const id of toolUseIds) {
+    const subId = `${SID}:sub:${id}`;
+    db.createAgent({
+      id: subId, session_id: SID, parent_agent_id: SID, type: "subagent", subagent_type: null, description: "hook sub",
+      status: "working", current_tool: null, started_at: T0, ended_at: null, metadata: null,
+    }, "local");
+    store.setAgentLink(subId, { launch_method: "agent_tool", link_quality: "exact", link_parent_session_id: SID, link_parent_agent_id: null });
+  }
+}
 
 beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
@@ -287,4 +307,99 @@ it("lets a late real result replace an unknown close, and never the reverse", ()
   ingest(main);
   expect(store.listSessionSteps(SID)).toEqual([expect.objectContaining(real)]);
   expect(state(main).skipped.orphan_result).toBeUndefined();
+});
+
+it("creates the session and agents for a transcript-only subagent, then widens their dates as earlier and later rows arrive", () => {
+  write(a1, prompt({ at: T0 + 400, sub: "a1" }), asst({ mid: "s1", at: T0 + 500, sub: "a1", model: "claude-sonnet-5", u: usage(200, 20) }));
+  ingest(a1);                                                                       // child first: the parent file is not read yet
+  expect(db.getSession(SID, "local")).toMatchObject({ provider: "anthropic", status: "completed", project: "myproj", cwd: "/Users/me/myproj",
+    started_at: T0 + 400, ended_at: T0 + 500 });
+  expect(agentRow(SID)).toMatchObject({ parent_agent_id: null, type: "main", status: "completed", launch_method: null });
+  expect(agentRow(`${SID}:sub:toolu_A`)).toEqual({ parent_agent_id: SID, type: "subagent", subagent_type: "Explore", status: "completed", description: "d",
+    launch_method: "agent_tool", link_quality: "exact", link_parent_session_id: SID, link_parent_agent_id: SID, transcript_agent_id: "a1",
+    model: "claude-sonnet-5", started_at: T0 + 400, ended_at: T0 + 500 });
+  expect(store.listSessionCalls(SID)[0].agent_id).toBe(`${SID}:sub:toolu_A`);
+  write(main, prompt({ at: T0, uuid: "u-1" }));                                     // the parent's first tail holds only the prompt
+  ingest(main);
+  appendFileSync(main, asst({ mid: "p1", at: T0 + 100 }) + "\n"); ingest(main);
+  expect(db.getSession(SID, "local")).toMatchObject({ started_at: T0, ended_at: T0 + 500 });
+  expect(agentRow(SID)).toMatchObject({ started_at: T0 });
+  appendFileSync(main, asst({ mid: "p2", at: T0 + 9000 }) + "\n"); ingest(main);
+  expect(db.getSession(SID, "local")!.ended_at).toBe(T0 + 9000);
+});
+
+it("fills link columns on hook-created rows without touching their lifecycle", () => {
+  hookRows("toolu_A");
+  write(a1, asst({ mid: "s1", at: T0 - 500, sub: "a1" }));
+  ingest(a1);
+  expect(db.getSession(SID, "local")).toMatchObject({ status: "active", project: "hook-proj", started_at: T0, ended_at: null });
+  expect(agentRow(`${SID}:sub:toolu_A`)).toMatchObject({ status: "working", description: "hook sub", started_at: T0, ended_at: null,
+    link_quality: "exact", link_parent_agent_id: SID, transcript_agent_id: "a1" });
+});
+
+it("moves a nested subagent under its real parent from either piece of evidence", () => {
+  hookRows("toolu_A", "toolu_B");                                                   // the hook could not tell who launched toolu_B
+  write(a1, asst({ mid: "s1", at: T0, sub: "a1", block: toolUse("toolu_B", "Agent", { description: "d", subagent_type: "general-purpose", prompt: "p" }) }));
+  ingest(a1);                                                                       // evidence 1: the parent's own Agent step
+  const nested = { parent_agent_id: `${SID}:sub:toolu_A`, link_parent_agent_id: `${SID}:sub:toolu_A`, link_quality: "exact", status: "working" };
+  expect(agentRow(`${SID}:sub:toolu_B`)).toMatchObject(nested);
+  write(b2, asst({ mid: "b1", at: T0 + 10, sub: "b2" })); ingest(b2);               // evidence 2: the child's meta parentAgentId
+  expect(agentRow(`${SID}:sub:toolu_B`)).toMatchObject({ ...nested, transcript_agent_id: "b2" });
+  db.getDb().exec("DELETE FROM model_calls; DELETE FROM tool_steps; DELETE FROM turns; DELETE FROM file_ingest; DELETE FROM agents; DELETE FROM sessions");
+  ingest(b2);                                                                       // transcript first, no hook rows at all
+  expect(agentRow(`${SID}:sub:toolu_B`)).toMatchObject({ parent_agent_id: `${SID}:sub:toolu_A`, link_parent_agent_id: `${SID}:sub:toolu_A`, status: "completed" });
+  expect(agentRow(`${SID}:sub:toolu_A`)).toMatchObject({ parent_agent_id: SID, transcript_agent_id: "a1", launch_method: "agent_tool" });
+});
+
+it("claims no Agent launch for a subagent that has no launching tool_use id", () => {
+  write(w3, asst({ mid: "w1", at: T0, sub: "w3" })); write(n4, asst({ mid: "n1", at: T0 + 1, sub: "n4" }));
+  ingest(w3); ingest(n4);
+  expect(agentRow(`${SID}:sub:agent-w3`)).toMatchObject({ parent_agent_id: SID, subagent_type: "workflow-subagent", launch_method: null, link_quality: null,
+    link_parent_agent_id: null, transcript_agent_id: "w3" });
+  expect(agentRow(`${SID}:sub:agent-n4`)).toMatchObject({ parent_agent_id: SID, launch_method: null, transcript_agent_id: "n4" });
+});
+
+// Ruling T5-c2: a subagent's agent id is pinned at first read; a late meta file only adds link/fields.
+it("keeps a subagent's pinned id when its meta file appears after the grace window", () => {
+  const late = join(sub, "agent-z8.jsonl");
+  write(late, asst({ mid: "z1", at: T0, sub: "z8", model: "claude-haiku-4" }));     // touched at T0: past META_GRACE_MS
+  ingest(late);
+  expect(agentRow(`${SID}:sub:agent-z8`)).toMatchObject({ parent_agent_id: SID, launch_method: null, link_quality: null,
+    transcript_agent_id: "z8", model: "claude-haiku-4" });
+  expect(store.listSessionCalls(SID)[0].agent_id).toBe(`${SID}:sub:agent-z8`);
+  // Meta file arrives late, naming both a toolUseId and a parent subagent: the pinned id stays, only the link updates.
+  writeFileSync(late.replace(".jsonl", ".meta.json"), JSON.stringify({ agentType: "Explore", toolUseId: "toolu_Z8", parentAgentId: "a1", description: "late" }));
+  expect(ingest(late)).toMatchObject({ status: "ok", progressed: true });
+  expect(agentRow(`${SID}:sub:agent-z8`)).toMatchObject({ parent_agent_id: `${SID}:sub:toolu_A`, launch_method: "agent_tool",
+    link_quality: "exact", link_parent_session_id: SID, link_parent_agent_id: `${SID}:sub:toolu_A`, transcript_agent_id: "z8" });
+  expect(agentRow(`${SID}:sub:toolu_Z8`)).toBeUndefined();
+  expect(ingest(late)).toMatchObject({ status: "unchanged", bytesRead: 0, progressed: false });
+  appendFileSync(late, asst({ mid: "z2", at: T0 + 20, sub: "z8", model: "claude-sonnet-5" }) + "\n");
+  ingest(late);
+  expect(store.listSessionCalls(SID).map((c) => [c.call_id, c.agent_id])).toEqual([["z1", `${SID}:sub:agent-z8`], ["z2", `${SID}:sub:agent-z8`]]);
+  expect(agentRow(`${SID}:sub:agent-z8`)).toMatchObject({ model: "claude-sonnet-5", ended_at: T0 + 20 });
+  expect(agentRow(`${SID}:sub:toolu_Z8`)).toBeUndefined();
+});
+
+// Ruling F4: provisional tail-only pass takes bounds/cwd/entrypoint from tail state, defaulting project to unknown-project.
+it("creates a provisional session from tail state with unknown-project fallback and updates agent model", () => {
+  const noCwd = (mid: string, at: number, model: string) => asst({ mid, at, model, extra: { cwd: null, entrypoint: null } });
+  const hist = Array.from({ length: 12 }, (_, i) => noCwd(`h${i}`, T0 + i, "claude-haiku-4"));
+  write(main, ...hist, noCwd("new", T0 + 100, "claude-sonnet-5"));
+  ingest(main, { maxBytes: 0, tailBytes: 600 });
+  expect(db.getSession(SID, "local")).toMatchObject({ status: "completed", project: "unknown-project", cwd: "", entrypoint: "cli",
+    started_at: T0 + 100, ended_at: T0 + 100 });
+  expect(agentRow(SID)).toMatchObject({ description: "unknown-project (Terminal)", model: "claude-sonnet-5", started_at: T0 + 100, ended_at: T0 + 100 });
+  let r; do { r = ingest(main, { maxBytes: 1500 }); } while (r.remaining > 0);
+  expect(db.getSession(SID, "local")).toMatchObject({ started_at: T0, ended_at: T0 + 100 });
+  expect(agentRow(SID)).toMatchObject({ started_at: T0, ended_at: T0 + 100, model: "claude-sonnet-5" });
+  const seqBefore = getDb().prepare("SELECT sync_seq FROM sessions WHERE machine_id = 'local' AND id = ?").get(SID) as { sync_seq: number };
+  appendFileSync(main, noCwd("next", T0 + 100, "claude-opus-5") + "\n");            // same bounds, newer model
+  ingest(main);
+  const seqAfter = getDb().prepare("SELECT sync_seq FROM sessions WHERE machine_id = 'local' AND id = ?").get(SID) as { sync_seq: number };
+  expect(seqAfter.sync_seq).toBe(seqBefore.sync_seq);                               // bounds already held: session row untouched
+  expect(agentRow(SID)).toMatchObject({ model: "claude-opus-5" });
+  const outbox = readOutboxPage(10, ["sessions", "agents"]).batch;
+  for (const row of outbox.sessions ?? []) expect(validateSyncRow("sessions", row)).toBeNull();
+  for (const row of outbox.agents ?? []) expect(validateSyncRow("agents", row)).toBeNull();
 });

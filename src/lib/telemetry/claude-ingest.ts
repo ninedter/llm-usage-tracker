@@ -1,15 +1,17 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, openSync, readdirSync, readFileSync, readSync, statSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import type Database from "better-sqlite3";
-import { getDb } from "@/lib/db";
+import { createAgent, createSession, getAgent, getDb, getSession } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import {
   applyStepResult, newClaudeState, parseClaudeLines,
   type ClaudeFileCtx, type ClaudeFileState, type ParseOutput, type RawLine,
 } from "@/lib/telemetry/claude-calls";
 import { maskSecrets, toPreview } from "@/lib/telemetry/redact";
-import { getFileIngest, upsertFileIngest, upsertModelCall, upsertToolStep, upsertTurn } from "@/lib/telemetry/store";
+import {
+  getFileIngest, setAgentFields, setAgentLink, upsertFileIngest, upsertModelCall, upsertToolStep, upsertTurn,
+} from "@/lib/telemetry/store";
 import type { FileIngestRow, ToolStepRow } from "@/types";
 
 // Same shapes as the session-file patterns in src/lib/providers/claude-watcher.ts.
@@ -303,11 +305,19 @@ function tailWindow(reader: TranscriptReader, from: number, bytes: number, maxLi
   }
 }
 
-function parseState(text: string | null): ClaudeFileState | null {
+interface IngestState extends ClaudeFileState {
+  agentId?: string | null;       // pinned at first read (ruling T5-c2); a late meta file never renames the agent
+  hasMeta?: boolean;             // whether a subagent's meta file was present on the last read
+  cwd?: string | null;           // first seen cwd, carried across chunks for session creation
+  entrypoint?: string | null;    // first seen entrypoint, carried across chunks for session creation
+  tail: { offset: number; state: IngestState } | null;
+}
+
+function parseState(text: string | null): IngestState | null {
   if (text === null) return null;
   try {
     const state: unknown = JSON.parse(text);
-    return state !== null && typeof state === "object" && (state as ClaudeFileState).v === 1 ? (state as ClaudeFileState) : null;
+    return state !== null && typeof state === "object" && (state as IngestState).v === 1 ? (state as IngestState) : null;
   } catch {
     return null;
   }
@@ -332,28 +342,67 @@ function keepResult(stored: ToolStepRow | undefined, next: ToolStepRow): ToolSte
   return kept;
 }
 
-const lookupStatements = new WeakMap<Database.Database, { call: Database.Statement; step: Database.Statement }>();
+const BACKFILL_META = JSON.stringify({ transcript_backfill: true });
+const BACKFILL_GUARD = "CASE WHEN json_valid(metadata) THEN json_type(metadata, '$.transcript_backfill') END = 'true'";
 
-function lookups(db: Database.Database) {
+interface Lookups {
+  call: Database.Statement;
+  step: Database.Statement;
+  setParent: Database.Statement;
+  widenSession: Database.Statement;
+  widenAgent: Database.Statement;
+  callBounds: Database.Statement;
+}
+
+const lookupStatements = new WeakMap<Database.Database, Lookups>();
+
+function lookups(db: Database.Database): Lookups {
   let found = lookupStatements.get(db);
   if (!found) {
     found = {
       call: db.prepare("SELECT turn_id, preview FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
       step: db.prepare("SELECT * FROM tool_steps WHERE machine_id = ? AND provider = 'anthropic' AND step_id = ?"),
+      setParent: db.prepare("UPDATE agents SET parent_agent_id = @parent WHERE machine_id = @machineId AND id = @id AND parent_agent_id IS NOT @parent"),
+      widenSession: db.prepare(`
+        UPDATE sessions SET
+          started_at = MIN(started_at, @first),
+          ended_at = CASE WHEN ended_at IS NULL OR ended_at < @last THEN @last ELSE ended_at END,
+          updated_at = @now
+        WHERE machine_id = @machineId AND id = @id AND ${BACKFILL_GUARD}
+          AND (started_at > @first OR ended_at IS NULL OR ended_at < @last)
+      `),
+      widenAgent: db.prepare(`
+        UPDATE agents SET
+          started_at = MIN(started_at, @first),
+          ended_at = CASE WHEN ended_at IS NULL OR ended_at < @last THEN @last ELSE ended_at END
+        WHERE machine_id = @machineId AND id = @id AND ${BACKFILL_GUARD}
+          AND (started_at > @first OR ended_at IS NULL OR ended_at < @last)
+      `),
+      callBounds: db.prepare(`
+        SELECT MIN(COALESCE(started_at, ended_at)) AS first_ts, MAX(ended_at) AS last_ts
+        FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND session_id = ?
+      `),
     };
     lookupStatements.set(db, found);
   }
   return found;
 }
 
-interface Written { calls: number; steps: number; turns: number; changed: boolean }
+interface Written {
+  calls: number; steps: number; turns: number; changed: boolean;
+  stepChildren: Array<{ agentId: string; childAgentId: string }>;
+}
 
 /**
- * Hands one parse's rows to the store. A provisional row is written only while the
- * sequential read has not stored that id (no row, or one with turn_id NULL).
+ * Hands one parse's rows to the store, returning the model of the last call written (or null).
+ * A provisional row is written only while the sequential read has not stored that id (no row,
+ * or one with turn_id NULL).
  */
-function writeParsed(out: ParseOutput, provisional: boolean, target: ClaudeFileState, now: number, written: Written): void {
-  const look = lookups(getDb());
+function writeParsed(
+  out: ParseOutput, provisional: boolean, target: ClaudeFileState, now: number,
+  look: Lookups, written: Written,
+): string | null {
+  let lastModel: string | null = null;
   for (const call of out.calls) {
     const continued = out.continued.includes(call.call_id);
     const stored = provisional || continued
@@ -367,6 +416,7 @@ function writeParsed(out: ParseOutput, provisional: boolean, target: ClaudeFileS
       row = { ...call, preview: merged ? toPreview(merged).preview : null };
     }
     written.calls++;
+    lastModel = row.model;
     if (upsertModelCall(row)) written.changed = true;
   }
   const storedStep = (stepId: string) => look.step.get(LOCAL_MACHINE_ID, stepId) as ToolStepRow | undefined;
@@ -375,6 +425,7 @@ function writeParsed(out: ParseOutput, provisional: boolean, target: ClaudeFileS
     const stored = provisional || step.outcome === "running" || step.outcome === "unknown" ? storedStep(step.step_id) : undefined;
     if (provisional && stored && stored.turn_id !== null) continue;
     written.steps++;
+    if (step.child_agent_id) written.stepChildren.push({ agentId: step.agent_id, childAgentId: step.child_agent_id });
     if (upsertToolStep(keepResult(stored, step))) written.changed = true;
   }
   for (const late of out.late) {
@@ -382,12 +433,167 @@ function writeParsed(out: ParseOutput, provisional: boolean, target: ClaudeFileS
     if (!stored) { countSkip(target, "orphan_result"); continue; }
     if (provisional && stored.turn_id !== null) continue;
     written.steps++;
+    if (stored.child_agent_id) written.stepChildren.push({ agentId: stored.agent_id, childAgentId: stored.child_agent_id });
     if (upsertToolStep(keepResult(stored, applyStepResult(stored, late, now)))) written.changed = true;
   }
   for (const turn of out.turns) {
     written.turns++;
     if (upsertTurn(turn)) written.changed = true;
   }
+  return lastModel;
+}
+
+// ── Sessions, agents and links (Task 6) ──────────────────────────────────────
+
+function mainAgentDescription(project: string, entrypoint: string): string {
+  const projectName = project || "unknown-project";
+  const source = entrypoint === "claude-desktop" ? "Desktop" : entrypoint === "cli" ? "Terminal" : entrypoint || "Agent";
+  return `${projectName} (${source})`;
+}
+
+/** Outermost-first subagent ancestors of `ref`, read from sibling meta files before the write transaction. */
+function resolveAncestors(filePath: string, ref: ClaudeAgentRef, projectsDir: string): Array<{ file: string; ref: ClaudeAgentRef }> {
+  const ancestors: Array<{ file: string; ref: ClaudeAgentRef }> = [];
+  const seen = new Set<string>([filePath]);
+  let next = ref.parentFile;
+  while (next !== null && ancestors.length < MAX_PARENT_DEPTH && !seen.has(next)) {
+    seen.add(next);
+    const ancestor = resolveClaudeAgent(next, projectsDir);
+    if (!ancestor || !ancestor.sidechain) break;
+    ancestors.push({ file: next, ref: ancestor });
+    next = ancestor.parentFile;
+  }
+  return ancestors.reverse();
+}
+
+function pinnedAgentId(filePath: string): string | null {
+  const cursor = getFileIngest("anthropic", filePath);
+  const id = cursor ? parseState(cursor.state)?.agentId : null;
+  return typeof id === "string" && id.length > 0 ? id : null;
+}
+
+interface SubagentNode {
+  id: string;
+  parentId: string;
+  linked: boolean;
+  ref: ClaudeAgentRef;
+  isSelf: boolean;
+}
+
+function buildSubagentNodes(ref: ClaudeAgentRef, pinnedId: string, rawAncestors: Array<{ file: string; ref: ClaudeAgentRef }>): SubagentNode[] {
+  if (!ref.sidechain) return [];
+  const nodes: SubagentNode[] = [];
+  for (const item of rawAncestors) {
+    const id = pinnedAgentId(item.file) ?? item.ref.agentId;
+    const parentId = nodes.length === 0 ? ref.sessionId : nodes[nodes.length - 1].id;
+    // If a meta file changed mid-read and left the outermost ancestor dangling, fall back to the session.
+    const intact = nodes.length > 0 || item.ref.parentFile === null;
+    nodes.push({ id, parentId, linked: intact && item.ref.linked, ref: item.ref, isSelf: false });
+  }
+  const parentId = nodes.length > 0 ? nodes[nodes.length - 1].id : ref.sessionId;
+  const intact = ref.parentFile === null || nodes.length > 0;
+  nodes.push({ id: pinnedId, parentId, linked: intact && ref.linked, ref, isSelf: true });
+  return nodes;
+}
+
+function hasWritableRows(out: ParseOutput | null, provisional: boolean, look: Lookups, shadowed?: ParseOutput | null): boolean {
+  if (!out) return false;
+  if (!provisional) {
+    return out.calls.length > 0 || out.steps.length > 0 || out.turns.length > 0 ||
+      out.late.some((l) => look.step.get(LOCAL_MACHINE_ID, l.step_id) !== undefined);
+  }
+  const seqCalls = shadowed?.calls.length ? new Set(shadowed.calls.map((c) => c.call_id)) : null;
+  const seqSteps = shadowed?.steps.length ? new Set(shadowed.steps.map((s) => s.step_id)) : null;
+  for (const call of out.calls) {
+    if (seqCalls?.has(call.call_id)) continue;
+    const stored = look.call.get(LOCAL_MACHINE_ID, call.call_id) as { turn_id: string | null } | undefined;
+    if (!stored || stored.turn_id === null) return true;
+  }
+  for (const step of out.steps) {
+    if (seqSteps?.has(step.step_id)) continue;
+    const stored = look.step.get(LOCAL_MACHINE_ID, step.step_id) as ToolStepRow | undefined;
+    if (!stored || stored.turn_id === null) return true;
+  }
+  for (const late of out.late) {
+    if (seqSteps?.has(late.step_id)) continue;
+    const stored = look.step.get(LOCAL_MACHINE_ID, late.step_id) as ToolStepRow | undefined;
+    if (stored && stored.turn_id === null) return true;
+  }
+  return false;
+}
+
+function resolveBounds(
+  state: IngestState, provHasRows: boolean, sessionId: string,
+  incomingCalls: readonly { started_at: number | null; ended_at: number }[],
+  now: number, look: Lookups,
+): { firstTs: number; lastTs: number } {
+  let first: number | null = state.firstTs;
+  let last: number | null = state.lastTs;
+  const tail = state.tail?.state;
+  if (tail && (provHasRows || first === null)) {
+    if (tail.firstTs !== null) first = first === null ? tail.firstTs : Math.min(first, tail.firstTs);
+    if (tail.lastTs !== null) last = last === null ? tail.lastTs : Math.max(last, tail.lastTs);
+  }
+  if (first === null || last === null) {
+    // Ruling F4 fallback: first stored call time (or incoming call time), then now.
+    const stored = look.callBounds.get(LOCAL_MACHINE_ID, sessionId) as { first_ts: number | null; last_ts: number | null } | undefined;
+    let callFirst = stored?.first_ts ?? null;
+    let callLast = stored?.last_ts ?? null;
+    for (const c of incomingCalls) {
+      const start = c.started_at ?? c.ended_at;
+      callFirst = callFirst === null ? start : Math.min(callFirst, start);
+      callLast = callLast === null ? c.ended_at : Math.max(callLast, c.ended_at);
+    }
+    first ??= callFirst ?? now;
+    last ??= callLast ?? first;
+  }
+  return { firstTs: first, lastTs: Math.max(first, last) };
+}
+
+function linkSubagent(childId: string, sessionId: string, parentId: string, look: Lookups): boolean {
+  if (childId === parentId) return false;
+  let changed = setAgentLink(childId, {
+    launch_method: "agent_tool",
+    link_quality: "exact",
+    link_parent_session_id: sessionId,
+    link_parent_agent_id: parentId,
+  }, LOCAL_MACHINE_ID);
+  if (look.setParent.run({ parent: parentId, machineId: LOCAL_MACHINE_ID, id: childId }).changes > 0) changed = true;
+  return changed;
+}
+
+function ensureSubagentNodes(
+  nodes: readonly SubagentNode[], sessionId: string, firstTs: number, lastTs: number,
+  look: Lookups, written: Written,
+): boolean {
+  let selfExisted = true;
+  for (const node of nodes) {
+    const existed = Boolean(getAgent(node.id, LOCAL_MACHINE_ID));
+    if (node.isSelf) selfExisted = existed;
+    if (!existed) {
+      createAgent({
+        id: node.id,
+        session_id: sessionId,
+        parent_agent_id: node.parentId,
+        type: "subagent",
+        subagent_type: node.ref.agentType,
+        description: node.ref.description,
+        status: "completed",
+        current_tool: null,
+        started_at: firstTs,
+        ended_at: lastTs,
+        metadata: BACKFILL_META,
+      }, LOCAL_MACHINE_ID);
+      written.changed = true;
+    }
+    if (node.ref.transcriptAgentId !== null) {
+      if (setAgentFields(node.id, { transcript_agent_id: node.ref.transcriptAgentId }, LOCAL_MACHINE_ID)) {
+        written.changed = true;
+      }
+    }
+    if (node.linked && linkSubagent(node.id, sessionId, node.parentId, look)) written.changed = true;
+  }
+  return selfExisted;
 }
 
 /** Reads one transcript from its file_ingest cursor and stores what it finds. Never throws. */
@@ -420,13 +626,17 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
 
     // Unchanged (the inode is not compared, so a mount that renumbers inodes replays nothing).
     const prev = cursor ? parseState(cursor.state) : null;
+    const metaArrived = ref.sidechain && ref.hasMeta && prev !== null && prev.hasMeta === false;
     const liveStatus = (remaining: number): FileIngestRow["status"] =>
       remaining > 0 || now - mtime < LIVE_WINDOW_MS ? "active" : "done";
-    if (cursor && prev?.eof && cursor.file_size === size && cursor.mtime_ms === mtime) {
+    if (cursor && prev?.eof && cursor.file_size === size && cursor.mtime_ms === mtime && !metaArrived) {
       const status = liveStatus(0);
       if (cursor.status !== status) upsertFileIngest({ ...cursor, status, last_seen_at: now });
       return { ...idle, status: "unchanged" };
     }
+
+    // Pin the agent id at first read so a late meta file never splits a subagent across two ids (ruling T5-c2).
+    const pinnedId = typeof prev?.agentId === "string" && prev.agentId.length > 0 ? prev.agentId : ref.agentId;
 
     // Replay or append. Claude Code only appends; anything else read here starts again at byte 0.
     const headLength = (n: number) => Math.min(n, FINGERPRINT_BYTES);
@@ -437,13 +647,13 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
     const maxLine = opts.maxLineBytes ?? MAX_LINE_BYTES;
     const slice = opts.maxBytes ?? MAX_LINE_BYTES;
     const ctx: ClaudeFileCtx = {
-      sessionId: ref.sessionId, agentId: ref.agentId, sidechain: ref.sidechain,
+      sessionId: ref.sessionId, agentId: pinnedId, sidechain: ref.sidechain,
       relPath: relative(opts.projectsDir, filePath), cutoverAt: opts.cutoverAt, previewSince: now - PREVIEW_WINDOW_MS, now,
     };
 
     // Sequential read. `state` is always a new object: the stored cursor is never changed in place.
-    const begin = append ? prev : newClaudeState();
-    let state: ClaudeFileState = { ...begin, skipped: { ...begin.skipped } };
+    const begin: IngestState = append ? prev : (newClaudeState() as IngestState);
+    let state: IngestState = { ...begin, skipped: { ...begin.skipped } };
     let offset = startOffset;
     let sequential: ParseOutput | null = null;
     let remaining = size - offset;
@@ -452,11 +662,15 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
       state.skipLine = read.skipLine;
       countSkip(state, "oversize_line", read.oversize);
       sequential = parseClaudeLines(read.lines, state, ctx);
-      state = sequential.state;
+      state = sequential.state as IngestState;
+      state.cwd ??= sequential.info.cwd;
+      state.entrypoint ??= sequential.info.entrypoint;
       offset = read.end;
       remaining = read.atEnd ? 0 : size - offset;
       if (remaining === 0) state.seen = state.lastTs;     // ruling F1: every sequential read that reaches the end
     }
+    state.agentId = pinnedId;
+    state.hasMeta = ref.hasMeta;
     state.eof = remaining === 0;
     state.ino = ino;
     if (!(append && prev.head?.startsWith(`${headLength(size)}:`))) state.head = reader.fingerprint(0, headLength(size));
@@ -471,19 +685,123 @@ export function ingestClaudeFile(filePath: string, opts: IngestOptions): IngestR
         ? readLines(reader, state.tail.offset, tailBytes, maxLine, state.tail.state.skipLine)
         : tailWindow(reader, offset, tailBytes, maxLine, state.skipLine);
       if (read) {
-        const from = state.tail?.state ?? newClaudeState();
-        const input: ClaudeFileState = { ...from, skipLine: read.skipLine, skipped: { ...from.skipped } };
+        const from: IngestState = state.tail?.state ?? (newClaudeState() as IngestState);
+        const input: IngestState = { ...from, skipLine: read.skipLine, skipped: { ...from.skipped } };
         countSkip(input, "oversize_line", read.oversize);
         provisional = parseClaudeLines(read.lines, input, { ...ctx, provisional: true });
-        state.tail = { offset: read.end, state: provisional.state };
+        const tailState = provisional.state as IngestState;
+        tailState.cwd ??= provisional.info.cwd;
+        tailState.entrypoint ??= provisional.info.entrypoint;
+        state.tail = { offset: read.end, state: tailState };
       }
     }
 
-    // Write: rows and cursor in one transaction.
-    const written: Written = { calls: 0, steps: 0, turns: 0, changed: false };
-    getDb().transaction(() => {
-      if (sequential) writeParsed(sequential, false, state, now, written);
-      if (provisional && state.tail) writeParsed(provisional, true, state.tail.state, now, written);
+    // Read ancestor meta files before opening the write transaction.
+    const rawAncestors = ref.sidechain ? resolveAncestors(filePath, ref, opts.projectsDir) : [];
+
+    // Write: session/agents, rows, links and cursor in one transaction.
+    const written: Written = { calls: 0, steps: 0, turns: 0, changed: false, stepChildren: [] };
+    const db = getDb();
+    const look = lookups(db);
+    db.transaction(() => {
+      const seqHasRows = hasWritableRows(sequential, false, look);
+      const provHasRows = hasWritableRows(provisional, true, look, sequential);
+      const hasRows = seqHasRows || provHasRows;
+      const nodes = hasRows || metaArrived ? buildSubagentNodes(ref, pinnedId, rawAncestors) : [];
+      let thisAgentExisted = true;
+
+      if (hasRows) {
+        const incomingCalls = [...(sequential?.calls ?? []), ...(provHasRows ? (provisional?.calls ?? []) : [])];
+        const { firstTs, lastTs } = resolveBounds(state, provHasRows, ref.sessionId, incomingCalls, now, look);
+        const cwd = state.cwd ?? state.tail?.state.cwd ?? null;
+        const rawEntrypoint = state.entrypoint ?? state.tail?.state.entrypoint ?? null;
+        const project = (cwd ? basename(cwd) : "") || "unknown-project";
+        const entrypoint = rawEntrypoint ?? "cli";
+
+        // Session.
+        const existingSession = getSession(ref.sessionId, LOCAL_MACHINE_ID);
+        if (!existingSession) {
+          createSession({
+            id: ref.sessionId,
+            status: "completed",
+            project,
+            cwd: cwd ?? "",
+            entrypoint,
+            started_at: firstTs,
+            ended_at: lastTs,
+            metadata: BACKFILL_META,
+          }, "anthropic");
+          written.changed = true;
+        }
+
+        // Main agent, then outermost ancestors first, then this file's agent.
+        const mainExisted = Boolean(getAgent(ref.sessionId, LOCAL_MACHINE_ID));
+        if (!ref.sidechain) thisAgentExisted = mainExisted;
+        if (!mainExisted) {
+          createAgent({
+            id: ref.sessionId,
+            session_id: ref.sessionId,
+            parent_agent_id: null,
+            type: "main",
+            subagent_type: null,
+            description: mainAgentDescription(
+              cwd ? project : (existingSession?.project || project),
+              rawEntrypoint ?? (existingSession?.entrypoint || entrypoint),
+            ),
+            status: "completed",
+            current_tool: null,
+            started_at: firstTs,
+            ended_at: lastTs,
+            metadata: BACKFILL_META,
+          }, LOCAL_MACHINE_ID);
+          written.changed = true;
+        }
+        if (ref.sidechain) thisAgentExisted = ensureSubagentNodes(nodes, ref.sessionId, firstTs, lastTs, look, written);
+
+        // Dates: widen only rows this reader created (metadata holds "transcript_backfill":true).
+        if (look.widenSession.run({ first: firstTs, last: lastTs, now, machineId: LOCAL_MACHINE_ID, id: ref.sessionId }).changes > 0) {
+          written.changed = true;
+        }
+        if (look.widenAgent.run({ first: firstTs, last: lastTs, machineId: LOCAL_MACHINE_ID, id: pinnedId }).changes > 0) {
+          written.changed = true;
+        }
+      } else if (metaArrived) {
+        const existingSelf = getAgent(pinnedId, LOCAL_MACHINE_ID);
+        if (existingSelf) {
+          ensureSubagentNodes(nodes, ref.sessionId, existingSelf.started_at, existingSelf.ended_at ?? existingSelf.started_at, look, written);
+        }
+      }
+
+      const seqLastModel = sequential ? writeParsed(sequential, false, state, now, look, written) : null;
+      const provLastModel = provisional && state.tail ? writeParsed(provisional, true, state.tail.state, now, look, written) : null;
+
+      // Parent's step as evidence: move any existing child agent under the step's agent.
+      if (written.stepChildren.length > 0) {
+        const forbidden = new Set<string>([ref.sessionId, pinnedId, ...nodes.map((n) => n.id)]);
+        for (const { agentId: stepAgentId, childAgentId } of written.stepChildren) {
+          if (forbidden.has(childAgentId)) continue;
+          const child = getAgent(childAgentId, LOCAL_MACHINE_ID);
+          if (child && child.session_id === ref.sessionId && getAgent(stepAgentId, LOCAL_MACHINE_ID)) {
+            if (linkSubagent(childAgentId, ref.sessionId, stepAgentId, look)) written.changed = true;
+          }
+        }
+      }
+
+      // Model: update agents.model when the last call's model differs from the cursor's.
+      if (hasRows) {
+        const prevSeqModel = state.model;
+        if (seqLastModel !== null) state.model = seqLastModel;
+        const prevTailModel = state.tail?.state.model ?? null;
+        if (provLastModel !== null && state.tail) state.tail.state.model = provLastModel;
+        const nextModel = provLastModel ?? seqLastModel ?? (!thisAgentExisted ? state.model : null);
+        const modelChanged = provLastModel !== null ? (provLastModel !== prevTailModel || !thisAgentExisted)
+          : seqLastModel !== null ? (seqLastModel !== prevSeqModel || !thisAgentExisted)
+          : (!thisAgentExisted && state.model !== null);
+        if (nextModel !== null && modelChanged && setAgentFields(pinnedId, { model: nextModel }, LOCAL_MACHINE_ID)) {
+          written.changed = true;
+        }
+      }
+
       const row: FileIngestRow = {
         provider: "anthropic", file_path: filePath, byte_offset: offset, file_size: size, mtime_ms: mtime,
         state: JSON.stringify(state), last_seen_at: now, status: liveStatus(remaining),
