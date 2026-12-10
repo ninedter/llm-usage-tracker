@@ -7,7 +7,8 @@ type WsEventType =
   | "event_created"
   | "session_created"
   | "session_updated"
-  | "stats_updated";
+  | "stats_updated"
+  | "telemetry_updated";
 
 type WsEvent = {
   type: WsEventType;
