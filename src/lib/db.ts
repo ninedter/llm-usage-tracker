@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, statSync } from "fs";
 import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, MonitorStats, DbProvider, CodexIngestRow, SyncStream, SyncCursor, SnapshotKind, StoredSnapshot } from "@/types";
 import { extractExecCommand, classifyCommand } from "@/lib/exec-classify";
 import { LOCAL_MACHINE_ID, LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
+import { hasColumn, migrateTelemetryStorage } from "@/lib/telemetry/schema";
 
 let db: Database.Database | null = null;
 
@@ -125,11 +126,6 @@ const REBUILD_COLUMNS: Record<string, string> = {
   token_usage: "session_id, model, provider, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost, updated_at",
   daily_usage: "date, model, project, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens, cost, session_count, tool_calls, tool_failures",
 };
-
-function hasColumn(d: Database.Database, table: string, column: string): boolean {
-  const cols = d.prepare(`PRAGMA table_info(${table})`).all() as { name: string }[];
-  return cols.some(c => c.name === column);
-}
 
 /**
  * Backfill `machine_id` onto every usage table of a pre-hub database.
@@ -301,6 +297,7 @@ export function getDb(): Database.Database {
   // old ones.
   migrateMachineColumns(db);
   migrateSyncStorage(db);
+  migrateTelemetryStorage(db);
 
   // Indexes run last: every column they reference is guaranteed to exist by
   // now, on fresh and migrated databases alike.

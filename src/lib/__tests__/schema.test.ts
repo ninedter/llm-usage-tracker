@@ -5,30 +5,21 @@ import { join } from "path";
 import type { CodexIngestRow } from "@/types";
 
 let tmpDir: string;
+let db: typeof import("@/lib/db");
 
-beforeAll(() => {
-  // getDb() reads LLM_DATA_DIR lazily on its first call, so pointing it at
-  // an isolated temp dir here (before any helper below runs) keeps this
-  // suite from touching the real .data/agent-monitor.db.
+beforeAll(async () => {
   tmpDir = mkdtempSync(join(tmpdir(), "llm-usage-tracker-schema-"));
   process.env.LLM_DATA_DIR = tmpDir;
+  db = await import("@/lib/db");
 });
 
 afterAll(() => {
+  db.getDb().close();
   rmSync(tmpDir, { recursive: true, force: true });
 });
 
-import {
-  getDb,
-  createSession,
-  createEvent,
-  upsertTokenUsage,
-  getCodexIngest,
-  upsertCodexIngest,
-} from "@/lib/db";
-
 function tableInfo(table: "sessions" | "agent_events" | "token_usage") {
-  return getDb().prepare(`PRAGMA table_info(${table})`).all() as {
+  return db.getDb().prepare(`PRAGMA table_info(${table})`).all() as {
     name: string;
     notnull: number;
     dflt_value: string | null;
@@ -46,6 +37,7 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
   });
 
   it("createSession/createEvent/upsertTokenUsage default provider to 'anthropic' for existing callers (no new args passed)", () => {
+    const { getDb, createSession, createEvent, upsertTokenUsage } = db;
     const now = Date.now();
     const d = getDb();
 
@@ -66,6 +58,7 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
   });
 
   it("accepts an explicit 'openai' provider via the new trailing argument", () => {
+    const { getDb, createSession, upsertTokenUsage } = db;
     const now = Date.now();
     const d = getDb();
 
@@ -79,7 +72,7 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
   });
 
   it("agent_events.source_id has a partial unique index: rejects a duplicate non-null value, allows repeated NULLs", () => {
-    const d = getDb();
+    const d = db.getDb();
     const now = Date.now();
     const insertRaw = d.prepare(`
       INSERT INTO agent_events (agent_id, session_id, provider, source_id, event_type, tool_name, summary, content, files_affected, timestamp, created_at)
@@ -101,6 +94,7 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
   });
 
   it("createEvent uses INSERT OR IGNORE when sourceId is passed, so re-ingesting the same Codex record never duplicates", () => {
+    const { getDb, createSession, createEvent } = db;
     const d = getDb();
     const now = Date.now();
     createSession({ id: "codex:sess-2", status: "active", project: "p", cwd: "/tmp", entrypoint: "codex-cli", started_at: now, ended_at: null, metadata: null }, "openai");
@@ -123,6 +117,7 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
   });
 
   it("upsertCodexIngest/getCodexIngest round-trips a per-file tail cursor and upserts in place", () => {
+    const { getDb, getCodexIngest, upsertCodexIngest } = db;
     expect(getCodexIngest("/does/not/exist.jsonl")).toBeNull();
 
     const row: CodexIngestRow = {
@@ -145,13 +140,13 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
   });
 
   it("sets performance pragmas", () => {
-    const d = getDb();
+    const d = db.getDb();
     expect(d.pragma("busy_timeout", { simple: true })).toBe(5000);
     expect(d.pragma("synchronous", { simple: true })).toBe(1); // NORMAL
   });
 
   it("has composite hot-path indexes", () => {
-    const d = getDb();
+    const d = db.getDb();
     const names = (d.prepare("SELECT name FROM sqlite_master WHERE type='index'").all() as { name: string }[]).map(r => r.name);
     expect(names).toContain("idx_events_agent_ts");
     expect(names).toContain("idx_events_session_ts");
@@ -163,5 +158,128 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
     const fresh = await import("@/lib/db");
     expect(() => fresh.getDb()).not.toThrow();
     fresh.getDb().close();
+  });
+});
+
+describe("fresh telemetry schema", () => {
+  it("adds nullable call details and agent link columns", () => {
+    const d = db.getDb();
+    const callColumns = d.pragma("table_info(model_calls)") as { name: string }[];
+    for (const [name, type] of [
+      ["request_count", "INTEGER"], ["model_usage", "TEXT"], ["cache_write_1h_tokens", "INTEGER"],
+      ["attribution_plugin", "TEXT"], ["service_tier", "TEXT"], ["speed", "TEXT"],
+    ]) {
+      expect(callColumns.filter(column => column.name === name)).toEqual([
+        expect.objectContaining({ name, type, notnull: 0, dflt_value: null }),
+      ]);
+    }
+    const agentColumns = d.pragma("table_info(agents)");
+    for (const name of [
+      "launch_method", "link_quality", "link_parent_session_id", "link_parent_agent_id",
+      "transcript_agent_id", "herdr_terminal", "model", "kind",
+    ]) {
+      expect(agentColumns).toContainEqual(expect.objectContaining({ name, type: "TEXT", notnull: 0, dflt_value: null }));
+    }
+    const foreignKeyColumns = (d.pragma("foreign_key_list(agents)") as { from: string }[]).map(key => key.from);
+    expect(foreignKeyColumns).toEqual(["machine_id", "parent_agent_id"]);
+  });
+
+  it("indexes synced tables and telemetry lookups in the contract's column order", () => {
+    const d = db.getDb();
+    const listIndexes = d.prepare("SELECT name FROM pragma_index_list(?) WHERE origin = 'c'").pluck();
+    const indexColumns = d.prepare("SELECT name FROM pragma_index_info(?) ORDER BY seqno").pluck();
+    for (const [table, ...lookupIndexes] of [
+      ["sessions"],
+      ["agents"],
+      ["token_usage"],
+      ["daily_usage"],
+      ["model_calls", ["machine_id", "session_id"], ["ended_at"], ["agent_id"]],
+      ["tool_steps", ["machine_id", "session_id"], ["call_id"]],
+      ["turns", ["machine_id", "session_id"]],
+      ["quota_samples", ["provider", "account_key", "window_key", "observed_at"]],
+      ["sync_deletions"],
+    ] as const) {
+      const indexes = (listIndexes.all(table) as string[]).map(name => indexColumns.all(name));
+      expect(indexes, table).toEqual(expect.arrayContaining([["machine_id", "sync_seq"], ...lookupIndexes]));
+    }
+  });
+
+  it.each([
+    {
+      table: "model_calls",
+      insert: `INSERT INTO model_calls (provider, call_id, session_id, agent_id, model, ended_at, preview, row_hash, updated_at)
+        VALUES ('anthropic', 'seq-call', 'seq-session', 'seq-agent', 'claude-opus', 100, 'reply', 'call-hash', 100)`,
+      content: "input_tokens = 10",
+      clear: "preview = NULL, previews_cleared_at = 300",
+    },
+    {
+      table: "tool_steps",
+      insert: `INSERT INTO tool_steps (provider, step_id, session_id, agent_id, tool_name, input_preview, result_preview, row_hash, updated_at)
+        VALUES ('anthropic', 'seq-step', 'seq-session', 'seq-agent', 'Read', 'input', 'result', 'step-hash', 100)`,
+      content: "outcome = 'ok'",
+      clear: "input_preview = NULL, result_preview = NULL, previews_cleared_at = 300",
+    },
+    {
+      table: "turns",
+      insert: `INSERT INTO turns (provider, turn_id, session_id, agent_id, started_at, row_hash, updated_at)
+        VALUES ('anthropic', 'seq-turn', 'seq-session', 'seq-agent', 100, 'turn-hash', 100)`,
+      content: "outcome = 'completed'",
+    },
+    {
+      table: "quota_samples",
+      insert: `INSERT INTO quota_samples (provider, window_key, used_percent, observed_at, source)
+        VALUES ('anthropic', 'claude:5h', 10, 100, 'poll')`,
+      content: "used_percent = 20",
+    },
+    {
+      table: "sync_deletions",
+      insert: `INSERT INTO sync_deletions (table_name, row_key, deleted_at)
+        VALUES ('model_calls', '["anthropic","deleted-call"]', 100)`,
+      content: "deleted_at = 200",
+    },
+    {
+      table: "token_usage",
+      insert: "INSERT INTO token_usage (session_id, model, updated_at) VALUES ('seq-session', 'claude-opus', 100)",
+      content: "output_tokens = 12",
+    },
+    {
+      table: "sessions",
+      insert: "INSERT INTO sessions (id, started_at, updated_at) VALUES ('seq-session', 100, 100)",
+      content: "project = 'project'",
+    },
+    {
+      table: "agents",
+      insert: "INSERT INTO agents (id, session_id, started_at, created_at) VALUES ('seq-agent', 'seq-session', 100, 100)",
+      content: "kind = 'work'",
+    },
+    {
+      table: "daily_usage",
+      insert: "INSERT INTO daily_usage (date, model) VALUES ('2026-01-01', 'claude-opus')",
+      content: "session_count = 1",
+    },
+  ])("sequences $table inserts and content edits without resending cleared previews", ({ table, insert, content, clear }) => {
+    const d = db.getDb();
+    const counter = d.prepare("SELECT seq FROM sync_counter WHERE id = 1").pluck();
+    const rowSeq = d.prepare(`SELECT sync_seq FROM ${table} WHERE rowid = ?`).pluck();
+    const startingSeq = counter.get() as number;
+    const { lastInsertRowid } = d.prepare(insert).run();
+    expect([rowSeq.get(lastInsertRowid), counter.get()]).toEqual([startingSeq + 1, startingSeq + 1]);
+
+    d.prepare(`UPDATE ${table} SET ${content} WHERE rowid = ?`).run(lastInsertRowid);
+    expect([rowSeq.get(lastInsertRowid), counter.get()]).toEqual([startingSeq + 2, startingSeq + 2]);
+
+    if (clear) {
+      d.prepare(`UPDATE ${table} SET ${clear} WHERE rowid = ?`).run(lastInsertRowid);
+      expect([rowSeq.get(lastInsertRowid), counter.get()]).toEqual([startingSeq + 2, startingSeq + 2]);
+      const previews = table === "model_calls" ? "preview" : "input_preview, result_preview";
+      expect(d.prepare(`SELECT ${previews}, previews_cleared_at FROM ${table} WHERE rowid = ?`).raw().get(lastInsertRowid))
+        .toEqual(table === "model_calls" ? [null, 300] : [null, null, 300]);
+    }
+  });
+
+  it("leaves model_prices and file_ingest local-only", () => {
+    const d = db.getDb();
+    const triggers = d.prepare("SELECT name FROM sqlite_schema WHERE type = 'trigger' AND tbl_name IN ('model_prices', 'file_ingest')");
+    expect(triggers.all()).toEqual([]);
   });
 });

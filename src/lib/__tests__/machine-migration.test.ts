@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeAll, afterAll } from "vitest";
+import { describe, it, expect, beforeAll, afterAll, vi } from "vitest";
 import Database from "better-sqlite3";
 import { mkdtempSync, rmSync } from "fs";
 import { tmpdir } from "os";
@@ -70,11 +70,13 @@ beforeAll(async () => {
   db = await import("@/lib/db");
 });
 
-afterAll(() => rmSync(tmpDir, { recursive: true, force: true }));
+afterAll(() => {
+  db.getDb().close();
+  rmSync(tmpDir, { recursive: true, force: true });
+});
 
-function pk(table: string): string[] {
-  const cols = db.getDb().prepare(`PRAGMA table_info(${table})`).all() as { name: string; pk: number }[];
-  return cols.filter(c => c.pk > 0).sort((a, b) => a.pk - b.pk).map(c => c.name);
+function pk(table: string, d = db.getDb()): string[] {
+  return d.prepare("SELECT name FROM pragma_table_info(?) WHERE pk > 0 ORDER BY pk").pluck().all(table) as string[];
 }
 
 describe("machine_id migration of a pre-hub database", () => {
@@ -139,5 +141,206 @@ describe("machine_id migration of a pre-hub database", () => {
     reopened.close();
     expect(after.n).toBe(before.n);
     expect(pk("sessions")).toEqual(["machine_id", "id"]);
+  });
+});
+
+const modelCallColumns = [
+  ["request_count", "INTEGER"],
+  ["model_usage", "TEXT"],
+  ["cache_write_1h_tokens", "INTEGER"],
+  ["attribution_plugin", "TEXT"],
+  ["service_tier", "TEXT"],
+  ["speed", "TEXT"],
+] as const;
+
+async function withDatabaseFixture(
+  seed: (path: string) => void,
+  verify: (databasePath: string) => Promise<void>,
+) {
+  const directory = mkdtempSync(join(tmpdir(), "telemetry-migration-"));
+  const path = join(directory, "agent-monitor.db");
+  const previousDataDir = process.env.LLM_DATA_DIR;
+  try {
+    seed(path);
+    process.env.LLM_DATA_DIR = directory;
+    vi.resetModules();
+    await verify(path);
+  } finally {
+    if (previousDataDir === undefined) delete process.env.LLM_DATA_DIR;
+    else process.env.LLM_DATA_DIR = previousDataDir;
+    vi.resetModules();
+    rmSync(directory, { recursive: true, force: true });
+  }
+}
+
+function seedModelCalls(path: string, hasServiceTier: boolean) {
+  const d = new Database(path);
+  try {
+    d.exec(`
+      CREATE TABLE model_calls (
+        machine_id TEXT NOT NULL DEFAULT 'local', provider TEXT NOT NULL,
+        call_id TEXT NOT NULL, session_id TEXT NOT NULL, agent_id TEXT NOT NULL, turn_id TEXT,
+        granularity TEXT NOT NULL DEFAULT 'call', model TEXT NOT NULL, started_at INTEGER,
+        ended_at INTEGER NOT NULL, latency_ms INTEGER, latency_source TEXT,
+        input_tokens INTEGER NOT NULL DEFAULT 0, output_tokens INTEGER NOT NULL DEFAULT 0,
+        cache_read_tokens INTEGER NOT NULL DEFAULT 0, cache_write_tokens INTEGER NOT NULL DEFAULT 0,
+        reasoning_tokens INTEGER NOT NULL DEFAULT 0, usage_quality TEXT NOT NULL DEFAULT 'exact',
+        stop_reason TEXT, skill TEXT, ${hasServiceTier ? "service_tier TEXT," : ""}
+        context_tokens INTEGER, context_window INTEGER, preview TEXT, source_ref TEXT,
+        origin TEXT NOT NULL DEFAULT 'live', previews_cleared_at INTEGER,
+        row_hash TEXT NOT NULL, updated_at INTEGER NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (machine_id, provider, call_id)
+      );
+    `);
+    d.prepare(`
+      INSERT INTO model_calls (provider, call_id, session_id, agent_id, model, ended_at, row_hash, updated_at, sync_seq)
+      VALUES ('anthropic', 'legacy-call', 'legacy-session', 'legacy-main', 'claude-opus', 2000, 'synthetic-hash', 2001, 11)
+    `).run();
+    if (hasServiceTier) {
+      d.prepare("UPDATE model_calls SET service_tier = 'standard' WHERE call_id = 'legacy-call'").run();
+    }
+  } finally {
+    d.close();
+  }
+}
+
+function seedMachineAwareDb(path: string) {
+  const d = new Database(path);
+  try {
+    d.exec(`
+      CREATE TABLE agents (
+        id TEXT NOT NULL, machine_id TEXT NOT NULL DEFAULT 'local', session_id TEXT NOT NULL,
+        parent_agent_id TEXT, type TEXT NOT NULL DEFAULT 'main', subagent_type TEXT,
+        description TEXT NOT NULL DEFAULT '', status TEXT NOT NULL DEFAULT 'idle', current_tool TEXT,
+        started_at INTEGER NOT NULL, ended_at INTEGER, metadata TEXT, created_at INTEGER NOT NULL,
+        sync_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (machine_id, id),
+        FOREIGN KEY (machine_id, parent_agent_id) REFERENCES agents(machine_id, id) ON DELETE CASCADE
+      );
+      CREATE TABLE sync_counter (id INTEGER PRIMARY KEY CHECK (id = 1), seq INTEGER NOT NULL);
+      CREATE TABLE app_settings (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
+      INSERT INTO sync_counter VALUES (1, 30);
+      INSERT INTO app_settings VALUES ('sync_cursor:agents', '{"seq":17,"rowid":4}', 100);
+      INSERT INTO agents (id, machine_id, session_id, started_at, created_at, sync_seq)
+      VALUES ('existing-agent', 'laptop', 'existing-session', 100, 100, 26);
+    `);
+  } finally {
+    d.close();
+  }
+}
+
+describe("telemetry storage migration", () => {
+  it("upgrades a populated database twice", async () => {
+    await withDatabaseFixture(seedLegacyDb, async () => {
+      const first = await import("@/lib/db");
+      const initial = first.getDb();
+      try {
+        first.setSyncCursor("agents", { seq: 17, rowid: 4 });
+      } finally {
+        initial.close();
+      }
+
+      vi.resetModules();
+      const reopened = await import("@/lib/db");
+      const d = reopened.getDb();
+      try {
+        expect(pk("model_calls", d)).toEqual(["machine_id", "provider", "call_id"]);
+        expect(pk("tool_steps", d)).toEqual(["machine_id", "provider", "step_id"]);
+        expect(pk("turns", d)).toEqual(["machine_id", "provider", "turn_id"]);
+        expect(pk("quota_samples", d)).toEqual(["machine_id", "provider", "account_key", "window_key", "observed_at"]);
+        expect(pk("sync_deletions", d)).toEqual(["machine_id", "table_name", "row_key"]);
+        const columns = d.pragma("table_info(model_calls)") as { name: string }[];
+        for (const [name, type] of modelCallColumns) {
+          expect(columns.filter(column => column.name === name)).toEqual([
+            expect.objectContaining({ name, type, notnull: 0, dflt_value: null }),
+          ]);
+        }
+        expect(pk("model_prices", d)).toEqual(["model_pattern"]);
+        expect(pk("file_ingest", d)).toEqual(["provider", "file_path"]);
+        expect(d.prepare("SELECT parent_agent_id, kind FROM agents WHERE id='legacy-sub'").get())
+          .toEqual({ parent_agent_id: "legacy-main", kind: null });
+        expect(d.prepare("SELECT input_tokens, cost FROM token_usage WHERE session_id='legacy-session'").get())
+          .toEqual({ input_tokens: 10, cost: 0.25 });
+        expect(reopened.getSyncCursor("agents")).toEqual({ seq: 17, rowid: 4 });
+        expect(d.pragma("foreign_key_check")).toEqual([]);
+      } finally {
+        d.close();
+      }
+    });
+  });
+
+  it.each([false, true])("preserves populated model_calls with existing service_tier = %s", async (hasServiceTier) => {
+    await withDatabaseFixture(path => seedModelCalls(path, hasServiceTier), async () => {
+      const { getDb } = await import("@/lib/db");
+      const d = getDb();
+      try {
+        const columns = d.pragma("table_info(model_calls)") as { name: string }[];
+        expect(columns.filter(column => column.name === "service_tier")).toHaveLength(1);
+        expect(d.prepare("SELECT * FROM model_calls WHERE call_id = 'legacy-call'").get()).toMatchObject({
+          machine_id: "local", provider: "anthropic", model: "claude-opus", row_hash: "synthetic-hash",
+          updated_at: 2001, sync_seq: 11, request_count: null, model_usage: null,
+          cache_write_1h_tokens: null, attribution_plugin: null,
+          service_tier: hasServiceTier ? "standard" : null, speed: null,
+        });
+      } finally {
+        d.close();
+      }
+    });
+  });
+
+  it("preserves existing sync state on the first telemetry migration of a machine-aware database", async () => {
+    await withDatabaseFixture(seedMachineAwareDb, async () => {
+      const current = await import("@/lib/db");
+      const d = current.getDb();
+      try {
+        expect(pk("model_calls", d)).toEqual(["machine_id", "provider", "call_id"]);
+        expect(d.prepare("SELECT seq FROM sync_counter WHERE id = 1").pluck().get()).toBe(30);
+        expect(current.getSyncCursor("agents")).toEqual({ seq: 17, rowid: 4 });
+        expect(d.prepare("SELECT machine_id, session_id, sync_seq FROM agents WHERE id = 'existing-agent'").get())
+          .toEqual({ machine_id: "laptop", session_id: "existing-session", sync_seq: 26 });
+      } finally {
+        d.close();
+      }
+    });
+  });
+
+  it.each([
+    { label: "fresh", seed: () => {} },
+    { label: "upgraded", seed: seedLegacyDb },
+  ])("keeps version-only updates off the sync sequence on $label databases", async ({ seed }) => {
+    await withDatabaseFixture(seed, async () => {
+      const { getDb } = await import("@/lib/db");
+      const d = getDb();
+      try {
+        const counter = d.prepare("SELECT seq FROM sync_counter WHERE id = 1").pluck();
+        for (const { table, columns, values, content } of [
+          { table: "model_calls", columns: "provider, call_id, session_id, agent_id, model, ended_at, row_hash",
+            values: "'anthropic', 'version-call', 'version-session', 'agent', 'claude-opus', 100, 'hash'", content: "input_tokens = 1" },
+          { table: "tool_steps", columns: "provider, step_id, session_id, agent_id, tool_name, row_hash",
+            values: "'anthropic', 'version-step', 'version-session', 'agent', 'Read', 'hash'", content: "outcome = 'ok'" },
+          { table: "turns", columns: "provider, turn_id, session_id, agent_id, started_at, row_hash",
+            values: "'anthropic', 'version-turn', 'version-session', 'agent', 100, 'hash'", content: "outcome = 'completed'" },
+          { table: "token_usage", columns: "session_id, model",
+            values: "'version-session', 'claude-opus'", content: "cost = 0.25" },
+        ]) {
+          const insert = d.prepare(`INSERT INTO ${table} (machine_id, updated_at, ${columns}) VALUES (?, 100, ${values})`);
+          const row = d.prepare(`SELECT updated_at, sync_seq FROM ${table} WHERE rowid = ?`).raw();
+          const versionOnly = d.prepare(`UPDATE ${table} SET updated_at = 201 WHERE rowid = ?`);
+          const editContent = d.prepare(`UPDATE ${table} SET updated_at = 202, ${content} WHERE rowid = ?`);
+          for (const machineId of ["laptop", "local"]) {
+            const { lastInsertRowid } = insert.run(machineId);
+            const [, originalSeq] = row.get(lastInsertRowid) as [number, number];
+            const originalCounter = counter.get() as number;
+            versionOnly.run(lastInsertRowid);
+            expect([...(row.get(lastInsertRowid) as number[]), counter.get()], `${table} on ${machineId}`)
+              .toEqual([201, originalSeq, originalCounter]);
+            editContent.run(lastInsertRowid);
+            expect([...(row.get(lastInsertRowid) as number[]), counter.get()], `${table} on ${machineId}`)
+              .toEqual([202, originalCounter + 1, originalCounter + 1]);
+          }
+        }
+      } finally {
+        d.close();
+      }
+    });
   });
 });
