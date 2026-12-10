@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto";
-import { lstatSync } from "node:fs";
+import { lstatSync, opendirSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readBoundedSnapshot } from "@/lib/providers/antigravity-analytics";
+import { sessionRoot } from "@/lib/monitor/grok-live";
 import { getDb, getSession } from "@/lib/db";
 import type { FileIngestRow, RowOrigin, ToolStepRow } from "@/types";
 import { EMPTY_EVENT_STATE, EMPTY_UPDATE_STATE, grokCallRows, grokCtx, mapGrokTurns, parseGrokEvents,
@@ -88,6 +89,7 @@ function fileStat(path: string) {
 }
 
 function readObject(path: string, limit: number): Record<string, unknown> {
+  if (lstatSync(path, { throwIfNoEntry: false })?.isSymbolicLink()) return {};
   const raw = readBoundedSnapshot(path, limit, "Cannot read Grok session file");
   const value: unknown = raw && JSON.parse(raw);
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
@@ -113,7 +115,8 @@ function tailLog<S extends object>(root: string, path: string, opts: Poll, initi
   try {
     chunk = readAppended(join(root, path), from, { maxBytes: opts.maxBytes, skipPartial: saved.skipPartial });
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code !== "ENOENT" && code !== "ELOOP") throw error;
     return { state: saved, done: true, backfilling: false, mtime: null };
   }
   const hw = saved.hw ?? chunk.size;
@@ -369,4 +372,77 @@ function ingestSession(dir: GrokSessionDir, opts: Poll) {
 export function ingestGrokSession(dir: GrokSessionDir, opts: Poll): IngestCounts & { done: boolean } {
   // Cursors, row merges, re-keyed calls and session metadata become visible together.
   return getDb().transaction(() => ingestSession(dir, opts)).immediate();
+}
+
+const sessionLimit = 50_000;
+const trackedFiles = ["events.jsonl", "updates.jsonl", "usage.json"] as const;
+
+function logPollFailure(error: unknown) {
+  // JSON parse errors can quote source text. Only report the error class or filesystem code.
+  const reason = error instanceof Error ? (error as NodeJS.ErrnoException).code ?? error.name : "unknown error";
+  console.warn("[grok-telemetry] Skipping unreadable source", reason);
+}
+
+function* directories(path: string): Generator<string> {
+  try {
+    const dir = opendirSync(path);
+    try {
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) {
+        if (entry.isDirectory()) yield entry.name;
+      }
+    } finally { dir.closeSync(); }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") logPollFailure(error);
+  }
+}
+
+export function pollGrokSessions(opts: { now: number; budgetMs?: number; maxBytes?: number }):
+  { sessions: number; pending: number } & IngestCounts {
+  const deadline = performance.now() + (opts.budgetMs ?? 250);
+  const root = sessionRoot();
+  const totals = { sessions: 0, pending: 0, calls: 0, steps: 0, turns: 0 };
+  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return totals;
+  const cursorFor = getDb().prepare(`SELECT file_size, mtime_ms, byte_offset FROM file_ingest
+    WHERE provider = 'xai' AND file_path = ?`);
+  const dirty: { dir: GrokSessionDir; newest: number }[] = [];
+  let visited = 0;
+  for (const project of directories(root)) {
+    for (const session of directories(join(root, project))) {
+      try {
+        let changed = false;
+        let newest = -Infinity;
+        for (const name of trackedFiles) {
+          const path = join(project, session, name);
+          const stat = fileStat(join(root, path));
+          if (!stat) continue;
+          newest = Math.max(newest, stat.mtimeMs);
+          const cursor = cursorFor.get(path) as Pick<FileIngestRow, "file_size" | "mtime_ms" | "byte_offset"> | undefined;
+          if (!cursor || cursor.file_size !== stat.size || cursor.mtime_ms !== Math.trunc(stat.mtimeMs)
+            || cursor.byte_offset < stat.size) changed = true;
+        }
+        if (changed) dirty.push({ dir: { root, project, session }, newest });
+      } catch (error) { logPollFailure(error); }
+      if (++visited >= sessionLimit) break;
+    }
+    if (visited >= sessionLimit) break;
+  }
+
+  dirty.sort((a, b) => b.newest - a.newest);
+  totals.pending = dirty.length;
+  for (const { dir } of dirty) {
+    // Discovery can consume the budget on its own. Always allow one ingest to make progress.
+    try {
+      const result = ingestGrokSession(dir, opts);
+      totals.sessions++;
+      totals.calls += result.calls;
+      totals.steps += result.steps;
+      totals.turns += result.turns;
+      if (result.done) totals.pending--;
+    } catch (error) {
+      logPollFailure(error);
+      totals.pending--;
+    }
+    if (performance.now() >= deadline) break;
+  }
+  return totals;
 }

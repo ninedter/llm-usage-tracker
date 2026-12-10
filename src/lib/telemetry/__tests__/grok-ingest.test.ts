@@ -1,8 +1,9 @@
-import { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, opendirSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { writeGrokSessionSourceFixture } from "@/lib/__tests__/fixtures/grok-session-source-fixture";
 import type { ToolStepRow } from "@/types";
 import { grokCtx, mapGrokTurns, type StepPatch } from "../grok-calls";
 
@@ -124,6 +125,140 @@ describe("Grok ingestion", () => {
     expect(ingest.ingestGrokSession(dir, { now: poll + 1 }).steps).toBe(1);
     expect(step("t3")).toMatchObject({ origin: "live", updated_at: poll + 1 });
     expect(db.prepare("SELECT COUNT(*) FROM token_usage WHERE provider='xai'").pluck().get()).toBe(0);
+  });
+
+  it.each([false, true])("matches the snapshot reader for the same fixture files (mixed = %s)", async mixed => {
+    vi.setSystemTime(poll);
+    const root = join(dataDir, "sessions");
+    vi.stubEnv("GROK_SESSIONS_DIR", root);
+    writeGrokSessionSourceFixture(root, (day, hour) => Date.UTC(2026, 10, day, hour));
+    if (mixed) {
+      const path = join(root, "secret-project", "SECRET-SESSION-ID", "usage.json");
+      const usage = JSON.parse(readFileSync(path, "utf8"));
+      const turn = usage.turns[0];
+      const half = { inputTokens: 500, outputTokens: 50, cachedReadTokens: 200, cacheCreationTokens: 2,
+        reasoningTokens: 25, totalTokens: 550, modelCalls: 1 };
+      Object.assign(turn, { modelCalls: 2, cacheCreationTokens: 4,
+        modelUsage: { "grok-4.3-heavy": half, "grok-4.3-fast": half } });
+      writeFileSync(path, JSON.stringify(usage));
+    }
+    const { loadGrokSessions, scanGrokInputs } = await import("@/lib/analytics/grok-sessions");
+    const scan = scanGrokInputs(loadGrokSessions()!, { from: 0, to: 8.64e15 });
+    const run = () => ingest.pollGrokSessions({ now: poll });
+    let result = run();
+    for (let attempt = 0; result.pending && attempt < 10; attempt++) result = run();
+    expect(result.pending).toBe(0);
+    expect(run()).toEqual({ sessions: 0, pending: 0, calls: 0, steps: 0, turns: 0 });
+    const fromCalls = " FROM model_calls WHERE provider = 'xai'";
+    expect(db.prepare("SELECT count(*)" + fromCalls).pluck().get()).toBe(5);
+    expect(db.prepare("SELECT count(*) FROM sessions WHERE provider = 'xai'").pluck().get()).toBe(3);
+    expect(db.prepare("SELECT sum(request_count)" + fromCalls).pluck().get())
+      .toBe(scan.models.reduce((total, m) => total + (m.calls ?? 0), 0));
+    expect(db.prepare("SELECT sum(input_tokens) AS i, sum(output_tokens) AS o" + fromCalls).get())
+      .toEqual({ i: scan.activity.inputTokens, o: scan.activity.outputTokens });
+    const modelTotals = db.prepare(`
+      WITH contributions(model, i, o, r, w) AS (
+        SELECT model, input_tokens, output_tokens, cache_read_tokens, cache_write_tokens
+        FROM model_calls WHERE provider = 'xai' AND model_usage IS NULL
+        UNION ALL
+        SELECT part.key, part.value ->> '$.input', part.value ->> '$.output',
+               part.value ->> '$.cache_read', part.value ->> '$.cache_write'
+        FROM model_calls, json_each(model_usage) AS part WHERE provider = 'xai'
+      )
+      SELECT sum(i) AS i, sum(o) AS o, sum(r) AS r, sum(w) AS w FROM contributions WHERE model = ?
+    `);
+    for (const m of scan.models) {
+      expect(modelTotals.get(m.model)).toEqual({ i: m.input, o: m.output, r: m.cacheRead, w: m.cacheWrite });
+    }
+    const count = db.prepare("SELECT count(*) FROM tool_steps WHERE provider = 'xai' AND tool_name = ? AND outcome = ?").pluck();
+    for (const t of scan.tools.filter(t => t.success !== null)) {
+      expect([count.get(t.name, "ok"), count.get(t.name, "error")]).toEqual([t.success, t.failed]);
+    }
+  });
+
+  it("serves dirty live sessions first within the budget", () => {
+    vi.setSystemTime(poll);
+    const root = join(dataDir, "sessions");
+    vi.stubEnv("GROK_SESSIONS_DIR", root);
+    for (let i = 0; i < 400; i++) {
+      const dir = join(root, "project", String(i));
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, "events.jsonl");
+      writeFileSync(path, "");
+      utimesSync(path, new Date(poll - day), new Date(poll - day));
+    }
+    const recent = join(root, "project", "317", "events.jsonl");
+    appendFileSync(recent, completed(poll, "recent"));
+    utimesSync(recent, new Date(poll), new Date(poll));
+    const result = ingest.pollGrokSessions({ now: poll, budgetMs: 0.01 });
+    expect(result.pending).toBeGreaterThan(0);
+    expect(result.pending + result.sessions).toBe(400);
+    expect(result.steps).toBe(1);
+    expect(step("recent").session_id).toBe("grok:317");
+  });
+
+  it("visits sessions beyond 5,000 directories and skips linked directories", () => {
+    vi.setSystemTime(poll);
+    const root = join(dataDir, "sessions");
+    const project = join(root, "project");
+    vi.stubEnv("GROK_SESSIONS_DIR", root);
+    mkdirSync(project, { recursive: true });
+    for (let i = 0; i <= 5000; i++) mkdirSync(join(project, String(i)));
+    const dir = opendirSync(project);
+    let last = "";
+    try {
+      for (let entry = dir.readSync(); entry; entry = dir.readSync()) last = entry.name;
+    } finally { dir.closeSync(); }
+    writeFileSync(join(project, last, "events.jsonl"), completed(poll, "last"));
+    const outside = join(dataDir, "outside");
+    mkdirSync(join(outside, "foreign"), { recursive: true });
+    writeFileSync(join(outside, "foreign", "events.jsonl"), completed(poll, "foreign"));
+    symlinkSync(outside, join(root, "linked-project"));
+    symlinkSync(join(outside, "foreign"), join(project, "linked-session"));
+    expect(ingest.pollGrokSessions({ now: poll })).toMatchObject({ pending: 0, steps: 1 });
+    expect(step("last").session_id).toBe("grok:" + last);
+    expect(step("foreign")).toBeUndefined();
+  });
+
+  it("skips a linked event file while ingesting a regular usage file in the same session", () => {
+    vi.setSystemTime(poll);
+    const { dir, usage } = fixture();
+    const sibling = join(dir.root, dir.project, "sibling");
+    mkdirSync(sibling);
+    writeFileSync(join(sibling, "usage.json"), readFileSync(usage));
+    const outside = join(dataDir, "outside.jsonl");
+    writeFileSync(outside, completed(poll, "foreign"));
+    symlinkSync(outside, join(sibling, "events.jsonl"));
+    expect(ingest.pollGrokSessions({ now: poll, budgetMs: Infinity }))
+      .toMatchObject({ sessions: 2, pending: 0, calls: 2 });
+    expect(step("foreign")).toBeUndefined();
+  });
+
+  it("keeps unfinished sessions dirty and records a live append during oversized-line catch-up", () => {
+    vi.setSystemTime(poll);
+    const { events } = fixture();
+    writeFileSync(events, "x".repeat(700) + "\n" + completed(poll, "historical"));
+    const run = () => ingest.pollGrokSessions({ now: poll, maxBytes: 240 });
+    let result = run();
+    expect(result.pending).toBe(1);
+    appendFileSync(events, completed(poll, "live"));
+    for (let n = 0; n < 20 && result.pending; n++) result = run();
+    expect(result.pending).toBe(0);
+    expect(step("historical").origin).toBe("backfill");
+    expect(step("live").origin).toBe("live");
+  });
+
+  it("logs a failed session and continues processing its siblings", () => {
+    vi.setSystemTime(poll);
+    fixture(poll - day, "healthy");
+    const broken = fixture(poll, "broken");
+    writeFileSync(broken.usage, "{");
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      expect(ingest.pollGrokSessions({ now: poll, budgetMs: Infinity })).toMatchObject({ sessions: 1, calls: 1 });
+      expect(warn.mock.calls.flat().join(" ")).toContain("[grok-telemetry]");
+      expect(step("t1").session_id).toBe("grok:healthy");
+    } finally { warn.mockRestore(); }
   });
 
   it("resumes a text-free cursor mid-reply and masks a credential across chunks exactly as in one pass", async () => {

@@ -102,7 +102,7 @@ function sessionCalls(path: string, sessionId: string, now: number): FrontierCal
 }
 
 type Log = { path: string; key: string; session: string; modified: number };
-const sessionRoot = () => process.env.GROK_SESSIONS_DIR || join(homedir(), ".grok", "sessions");
+export const sessionRoot = () => process.env.GROK_SESSIONS_DIR || join(homedir(), ".grok", "sessions");
 
 function discover(root: string): { state: FrontierSource["state"]; logs: Log[] } {
   const logs: Log[] = [];
