@@ -491,6 +491,9 @@ export function getAgent(id: string, machineId?: string): AgentRecord | null {
   `).get(...(machineId === undefined ? [id] : [id, machineId])) as AgentRecord | null;
 }
 
+// An agent can outlive its session. Keep those existing unscoped rows visible.
+const legacyAgentProvider = "(s.provider IS NULL OR s.provider NOT IN ('xai','google'))";
+
 export function listAgents(filters?: {
   session_id?: string;
   status?: string;
@@ -514,6 +517,7 @@ export function listAgents(filters?: {
   if (filters?.status) { clauses.push("a.status = ?"); values.push(filters.status); }
   if (filters?.type) { clauses.push("a.type = ?"); values.push(filters.type); }
   if (filters?.provider) { clauses.push("s.provider = ?"); values.push(filters.provider); }
+  else { clauses.push(legacyAgentProvider); }
 
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
   const grok = filters?.current ? grokHookScope(filters.provider, filters.machine_id) : { sql: "", args: [] };
@@ -783,6 +787,7 @@ export function listSessions(limit = 50, provider?: DbProvider, machineId?: stri
   const values: unknown[] = [];
   if (current) { clauses.push("s.status = 'active' AND s.updated_at >= ?"); values.push(Date.now() - STALE_SESSION_MS); }
   if (provider) { clauses.push("s.provider = ?"); values.push(provider); }
+  else { clauses.push("s.provider NOT IN ('xai','google')"); }
   if (machineId) { clauses.push("s.machine_id = ?"); values.push(machineId); }
   const grok = current ? grokHookScope(provider, machineId) : { sql: "", args: [] };
   const where = clauses.length ? `WHERE ${clauses.join(" AND ")}` : "";
@@ -896,7 +901,7 @@ export function touchMachineSync(machine: MachineCtx, now: number): void {
 export function getMonitorStats(provider?: DbProvider, machineId?: string): MonitorStats {
   const d = getDb();
   const pa = pArg(provider, machineId);
-  const eP = pSql("", provider, machineId);
+  const eP = legacyProviderSql("", provider, machineId);
 
   const sessions = d.prepare(
     `SELECT COUNT(*) as total, SUM(CASE WHEN status = 'active' THEN 1 ELSE 0 END) as active FROM sessions WHERE 1=1${eP}`
@@ -910,7 +915,7 @@ export function getMonitorStats(provider?: DbProvider, machineId?: string): Moni
     SELECT COUNT(*) as total, SUM(CASE WHEN a.status = 'working' THEN 1 ELSE 0 END) as working
     FROM agents a
     LEFT JOIN sessions s ON s.id = a.session_id AND s.machine_id = a.machine_id
-    WHERE 1=1${pSql("s.", provider)}${pSql("a.", undefined, machineId)}
+    WHERE 1=1${provider ? pSql("s.", provider) : ` AND ${legacyAgentProvider}`}${pSql("a.", undefined, machineId)}
   `).get(...pa) as { total: number; working: number };
 
   const todayStart = new Date(); todayStart.setHours(0, 0, 0, 0);
@@ -1357,6 +1362,8 @@ export function rollupDailyUsageRange(from: number, to: number): void {
 // provider is selected (see providerCostRows) and filter machine_id directly.
 const pSql = (prefix: string, provider?: DbProvider, machineId?: string) =>
   `${provider ? ` AND ${prefix}provider = ?` : ""}${machineId ? ` AND ${prefix}machine_id = ?` : ""}`;
+const legacyProviderSql = (prefix: string, provider?: DbProvider, machineId?: string) =>
+  pSql(prefix, provider, machineId) + (provider ? "" : ` AND ${prefix}provider NOT IN ('xai','google')`);
 const pArg = (provider?: DbProvider, machineId?: string): unknown[] =>
   [...(provider ? [provider] : []), ...(machineId ? [machineId] : [])];
 
@@ -1409,8 +1416,8 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
   const periodLength = to - from;
   const prevFrom = from - periodLength;
   const prevTo = from;
-  const sP = pSql("s.", provider, machineId);
-  const eP = pSql("", provider, machineId);
+  const sP = legacyProviderSql("s.", provider, machineId);
+  const eP = legacyProviderSql("", provider, machineId);
   const pa = pArg(provider, machineId);
 
   // Token/cost data (may be empty if no API usage tracking)
@@ -1505,7 +1512,7 @@ export function getAnalyticsOverview(from: number, to: number, provider?: DbProv
 export function getAnalyticsTrends(from: number, to: number, granularity: "hourly" | "daily", provider?: DbProvider, machineId?: string): import("@/types").TrendPoint[] {
   const d = getAnalyticsDb();
   const bucketExpr = granularity === "daily" ? "%Y-%m-%d" : "%Y-%m-%dT%H:00";
-  const eP = pSql("", provider, machineId);
+  const eP = legacyProviderSql("", provider, machineId);
   const pa = pArg(provider, machineId);
 
   // Sessions counted from the sessions table directly — a day with sessions
@@ -1610,7 +1617,7 @@ export function getSessionAnalytics(from: number, to: number, sort = "started_at
       SELECT machine_id, session_id, COUNT(*) AS tool_count
       FROM analytics_events WHERE event_type = 'tool_call' GROUP BY machine_id, session_id
     ) ec ON ec.session_id = s.id AND ec.machine_id = s.machine_id
-    WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
+    WHERE s.started_at >= ? AND s.started_at < ?${legacyProviderSql("s.", provider, machineId)}
     ORDER BY ${sortCol} ${sortOrder}
     LIMIT ? OFFSET ?
   `).all(Date.now(), from, to, ...pArg(provider, machineId), limit, offset) as import("@/types").SessionAnalyticRow[];
@@ -1618,7 +1625,7 @@ export function getSessionAnalytics(from: number, to: number, sort = "started_at
 
 export function getToolAnalytics(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").ToolAnalytics {
   const d = getAnalyticsDb();
-  const eP = pSql("", provider, machineId);
+  const eP = legacyProviderSql("", provider, machineId);
   const pa = pArg(provider, machineId);
 
   const tools = d.prepare(`
@@ -1704,7 +1711,7 @@ export function getFileAnalytics(from: number, to: number, provider?: DbProvider
     SELECT files_affected, tool_name
     FROM analytics_events
     WHERE files_affected IS NOT NULL AND files_affected != ''
-      AND timestamp >= ? AND timestamp < ?${pSql("", provider, machineId)}
+      AND timestamp >= ? AND timestamp < ?${legacyProviderSql("", provider, machineId)}
   `).all(from, to, ...pArg(provider, machineId)) as { files_affected: string; tool_name: string | null }[];
 
   const fileMap = new Map<string, { count: number; tools: Map<string, number> }>();
@@ -1765,7 +1772,7 @@ export function getModelAnalytics(from: number, to: number, provider?: DbProvide
       SUM(t.cache_write_tokens) as cache_write_tokens
     FROM token_usage t
     JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
-    WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
+    WHERE s.started_at >= ? AND s.started_at < ?${legacyProviderSql("s.", provider, machineId)}
     GROUP BY t.model
     ORDER BY cost DESC
   `).all(from, to, ...pArg(provider, machineId)) as import("@/types").ModelEntry[];
@@ -1781,7 +1788,7 @@ export function getModelAnalytics(from: number, to: number, provider?: DbProvide
           SUM(t.input_tokens + t.output_tokens) as tokens
         FROM token_usage t
         JOIN analytics_sessions s ON s.id = t.session_id AND s.machine_id = t.machine_id
-        WHERE s.started_at >= ? AND s.started_at < ?${pSql("s.", provider, machineId)}
+        WHERE s.started_at >= ? AND s.started_at < ?${legacyProviderSql("s.", provider, machineId)}
         GROUP BY date, t.model
         ORDER BY date ASC
       `).all(from, to, ...pArg(provider, machineId)) as import("@/types").ModelTrendPoint[]
@@ -1806,9 +1813,9 @@ const MODIFY_TOOLS = "('Edit', 'Write', 'NotebookEdit', 'apply_patch')";
 
 export function getUsageInsights(from: number, to: number, provider?: DbProvider, machineId?: string): import("@/types").UsageInsights {
   const d = getAnalyticsDb();
-  const eP = pSql("", provider, machineId);
-  const aeP = pSql("ae.", provider, machineId);
-  const sP = pSql("s.", provider, machineId);
+  const eP = legacyProviderSql("", provider, machineId);
+  const aeP = legacyProviderSql("ae.", provider, machineId);
+  const sP = legacyProviderSql("s.", provider, machineId);
   const pa = pArg(provider, machineId);
 
   const heatmap = d.prepare(`
