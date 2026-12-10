@@ -7,6 +7,8 @@
 # /api/ingest/v1. Running both at once would double-count that machine.
 services:
   tracker:
+    environment:
+      - GROK_SESSIONS_DIR=/grok-sessions
     volumes:
       - llm-tracker-data:/data
       # Codex CLI login, read-only — tokens stay managed by `codex` on the host
@@ -17,3 +19,6 @@ services:
       # Grok Bot must be installed on this host. Opt-in, read-only mount:
       # the tracker reads only the usage blob; this directory also holds chat transcripts.
       - "~/Library/Application Support/Grok Bot/sand-client-persistence:/grok-cache:ro"
+      # Grok session logs, read-only — the Grok telemetry watcher derives
+      # per-turn calls, steps, and turns from them.
+      - ~/.grok/sessions:/grok-sessions:ro
