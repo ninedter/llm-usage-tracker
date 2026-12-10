@@ -1,7 +1,9 @@
-import { appendFileSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { zstdCompressSync } from "node:zlib";
+import { setTimeout as delay } from "node:timers/promises";
+import { appendFileSync, mkdirSync, mkdtempSync, renameSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import type { AgentEvent } from "@/types";
 
@@ -321,4 +323,242 @@ it("assigns a trailing partial history record to the live pass that completes it
   appendFileSync(file, "\n");
   ingest.ingestRolloutFile(file, undefined, opts());
   expect(store.listSessionCalls("codex:c")).toMatchObject([{ call_id: "r", origin: "live" }]);
+});
+
+vi.mock("@/lib/ws", () => ({ broadcastEvent: vi.fn() }));
+describe("watcher cutover", () => {
+  const DAY = 86400000;
+  let watcher: typeof import("@/lib/providers/codex-watcher");
+  let broadcastEvent: typeof import("@/lib/ws").broadcastEvent;
+  let stop: (() => void) | undefined;
+  beforeEach(async () => {
+    vi.stubEnv("CODEX_HOME", root);
+    vi.useRealTimers();
+    vi.useFakeTimers({ toFake: ["Date", "setInterval", "clearInterval"] });
+    vi.setSystemTime(now);
+    watcher = await import("@/lib/providers/codex-watcher");
+    ({ broadcastEvent } = await import("@/lib/ws"));
+    vi.mocked(broadcastEvent).mockClear();
+  });
+  afterEach(() => { stop?.(); stop = undefined; });
+
+  function line(type: string, payload: object, at = now) {
+    return JSON.stringify({ type, timestamp: new Date(at).toISOString(), payload }) + "\n";
+  }
+  const header = (id: string, at = now) => line("session_meta", { id, cwd: "/合成" }, at);
+  const exact = (id: string, at = now) => line("token_usage_record", {
+    response_id: id, turn_id: "t", model: "合成模型", usage: { input_tokens: 10, output_tokens: 4, cached_input_tokens: 0 },
+  }, at);
+  const reply = (id: string, at = now) => line("event_msg", { type: "item_completed", turn_id: "t",
+    item: { type: "AgentMessage", response_id: id, text: "公開 " + id } }, at);
+  const calls = (id: string) => db.getDb().prepare("SELECT * FROM model_calls WHERE call_id = ?").all(id) as
+    { call_id: string; origin: string; source_ref: string; sync_seq: number; preview: string | null }[];
+  async function until(check: () => boolean) {
+    for (let i = 0; i < 500 && !check(); i++) await delay(5);
+    expect(check()).toBe(true);
+  }
+
+  it("backfills past legacy EOF then tails an append once", async () => {
+    const sessions = join(root, "sessions");
+    mkdirSync(sessions);
+    const path = join(sessions, "rollout-legacy.jsonl");
+    const legacy = header("legacy", now - 91 * DAY) +
+      line("event_msg", { type: "web_search_end", call_id: "legacy-search", query: "prior" }, now - 91 * DAY);
+    writeFileSync(path, legacy);
+    const { ingestRolloutFile } = ingest;
+    expect(ingestRolloutFile(path).inserted).toBe(1);
+    const events = () => db.getDb().prepare("SELECT * FROM agent_events WHERE session_id='codex:legacy'").all();
+    const priorEvents = events();
+    expect(priorEvents).toHaveLength(1);
+    const boundary = now - 30 * DAY;
+    const history = legacy + reply("expired", boundary - 1) + exact("expired", boundary - 1) +
+      reply("boundary", boundary) + exact("boundary", boundary);
+    const split = Buffer.from(exact("追加"));
+    const index = split.indexOf(Buffer.from("追")) + 1;
+    writeFileSync(path, Buffer.concat([Buffer.from(history), split.subarray(0, index)]));
+    db.getDb().prepare("UPDATE codex_ingest SET byte_offset=?, telemetry_state=NULL WHERE file_path=?")
+      .run(Buffer.byteLength(history), path);
+    const oldPath = join(sessions, "rollout-ancient.jsonl");
+    writeFileSync(oldPath, header("ancient", now - 91 * DAY) + exact("old", now - 91 * DAY));
+    const oldTime = new Date(now - 91 * DAY);
+    utimesSync(oldPath, oldTime, oldTime);
+    const missing = join(sessions, "rollout-frozen.jsonl");
+    writeFileSync(missing, header("frozen") + exact("frozen-call"));
+    ingestRolloutFile(missing);
+    rmSync(missing);
+    const frozen = () => db.getDb().prepare("SELECT * FROM token_usage WHERE session_id='codex:frozen'").all();
+    const frozenBefore = frozen();
+    expect(frozenBefore).toHaveLength(1);
+
+    stop = watcher.startCodexWatcher();
+    await until(() => calls("boundary").length === 1 && calls("old").length === 1);
+    expect(calls("old")[0]).toMatchObject({ origin: "backfill", preview: null });
+    expect(calls("boundary")[0].preview).toBe("公開 boundary");
+    expect(calls("expired")[0].preview).toBeNull();
+    expect(events()).toEqual(priorEvents);
+    expect(vi.mocked(broadcastEvent).mock.calls.filter(([e]) => e.type === "event_created")).toHaveLength(0);
+    expect(calls("追加")).toHaveLength(0);
+    const firstSeq = calls("boundary")[0].sync_seq;
+    stop();
+    appendFileSync(path, split.subarray(index));
+    stop = watcher.startCodexWatcher();
+    vi.advanceTimersByTime(4000);
+    expect(calls("追加").map(c => c.origin)).toEqual(["live"]);
+    expect(calls("追加")[0]).toMatchObject({ call_id: "追加", model: "合成模型", input_tokens: 10, output_tokens: 4 });
+    expect(JSON.parse(calls("追加")[0].source_ref)).toEqual({
+      path: "sessions/rollout-legacy.jsonl", offset: Buffer.byteLength(history), line: 7,
+    });
+    vi.advanceTimersByTime(4000);
+    expect(calls("追加")).toHaveLength(1);
+    expect(calls("boundary")[0].sync_seq).toBe(firstSeq);
+    expect(frozen()).toEqual(frozenBefore);
+  });
+
+  it("polls only the requested files and counts newly inserted events once", () => {
+    const dir = join(root, "sessions");
+    mkdirSync(dir);
+    const files = ["selected", "other"].map(id => {
+      const path = join(dir, `rollout-${id}.jsonl`);
+      writeFileSync(path, header(id) + line("event_msg", { type: "web_search_end", query: id, call_id: id }) + exact(id));
+      return path;
+    });
+    const selection = { files: [files[0]], broadcast: true };
+    expect(watcher.pollOnce(dir, 0, selection)).toBe(1);
+    expect(calls("selected")).toMatchObject([{ origin: "backfill" }]);
+    expect(db.getCodexIngest(files[1])).toBeNull();
+    expect(broadcastEvent).not.toHaveBeenCalled();
+    appendFileSync(files[0], line("event_msg", { type: "web_search_end", query: "appended", call_id: "new" }));
+    expect(watcher.pollOnce(dir, 0, selection)).toBe(1);
+    expect(watcher.pollOnce(dir, 0, selection)).toBe(0);
+    expect(broadcastEvent).toHaveBeenCalledTimes(1);
+  });
+
+  it("preserves pending boundaries on restart while another session tails live", async () => {
+    const dir = join(root, "sessions");
+    mkdirSync(dir);
+    const busy = join(dir, "rollout-a.jsonl");
+    const peer = join(dir, "rollout-peer.jsonl");
+    const prefix = header("busy") + "\n".repeat(180_000) + exact("before-stop");
+    writeFileSync(busy, prefix);
+    writeFileSync(peer, header("peer"));
+    ingest.ingestRolloutFile(peer, undefined, opts());
+    stop = watcher.startCodexWatcher();
+    vi.advanceTimersByTime(4000); // Only one bounded batch of the large file.
+    const saved = JSON.parse(db.getCodexIngest(busy)!.telemetry_state!);
+    expect(saved.byteOffset).toBeGreaterThan(0);
+    expect(saved.byteOffset).toBeLessThan(saved.cutoff);
+    expect(saved.cutoff).toBe(Buffer.byteLength(prefix));
+    stop();
+    appendFileSync(busy, exact("after-stop", now + 1));
+    appendFileSync(peer, exact("peer-live", now + 1));
+    stop = watcher.startCodexWatcher();
+    vi.advanceTimersByTime(4000);
+    expect(calls("peer-live")).toMatchObject([{ origin: "live" }]);
+    expect(calls("after-stop")).toEqual([]);
+    await until(() => calls("after-stop").length === 1);
+    expect(calls("before-stop")).toMatchObject([{ origin: "backfill" }]);
+    expect(calls("after-stop")).toMatchObject([{ origin: "live" }]);
+  });
+
+  it("discovers restored history at 60 seconds and respects an explicit lookback", async () => {
+    const dir = join(root, "sessions");
+    mkdirSync(dir);
+    const old = join(dir, "rollout-excluded.jsonl");
+    writeFileSync(old, header("excluded") + exact("excluded"));
+    utimesSync(old, new Date(now - 3 * DAY), new Date(now - 3 * DAY));
+    stop = watcher.startCodexWatcher({ backfillDays: 1 });
+    expect(db.getCodexIngest(old)).toBeNull();
+    const restored = join(dir, "rollout-restored.jsonl");
+    writeFileSync(restored, header("restored", now - DAY) + exact("restored", now - DAY) +
+      line("event_msg", { type: "web_search_end", query: "historic", call_id: "historic" }, now - DAY) +
+      exact("current", now + 10) + line("event_msg", { type: "web_search_end", query: "live", call_id: "live" }, now + 10));
+    utimesSync(restored, new Date(now + 20), new Date(now + 20));
+    vi.advanceTimersByTime(56_000);
+    expect(db.getCodexIngest(restored)).toBeNull();
+    vi.advanceTimersByTime(4000);
+    expect(calls("restored")).toMatchObject([{ origin: "backfill" }]);
+    expect(calls("current")).toMatchObject([{ origin: "live" }]);
+    expect(vi.mocked(broadcastEvent).mock.calls.filter(([e]) => e.type === "event_created"))
+      .toMatchObject([[{ data: { summary: "live" } }]]);
+    expect(db.getCodexIngest(old)).toBeNull();
+    expect(db.deleteBefore(now).sessions).toBe(1);
+    stop();
+    const archives = join(root, "archived_sessions");
+    mkdirSync(archives);
+    const archived = join(archives, "rollout-restored.jsonl.zst");
+    writeFileSync(archived, zstdCompressSync(header("restored", now - DAY) + exact("purged")));
+    stop = watcher.startCodexWatcher();
+    await until(() => db.getCodexIngest(archived)?.status === "done");
+    expect(db.getSession("codex:restored", LOCAL_MACHINE_ID)).toBeFalsy();
+    expect(calls("purged")).toEqual([]);
+  });
+
+  it("reconstructs a split UTF-8 archive reply from a committed decompressed prefix", async () => {
+    const dir = join(root, "archived_sessions");
+    mkdirSync(dir);
+    const path = join(dir, "rollout-split.jsonl.zst");
+    const message = reply("split");
+    const beforeText = Buffer.byteLength(header("split") + message.split("公開")[0]);
+    const padding = "\n".repeat(16383 - beforeText);
+    const prefix = header("split") + padding;
+    const committed = prefix + message + "\n".repeat(18000);
+    const first = zstdCompressSync(committed);
+    const last = zstdCompressSync(exact("split"));
+    writeFileSync(path, Buffer.concat([first, last.subarray(0, 2)]));
+    await expect(ingest.ingestArchivedRollout(path, root, now)).rejects.toThrow();
+    const partial = db.getCodexIngest(path)!;
+    expect(partial.status).toBe("active");
+    expect(partial.byte_offset).toBeGreaterThan(Buffer.byteLength(prefix + message));
+    expect(partial.telemetry_state).not.toContain("公開");
+    expect(calls("split")).toEqual([]);
+    appendFileSync(path, last.subarray(2));
+    await ingest.ingestArchivedRollout(path, root, now);
+    expect(db.getCodexIngest(path)?.status).toBe("done");
+    expect(calls("split")).toMatchObject([{ origin: "backfill", preview: "公開 split" }]);
+    expect(JSON.parse(calls("split")[0].source_ref)).toEqual({ path: "archived_sessions/rollout-split.jsonl.zst",
+      offset: Buffer.byteLength(prefix), line: padding.length + 2 });
+  });
+
+  it("resumes archive-only discovery and retries a truncated frame after repair", async () => {
+    const dir = join(root, "archived_sessions");
+    mkdirSync(dir);
+    const path = join(dir, "rollout-sample.jsonl.zst");
+    const prefix = header("archive");
+    writeFileSync(path, zstdCompressSync(prefix + exact("archive-r")));
+    stop = watcher.startCodexWatcher();
+    await until(() => db.getCodexIngest(path)?.status === "done");
+    const completed = db.getCodexIngest(path);
+    const rows = calls("archive-r");
+    expect(rows).toHaveLength(1);
+    expect(rows[0]).toMatchObject({ call_id: "archive-r", origin: "backfill" });
+    expect(JSON.parse(rows[0].source_ref)).toEqual({
+      path: "archived_sessions/rollout-sample.jsonl.zst", offset: Buffer.byteLength(prefix), line: 2,
+    });
+    stop();
+    stop = watcher.startCodexWatcher();
+    const badPath = join(dir, "rollout-truncated.jsonl.zst");
+    // A complete first frame commits a batch even if the next frame is truncated.
+    const good = Buffer.concat([zstdCompressSync(header("repair") + reply("repair-r") + exact("repair-r") +
+      "\n".repeat(70000)), zstdCompressSync("\n".repeat(8000))]);
+    writeFileSync(badPath, good.subarray(0, -2));
+    const failure = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      vi.advanceTimersByTime(60_000);
+      await until(() => failure.mock.calls.some(args => args.join(" ").includes(badPath)));
+      const partial = db.getCodexIngest(badPath);
+      expect(partial?.status).toBe("active");
+      expect(partial!.byte_offset).toBeGreaterThan(0);
+      expect(calls("repair-r")).toHaveLength(1);
+      const partialSeq = calls("repair-r")[0].sync_seq;
+      const repaired = join(dir, "repair.tmp");
+      writeFileSync(repaired, good);
+      renameSync(repaired, badPath);
+      vi.advanceTimersByTime(60_000);
+      await until(() => db.getCodexIngest(badPath)?.status === "done");
+      expect(calls("repair-r")).toHaveLength(1);
+      expect(calls("repair-r")[0]).toMatchObject({ preview: "公開 repair-r", origin: "backfill", sync_seq: partialSeq });
+      expect(calls("archive-r")).toEqual(rows);
+      expect(db.getCodexIngest(path)).toEqual(completed);
+    } finally { failure.mockRestore(); }
+  });
 });

@@ -500,6 +500,8 @@ The machine filter limits all tabs to the selected host. Grok Build and Antigrav
 
 ## Recent updates
 
+**Codex totals now use exact response records when available. Native child-thread totals go down because inherited parent history is excluded. Older rollouts retain their cumulative totals.**
+
 ### 0.3.0 — November 30, 2026
 
 | Where | What's new |

@@ -16,6 +16,7 @@ RUN npm run build
 
 # --- Runner ---
 FROM node:22-bookworm-slim AS runner
+RUN node -e "if (typeof require('node:zlib').createZstdDecompress !== 'function') process.exit(1)"
 WORKDIR /app
 
 ENV NODE_ENV=production \

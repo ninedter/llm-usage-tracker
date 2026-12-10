@@ -1,12 +1,12 @@
 import { existsSync, readdirSync, statSync } from "fs";
 import { homedir } from "os";
 import { join, basename } from "path";
-import { ingestRolloutFile, closeIdleCodexSessions } from "@/lib/providers/codex-ingest";
+import { getSetting, setSetting } from "@/lib/db";
+import { snapshotRollout, ingestArchivedRollout, ingestRolloutFile, closeIdleCodexSessions } from "@/lib/providers/codex-ingest";
 import { broadcastEvent } from "@/lib/ws";
 
 const DAY = 86400000;
 const DEFAULT_INTERVAL_MS = 4000;
-const DEFAULT_BACKFILL_DAYS = 90;
 const FULL_SCAN_INTERVAL_MS = 60_000;
 
 /**
@@ -17,10 +17,10 @@ const FULL_SCAN_INTERVAL_MS = 60_000;
  */
 export function codexHome(): string | null {
   const home = process.env.CODEX_HOME || join(homedir(), ".codex");
-  return existsSync(join(home, "sessions")) ? home : null;
+  return ["sessions", "archived_sessions"].some(dir => existsSync(join(home, dir))) ? home : null;
 }
 
-function walk(dir: string): string[] {
+function walk(dir: string, suffix: string): string[] {
   const out: string[] = [];
   let entries;
   try {
@@ -30,8 +30,8 @@ function walk(dir: string): string[] {
   }
   for (const e of entries) {
     const full = join(dir, e.name);
-    if (e.isDirectory()) out.push(...walk(full));
-    else if (e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(".jsonl")) out.push(full);
+    if (e.isDirectory()) out.push(...walk(full, suffix));
+    else if (e.isFile() && e.name.startsWith("rollout-") && e.name.endsWith(suffix)) out.push(full);
   }
   return out;
 }
@@ -47,8 +47,13 @@ function dateFromName(name: string): number | null {
  * recently modified (an old-named session that is still being appended to).
  */
 export function discoverRolloutFiles(sessionsDir: string, sinceMs: number): string[] {
-  return walk(sessionsDir)
+  return discoverFiles(sessionsDir, sinceMs, ".jsonl");
+}
+
+function discoverFiles(dir: string, sinceMs: number, suffix: string) {
+  return walk(dir, suffix)
     .filter((f) => {
+      if (sinceMs === 0) return true;
       const named = dateFromName(basename(f));
       if (named !== null && named >= sinceMs - DAY) return true;
       try {
@@ -75,103 +80,174 @@ export function scanDirsForTick(nowMs: number, lastFullScanMs: number): "full" |
   return dirs;
 }
 
-/**
- * One sweep: ingest anything new in every in-window rollout file, then retire
- * sessions whose logs have gone quiet.
- *
- * `broadcast` is off for the initial backfill on purpose — pushing 37k historic
- * events down the SSE channel would swamp the live Activity feed (and the
- * browser) with months-old history pretending to be happening now.
- *
- * `opts.files`, when supplied, replaces the full-tree `discoverRolloutFiles`
- * scan — used by the interval tick to poll only today's (and, briefly after
- * midnight, yesterday's) day-dir instead of walking the whole sessions tree.
- */
-export function pollOnce(sessionsDir: string, sinceMs = 0, opts?: { broadcast?: boolean; files?: string[] }): number {
-  const broadcast = opts?.broadcast ?? false;
-  const files = opts?.files ?? discoverRolloutFiles(sessionsDir, sinceMs);
-
-  let inserted = 0;
+// Capture all discovery boundaries before scheduling any of their bytes. The
+// home marker also distinguishes a restart from this machine's first scan.
+function snapshot(files: string[], root: string, now: number) {
+  const key = `codex_telemetry_cutover:${root}`;
+  const previous = getSetting(key);
+  const cutover = previous === null ? now : Number(previous);
+  if (previous === null) setSetting(key, String(now));
+  const ready = new Map<string, boolean>();
   for (const file of files) {
     try {
-      const res = ingestRolloutFile(
-        file,
-        broadcast ? (e) => broadcastEvent({ type: "event_created", data: e }) : undefined
-      );
-      inserted += res.inserted;
+      ready.set(file, snapshotRollout(file, root, cutover, previous === null));
     } catch (err) {
-      // One bad file must never stall the sweep or take the server down.
-      console.error(`[codex-watcher] ingest failed for ${file}:`, err);
+      console.error(`[codex-watcher] snapshot failed for ${file}:`, err);
     }
   }
+  return ready;
+}
 
+function readBatch(file: string, root: string, broadcast: boolean, untilByte?: number) {
+  try {
+    return ingestRolloutFile(file, broadcast ? e => broadcastEvent({ type: "event_created", data: e }) : undefined,
+      { root, origin: "live", nowMs: Date.now(), singleBatch: true, untilByte });
+  } catch (err) {
+    console.error(`[codex-watcher] ingest failed for ${file}:`, err);
+    return null;
+  }
+}
+
+function closeIdle(broadcast: boolean) {
   try {
     const closed = closeIdleCodexSessions();
     if (closed > 0 && broadcast) broadcastEvent({ type: "stats_updated", data: { closed } });
   } catch (err) {
     console.error("[codex-watcher] closing idle sessions failed:", err);
   }
+}
 
+export function pollOnce(sessionsDir: string, sinceMs = 0, opts?: { broadcast?: boolean; files?: string[] }): number {
+  const files = opts?.files ?? discoverRolloutFiles(sessionsDir, sinceMs);
+  const root = process.env.CODEX_HOME || join(homedir(), ".codex");
+  let inserted = 0;
+  const pending = new Map<string, number>();
+  for (const file of snapshot(files, root, Date.now()).keys()) {
+    try { pending.set(file, statSync(file).size); }
+    catch (err) { console.error(`[codex-watcher] stat failed for ${file}:`, err); }
+  }
+  for (const [file, end] of pending) {
+    pending.delete(file);
+    const result = readBatch(file, root, opts?.broadcast ?? false, end);
+    inserted += result?.inserted ?? 0;
+    if (result?.hasMore) pending.set(file, end);
+  }
+  closeIdle(opts?.broadcast ?? false);
   return inserted;
 }
 
-/**
- * Backfill the last N days, then tail for new bytes on an interval.
- *
- * Polling (not fs.watch) is deliberate: fs.watch doesn't reliably deliver
- * events for Docker bind-mounts of macOS host dirs, so a single polling path
- * is what makes this work identically on the host and in Docker.
- */
 export function startCodexWatcher(opts?: { intervalMs?: number; backfillDays?: number }): () => void {
   const home = codexHome();
   if (!home) {
-    console.log("[codex-watcher] no ~/.codex/sessions — Codex tracking disabled");
+    console.log("[codex-watcher] no Codex rollout directories — tracking disabled");
     return () => {};
   }
+  const root = home;
+  const sessionsDir = join(root, "sessions");
+  const since = opts?.backfillDays === undefined ? 0 : Date.now() - opts.backfillDays * DAY;
+  let lastFullScan = Date.now();
+  const controller = new AbortController();
+  const knownFiles = new Set<string>();
+  const pending = new Set<string>();
+  let scheduled: NodeJS.Immediate | undefined;
 
-  const sessionsDir = join(home, "sessions");
-  const intervalMs = opts?.intervalMs ?? DEFAULT_INTERVAL_MS;
-  const backfillDays = opts?.backfillDays ?? DEFAULT_BACKFILL_DAYS;
-  const since = Date.now() - backfillDays * DAY;
-
-  try {
-    const t0 = Date.now();
-    const n = pollOnce(sessionsDir, since, { broadcast: false }); // history is not "live"
-    console.log(`[codex-watcher] backfill: ${n} new events from the last ${backfillDays}d (${Date.now() - t0}ms)`);
-  } catch (err) {
-    console.error("[codex-watcher] backfill failed:", err);
+  const settledSizes = new Map<string, number>();
+  function service(file: string) {
+    // Reading the size before ingest avoids losing an append racing this pass.
+    // Quiescent history requires only a stat between the minute-long scans.
+    try {
+      const size = statSync(file).size;
+      if (settledSizes.get(file) === size) return;
+      const result = readBatch(file, root, true);
+      if (!result) return;
+      if (result.hasMore) pending.add(file);
+      else settledSizes.set(file, size);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "ENOENT") console.error(`[codex-watcher] stat failed for ${file}:`, err);
+    }
   }
 
-  let running = false;
-  let lastFullScan = 0;
-  let knownFiles: string[] = [];
+  function advanceQueue() {
+    const file = pending.values().next().value;
+    if (!file) return;
+    pending.delete(file);
+    service(file);
+  }
 
-  const timer = setInterval(() => {
-    if (running) return; // a slow sweep must not overlap itself
-    running = true;
+  // One transaction per turn of the event loop. Requeue a long file behind
+  // its peers so live polls and other sessions can run between its batches.
+  function schedule() {
+    if (controller.signal.aborted || scheduled || !pending.size) return;
+    scheduled = setImmediate(() => {
+      scheduled = undefined;
+      advanceQueue();
+      schedule();
+    });
+    scheduled.unref();
+  }
+
+  const archives = new Set<string>();
+  let drainingArchives = false;
+  async function drainArchives() {
+    if (drainingArchives) return;
+    drainingArchives = true;
     try {
-      // from here on, events really are live
+      for (const path of archives) {
+        if (controller.signal.aborted) break;
+        try { await ingestArchivedRollout(path, root, Date.now(), controller.signal); }
+        catch (err) {
+          if (!controller.signal.aborted) console.error(`[codex-watcher] archive ingest failed for ${path}:`, err);
+        }
+        archives.delete(path);
+      }
+    } finally { drainingArchives = false; }
+  }
+
+  function discover(full: boolean, files: string[]) {
+    const added = files.filter(file => !knownFiles.has(file));
+    const ready = snapshot(added, root, Date.now());
+    if (full) {
+      const present = new Set(files);
+      for (const file of knownFiles) {
+        if (present.has(file)) continue;
+        knownFiles.delete(file);
+        settledSizes.delete(file);
+        pending.delete(file);
+      }
+      for (const path of discoverFiles(join(root, "archived_sessions"), since, ".jsonl.zst")) archives.add(path);
+      void drainArchives();
+    }
+    for (const [file, hasHistory] of ready) {
+      settledSizes.delete(file);
+      knownFiles.add(file);
+      if (hasHistory) pending.add(file);
+    }
+  }
+
+  discover(true, discoverRolloutFiles(sessionsDir, since));
+  schedule();
+  closeIdle(false);
+  const timer = setInterval(() => {
+    try {
       const plan = scanDirsForTick(Date.now(), lastFullScan);
       if (plan === "full") {
         lastFullScan = Date.now();
-        knownFiles = discoverRolloutFiles(sessionsDir, since);
-        pollOnce(sessionsDir, since, { broadcast: true, files: knownFiles });
+        discover(true, discoverRolloutFiles(sessionsDir, since));
       } else {
-        const todays = plan.flatMap((rel) => discoverRolloutFiles(join(sessionsDir, rel), since));
-        // union with the known set so an already-discovered but still-active
-        // older file keeps getting tailed between full walks
-        const union = Array.from(new Set([...knownFiles, ...todays]));
-        knownFiles = union;
-        pollOnce(sessionsDir, since, { broadcast: true, files: union });
+        discover(false, plan.flatMap(dir => discoverRolloutFiles(join(sessionsDir, dir), since)));
       }
+      for (const file of knownFiles) if (!pending.has(file)) service(file);
+      advanceQueue();
+      schedule();
+      closeIdle(true);
     } catch (err) {
       console.error("[codex-watcher] poll failed:", err);
-    } finally {
-      running = false;
     }
-  }, intervalMs);
-
-  timer.unref?.(); // never hold the process open
-
-  return () => clearInterval(timer);
+  }, opts?.intervalMs ?? DEFAULT_INTERVAL_MS);
+  timer.unref?.();
+  return () => {
+    controller.abort();
+    clearInterval(timer);
+    if (scheduled) clearImmediate(scheduled);
+  };
 }

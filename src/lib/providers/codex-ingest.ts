@@ -1,3 +1,8 @@
+import { createHash } from "node:crypto";
+import { pipeline } from "node:stream/promises";
+import { open } from "node:fs/promises";
+import { setImmediate as yieldToTail } from "node:timers/promises";
+import { createZstdDecompress } from "node:zlib";
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { isAbsolute, join, relative, sep } from "node:path";
@@ -27,6 +32,7 @@ export interface IngestResult {
   inserted: number;
   newByteOffset: number;
   threadId: string | null;
+  hasMore?: boolean;
 }
 
 export const LIVE_WINDOW_MS = 5 * 60_000;
@@ -37,6 +43,10 @@ interface Checkpoint {
   byteOffset: number;
   nextLine: number;
   cutoff: number;
+  // A restored file can contain both pre-cutover history and later activity.
+  discovered?: { end: number; cutoverMs: number };
+  archive?: { size: number; mtimeMs: number; prefixHash?: string };
+  purged?: boolean;
   startOrdinal: number | null;
   decoder: CodexState | null;
   cumulative: CodexTokenTotals | null;
@@ -56,22 +66,33 @@ function checkpoint(cursor: CodexIngestRow | null, cutoff: number): Checkpoint {
 
 // Yield bounded batches ending at physical newlines. A single large record can
 // span multiple reads. An unexpected EOF aborts the transaction for this pass.
+class CompleteLines {
+  private pending: Buffer[] = [];
+
+  push(chunk: Buffer): Buffer | null {
+    const boundary = chunk.lastIndexOf(10) + 1;
+    if (!boundary) {
+      this.pending.push(chunk);
+      return null;
+    }
+    const complete = chunk.subarray(0, boundary);
+    const bytes = this.pending.length ? Buffer.concat([...this.pending, complete]) : complete;
+    this.pending = boundary < chunk.length ? [chunk.subarray(boundary)] : [];
+    return bytes;
+  }
+
+  remainder() { return Buffer.concat(this.pending); }
+}
+
 function* completeBatches(fd: number, start: number, end: number) {
-  let pending: Buffer[] = [];
+  const lines = new CompleteLines();
   while (start < end) {
     const buf = Buffer.allocUnsafe(Math.min(READ_SIZE, end - start));
     const n = readSync(fd, buf, 0, buf.length, start);
     if (!n) throw new Error("Codex rollout shortened during read");
     start += n;
-    const bytes = buf.subarray(0, n);
-    const boundary = bytes.lastIndexOf(10) + 1;
-    if (!boundary) {
-      pending.push(bytes);
-      continue;
-    }
-    const complete = bytes.subarray(0, boundary);
-    yield pending.length ? Buffer.concat([...pending, complete]) : complete;
-    pending = boundary < n ? [bytes.subarray(boundary)] : [];
+    const bytes = lines.push(buf.subarray(0, n));
+    if (bytes) yield bytes;
   }
 }
 
@@ -218,22 +239,28 @@ function legacyEvents(record: unknown, threadId: string) {
   return mapEventRecord(record, threadId);
 }
 
-interface IngestOptions { root: string; origin: RowOrigin; nowMs: number; untilByte?: number }
+interface IngestOptions { root: string; origin: RowOrigin; nowMs: number; untilByte?: number; singleBatch?: boolean }
 
-function ingestPlain(fd: number, path: string, filePath: string, events: AgentEvent[] | undefined, opts?: IngestOptions): IngestResult {
-  const cursor = getCodexIngest(filePath);
+function unchanged(cursor: CodexIngestRow | null): IngestResult {
+  return { inserted: 0, newByteOffset: cursor?.byte_offset ?? 0, threadId: cursor?.thread_id || null };
+}
+
+interface BatchOptions {
+  lookup: CodexRecordLookup;
+  origin: RowOrigin;
+  now: number;
+  live: boolean;
+  events?: AgentEvent[];
+  singleBatch?: boolean;
+  parseLines?: typeof readCodexLines;
+}
+
+function persistBatches(filePath: string, path: string, cursor: CodexIngestRow | null, state: Checkpoint,
+  batches: Iterable<Buffer>, options: BatchOptions): IngestResult {
+  const { lookup, origin, now, live, events, singleBatch, parseLines = readCodexLines } = options;
   const watermark = cursor?.byte_offset ?? 0;
-  const unchanged = { inserted: 0, newByteOffset: watermark, threadId: cursor?.thread_id || null };
-  const { size, mtimeMs } = fstatSync(fd);
-  const now = opts?.nowMs ?? Date.now();
-  const origin = opts?.origin ?? "live";
-  const end = opts?.untilByte ?? size;
-  if (!Number.isSafeInteger(end) || end < 0) throw new RangeError("Invalid Codex byte boundary");
-  const state = checkpoint(cursor, origin === "backfill" ? Math.max(watermark, end) : watermark);
-  if (end > size || end <= state.byteOffset || size < watermark) return unchanged;
-  // Purging a session deliberately retains its ingest cursor.
-  const priorSession = cursor?.thread_id ? getSession(sessionIdFor(cursor.thread_id), LOCAL_MACHINE_ID) : null;
-  if (cursor?.thread_id && !priorSession) return unchanged;
+  let priorSession = cursor?.thread_id ? getSession(sessionIdFor(cursor.thread_id), LOCAL_MACHINE_ID) : null;
+  if (state.purged || (cursor?.thread_id && !priorSession)) return unchanged(cursor);
 
   if (state.decoder && !state.decoder.exactMode) state.decoder.exactMode = hasExact(state.decoder.ownerThreadId);
   let inserted = 0;
@@ -243,14 +270,23 @@ function ingestPlain(fd: number, path: string, filePath: string, events: AgentEv
   let tool = cursor?.thread_id ? getAgent(agentIdFor(cursor.thread_id), LOCAL_MACHINE_ID)?.current_tool ?? null : null;
   let accountKey: string | undefined;
   const account = () => accountKey ??= OpenAIClient.readCodexAuth()?.accountId ?? "default";
-  const lookup = plainLookup(fd, path, end, state);
   const start = state.byteOffset;
-  for (const bytes of completeBatches(fd, start, end)) {
-    for (const { record, ref } of readCodexLines(bytes, path, state.byteOffset, state.nextLine)) {
+  for (const bytes of batches) {
+    for (const { record, ref } of parseLines(bytes, path, state.byteOffset, state.nextLine)) {
       if (!state.decoder) {
         const info = readSessionInfo([record]);
         if (!info) continue;
         if (cursor?.thread_id && cursor.thread_id !== info.thread_id) throw new Error("Codex rollout owner changed");
+        // Purges keep the local cursor. A restored copy may use a new path.
+        priorSession ??= getSession(sessionIdFor(info.thread_id), LOCAL_MACHINE_ID);
+        if (!priorSession && getDb().prepare(
+          "SELECT 1 FROM codex_ingest WHERE thread_id = ? LIMIT 1"
+        ).get(info.thread_id)) {
+          state.purged = true;
+          upsertCodexIngest({ file_path: filePath, byte_offset: watermark, thread_id: info.thread_id,
+            status: state.archive ? "active" : "done", last_seen_at: now, telemetry_state: JSON.stringify(state) });
+          return unchanged(cursor);
+        }
         ensureOwner(info);
         state.decoder = newCodexState(info.thread_id);
         state.decoder.exactMode = hasExact(info.thread_id);
@@ -262,7 +298,9 @@ function ingestPlain(fd: number, path: string, filePath: string, events: AgentEv
       const threadId = decoder.ownerThreadId;
       if (!ownsCodexRecord(record, threadId, state.startOrdinal)) continue;
       const sessionId = sessionIdFor(threadId);
-      const rowOrigin = ref.offset < state.cutoff ? "backfill" : origin;
+      const restoredHistory = state.discovered && ref.offset < state.discovered.end &&
+        readLastTimestamp([record]) < state.discovered.cutoverMs;
+      const rowOrigin = ref.offset < state.cutoff || restoredHistory ? "backfill" : origin;
       const result = persistTelemetry(record, ref, state, decoder, rowOrigin, now, lookup, account);
       if (result.changed) changedCalls = true;
       if (result.observedTotals) observedTotals = true;
@@ -278,7 +316,7 @@ function ingestPlain(fd: number, path: string, filePath: string, events: AgentEv
         }, "openai", ev.source_id);
         if (created.inserted) {
           inserted++;
-          events?.push(created);
+          if (rowOrigin === "live") events?.push(created);
           if (ev.event_type === "tool_call") tool = toolName;
           else if (ev.event_type === "tool_result") tool = null;
         }
@@ -286,12 +324,10 @@ function ingestPlain(fd: number, path: string, filePath: string, events: AgentEv
     }
     for (const byte of bytes) if (byte === 10) state.nextLine++;
     state.byteOffset += bytes.length;
+    if (singleBatch) break;
   }
-  if (state.byteOffset === start) return unchanged;
-  // Only lines complete at cutover belong to the historical prefix.
-  if (end === state.cutoff) state.cutoff = state.byteOffset;
+  if (state.byteOffset === start) return unchanged(cursor);
   const threadId = state.decoder?.ownerThreadId ?? null;
-  const live = now - mtimeMs < LIVE_WINDOW_MS;
   if (threadId) {
     const sessionId = sessionIdFor(threadId);
     // A migrated legacy cursor may already include later cumulative counts.
@@ -308,45 +344,269 @@ function ingestPlain(fd: number, path: string, filePath: string, events: AgentEv
         deriveTokenUsage(sessionId, "openai");
       }
     }
-    if (lastTs && (!priorSession || lastTs > priorSession.updated_at || inserted || changedCalls)) {
+    const newerActivity = !priorSession || lastTs > priorSession.updated_at;
+    if (lastTs && (newerActivity || (!state.archive && (inserted || changedCalls)))) {
       updateActivity(threadId, Math.max(lastTs, priorSession?.updated_at ?? 0), live, tool);
     }
   }
   const byteOffset = Math.max(watermark, state.byteOffset);
   upsertCodexIngest({ file_path: filePath, byte_offset: byteOffset, thread_id: threadId ?? cursor?.thread_id ?? "",
-    last_seen_at: now, status: live ? "active" : "done", telemetry_state: JSON.stringify(state) });
+    last_seen_at: now, status: state.archive || live ? "active" : "done", telemetry_state: JSON.stringify(state) });
   return { inserted, newByteOffset: byteOffset, threadId };
 }
 
-export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) => void, opts?: IngestOptions): IngestResult {
-  let fd: number;
-  let path: string;
-  let fullPath: string;
+function rolloutPath(filePath: string, root: string) {
+  const fullPath = realpathSync(filePath);
+  const path = relative(realpathSync(root), fullPath);
+  if (!path || path === ".." || path.startsWith(".." + sep) || isAbsolute(path)) throw new Error("Rollout outside Codex root");
+  return { fullPath, path };
+}
+
+function checkOpened(fd: number, fullPath: string) {
+  const stat = fstatSync(fd);
+  const named = statSync(fullPath);
+  if (!stat.isFile() || stat.dev !== named.dev || stat.ino !== named.ino || realpathSync(fullPath) !== fullPath) {
+    throw new Error("Expected a stable regular Codex rollout file");
+  }
+  return stat;
+}
+
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+function openRollout(filePath: string, root: string) {
+  const { path, fullPath } = rolloutPath(filePath, root);
+  const fd = openSync(fullPath, readFlags);
   try {
-    const root = realpathSync(opts?.root ?? (process.env.CODEX_HOME || join(homedir(), ".codex")));
-    fullPath = realpathSync(filePath);
-    path = relative(root, fullPath);
-    if (!path || path === ".." || path.startsWith(".." + sep) || isAbsolute(path)) throw new Error("Rollout outside Codex root");
-    fd = openSync(fullPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+    return { fd, path, stat: checkOpened(fd, fullPath) };
+  } catch (error) {
+    closeSync(fd);
+    throw error;
+  }
+}
+
+// Snapshot a physical newline, including when the writer has stopped mid-codepoint.
+function completeEnd(fd: number, size: number) {
+  if (!size) return 0;
+  const lastByte = Buffer.allocUnsafe(1);
+  if (readSync(fd, lastByte, 0, 1, size - 1) === 1 && lastByte[0] === 10) return size;
+  const buf = Buffer.allocUnsafe(Math.min(READ_SIZE, size));
+  for (let end = size; end > 0;) {
+    const start = Math.max(0, end - buf.length);
+    const n = readSync(fd, buf, 0, end - start, start);
+    if (n !== end - start) throw new Error("Codex rollout shortened during discovery");
+    const last = buf.subarray(0, n).lastIndexOf(10);
+    if (last !== -1) return start + last + 1;
+    end = start;
+  }
+  return 0;
+}
+
+export function snapshotRollout(filePath: string, root: string, cutoverMs: number, initial: boolean) {
+  const cursor = getCodexIngest(filePath);
+  if (cursor?.telemetry_state) {
+    const state = checkpoint(cursor, 0);
+    return state.byteOffset < state.cutoff;
+  }
+  const { fd, stat } = openRollout(filePath, root);
+  try {
+    const end = completeEnd(fd, stat.size);
+    const cutoff = initial || stat.mtimeMs < cutoverMs ? end : cursor?.byte_offset ?? 0;
+    const state = checkpoint(cursor, cutoff);
+    if (end > cutoff) state.discovered = { end, cutoverMs };
+    upsertCodexIngest({ file_path: filePath, byte_offset: cursor?.byte_offset ?? 0, thread_id: cursor?.thread_id ?? null,
+      status: cursor?.status ?? "active", last_seen_at: Date.now(), telemetry_state: JSON.stringify(state) });
+    return state.byteOffset < state.cutoff;
+  } finally { closeSync(fd); }
+}
+
+export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) => void, opts?: IngestOptions): IngestResult {
+  let opened;
+  try {
+    opened = openRollout(filePath, opts?.root ?? (process.env.CODEX_HOME || join(homedir(), ".codex")));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-    const cursor = getCodexIngest(filePath);
-    return { inserted: 0, newByteOffset: cursor?.byte_offset ?? 0, threadId: cursor?.thread_id || null };
+    return unchanged(getCodexIngest(filePath));
   }
-
+  const { fd, path, stat } = opened;
   const events: AgentEvent[] | undefined = onEvent ? [] : undefined;
-  let result: IngestResult;
+  let result;
   try {
-    const opened = fstatSync(fd);
-    if (!opened.isFile()) throw new Error("Expected a regular Codex rollout file");
-    const named = statSync(fullPath);
-    if (opened.dev !== named.dev || opened.ino !== named.ino || realpathSync(fullPath) !== fullPath) {
-      throw new Error("Codex rollout changed while opening");
-    }
-    result = getDb().transaction(ingestPlain).immediate(fd, path, filePath, events, opts);
-  } finally {
-    closeSync(fd);
-  }
+    result = getDb().transaction(() => {
+      const end = opts?.untilByte ?? stat.size;
+      if (!Number.isSafeInteger(end) || end < 0) throw new RangeError("Invalid Codex byte boundary");
+      const cursor = getCodexIngest(filePath);
+      if (end > stat.size) return unchanged(cursor);
+      const origin = opts?.origin ?? "live";
+      const watermark = cursor?.byte_offset ?? 0;
+      const historyEnd = origin === "backfill" && !cursor?.telemetry_state ? completeEnd(fd, end) : 0;
+      const state = checkpoint(cursor, Math.max(watermark, historyEnd));
+      const start = state.byteOffset;
+      if (end <= start || stat.size < watermark) return unchanged(cursor);
+      const now = opts?.nowMs ?? Date.now();
+      // Commit a pending historical prefix before the same file's live suffix.
+      const limit = opts?.singleBatch && start < state.cutoff ? Math.min(end, state.cutoff) : end;
+      const res = persistBatches(filePath, path, cursor, state, completeBatches(fd, start, limit), {
+        lookup: plainLookup(fd, path, end, state), origin, now, live: now - stat.mtimeMs < LIVE_WINDOW_MS,
+        events, singleBatch: opts?.singleBatch,
+      });
+      if (state.byteOffset > start && state.byteOffset < end) res.hasMore = true;
+      return res;
+    }).immediate();
+  } finally { closeSync(fd); }
   if (onEvent && events) for (const event of events) onEvent(event);
   return result;
+}
+
+// Node 22's native decoder can emit "end" for a truncated final block. Check
+// RFC 8878 section 3.1 frame extents too. The native stream checks the payload.
+async function* frameEnds(fd: number, size: number) {
+  const buf = Buffer.allocUnsafe(5);
+  let pos = 0;
+  function header(length: number) {
+    if (readSync(fd, buf, 0, length, pos) !== length) throw new Error("Truncated Zstd header");
+    pos += length;
+    return buf.readUIntLE(0, length);
+  }
+  let blocks = 0;
+  do {
+    const magic = header(4);
+    if (magic >= 0x184d2a50 && magic <= 0x184d2a5f) {
+      const skip = header(4);
+      pos += skip;
+    } else {
+      if (magic !== 0xfd2fb528) throw new Error("Invalid Zstd frame");
+      const flags = header(1);
+      const single = (flags & 32) !== 0;
+      const contentSizeBytes = [single ? 1 : 0, 2, 4, 8][flags >>> 6];
+      pos += (single ? 0 : 1) + [0, 1, 2, 4][flags & 3] + contentSizeBytes;
+      let block;
+      do {
+        block = header(3);
+        const kind = (block >>> 1) & 3;
+        if (kind === 3) throw new Error("Invalid Zstd block");
+        pos += kind === 1 ? 1 : block >>> 3;
+        if (++blocks % 256 === 0) await yieldToTail();
+      } while (!(block & 1));
+      if (flags & 4) pos += 4;
+    }
+    yield Math.min(pos, size);
+    if (pos > size) throw new Error("Truncated Zstd frame");
+  } while (pos < size);
+}
+
+type PositionedRecord = ReturnType<typeof readCodexLines>[number];
+
+class ArchivePrefixChanged extends Error {}
+
+export async function ingestArchivedRollout(filePath: string, root: string, nowMs: number,
+  signal?: AbortSignal): Promise<IngestResult> {
+  try {
+    return await readArchive(filePath, root, nowMs, false, signal);
+  } catch (error) {
+    if (!(error instanceof ArchivePrefixChanged)) throw error;
+    return readArchive(filePath, root, nowMs, true, signal);
+  }
+}
+
+async function readArchive(filePath: string, root: string, nowMs: number, reset: boolean,
+  signal?: AbortSignal): Promise<IngestResult> {
+  const { fullPath, path } = rolloutPath(filePath, root);
+  const file = await open(fullPath, readFlags);
+  try {
+    signal?.throwIfAborted();
+    const { size, mtimeMs } = checkOpened(file.fd, fullPath);
+    let cursor = getCodexIngest(filePath);
+    let state = checkpoint(cursor, 0);
+    const sameArchive = state.archive?.size === size && state.archive.mtimeMs === mtimeMs;
+    if (sameArchive && cursor?.status === "done") return unchanged(cursor);
+    if (cursor?.thread_id && !getSession(sessionIdFor(cursor.thread_id), LOCAL_MACHINE_ID)) return unchanged(cursor);
+    if (reset || (!sameArchive && cursor?.status === "done")) {
+      // A completed archive was replaced. Decode its new contents with fresh positions.
+      state = checkpoint(null, 0);
+      cursor = null;
+    }
+    const prefixHash = state.archive?.prefixHash;
+    const hash = createHash("sha256");
+    const archive = { size, mtimeMs, prefixHash };
+    state.archive = archive;
+    // A failed stream, including a replacement that fails before its first
+    // newline, must be discoverable again.
+    upsertCodexIngest({ file_path: filePath, thread_id: cursor?.thread_id ?? null, byte_offset: state.byteOffset,
+      last_seen_at: nowMs, status: "active", telemetry_state: JSON.stringify(state) });
+    const resume = state.byteOffset;
+    const retained = new Map<number, PositionedRecord>();
+    let offset = 0;
+    let nextLine = 1;
+    let inserted = 0;
+
+    // Cache candidate records while decoding. The persisted cursor carries
+    // only their positions, so repopulate those positions during prefix replay.
+    function archiveLines(bytes: Uint8Array | string | readonly Uint8Array[], source: string, start: number, line: number) {
+      const entries = readCodexLines(bytes, source, start, line);
+      for (const entry of entries) {
+        const record = entry.record as { payload?: { item?: { type?: string } } } | null;
+        if (record?.payload?.item?.type === "AgentMessage") retained.set(entry.ref.offset, entry);
+      }
+      return entries;
+    }
+    const resumeRefs = [...(state.decoder?.replyCandidates ?? []), state.decoder?.lastReply]
+      .flatMap(candidate => candidate ? [candidate.ref.offset] : []);
+    function consume(bytes: Buffer) {
+      signal?.throwIfAborted();
+      // The decompressor can choose different chunk sizes on the next run.
+      const skip = Math.min(bytes.length, Math.max(0, resume - offset));
+      if (skip) {
+        const prefix = bytes.subarray(0, skip);
+        if (resumeRefs.some(ref => ref >= offset && ref < offset + skip)) {
+          for (const entry of readCodexLines(prefix, path, offset, nextLine)) {
+            if (resumeRefs.includes(entry.ref.offset)) retained.set(entry.ref.offset, entry);
+          }
+        }
+        hash.update(prefix);
+        for (const byte of prefix) if (byte === 10) nextLine++;
+        offset += skip;
+        if (offset === resume && (bytes[skip - 1] !== 10 || nextLine !== state.nextLine ||
+            prefixHash !== hash.copy().digest("hex"))) throw new ArchivePrefixChanged();
+      }
+      const fresh = bytes.subarray(skip);
+      if (!fresh.length) return;
+      hash.update(fresh);
+      archive.prefixHash = hash.copy().digest("hex");
+      const result = getDb().transaction(() => persistBatches(filePath, path, cursor, state, [fresh], {
+        lookup: ref => retained.get(ref.offset), origin: "backfill", now: nowMs, live: false, parseLines: archiveLines,
+      })).immediate();
+      inserted += result.inserted;
+      cursor = getCodexIngest(filePath);
+      const needed = new Set((state.decoder?.replyCandidates ?? []).map(c => c.ref.offset));
+      if (state.decoder?.lastReply) needed.add(state.decoder.lastReply.ref.offset);
+      for (const key of retained.keys()) if (!needed.has(key)) retained.delete(key);
+      offset += fresh.length;
+      nextLine = state.nextLine;
+    }
+
+    const lines = new CompleteLines();
+    // Node 22 can silently stop at the first concatenated frame. Give each
+    // frame its own native decoder, retaining JSONL framing across them all.
+    let frameStart = 0;
+    for await (const end of frameEnds(file.fd, size)) {
+      signal?.throwIfAborted();
+      const source = file.createReadStream({ start: frameStart, end: end - 1, autoClose: false });
+      await pipeline(source, createZstdDecompress(), async chunks => {
+        for await (const chunk of chunks) {
+          const bytes = lines.push(chunk as Buffer);
+          if (bytes) consume(bytes);
+        }
+      }, { signal });
+      frameStart = end;
+    }
+    signal?.throwIfAborted();
+    const finalStat = checkOpened(file.fd, fullPath);
+    if (finalStat.size !== size || finalStat.mtimeMs !== mtimeMs) throw new Error("Archive changed during ingest");
+    const tail = lines.remainder();
+    if (tail.length) consume(tail); // A sealed archive can end with a record without a newline.
+    if (offset < resume) throw new ArchivePrefixChanged();
+    const threadId = state.decoder?.ownerThreadId ?? cursor?.thread_id ?? null;
+    upsertCodexIngest({ file_path: filePath, thread_id: threadId, byte_offset: state.byteOffset, last_seen_at: nowMs,
+      status: "done", telemetry_state: JSON.stringify(state) });
+    return { inserted, newByteOffset: state.byteOffset, threadId };
+  } finally { await file.close(); }
 }
