@@ -671,6 +671,9 @@ export interface PurgeCounts {
   agents: number;
   events: number;
   token_usage: number;
+  model_calls: number;
+  tool_steps: number;
+  turns: number;
 }
 
 export interface PurgeResult {

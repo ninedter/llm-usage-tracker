@@ -3,7 +3,7 @@ import { grokHookScope } from "@/lib/monitor/grok-hook-scope";
 import Database from "better-sqlite3";
 import { join } from "path";
 import { existsSync, mkdirSync, statSync } from "fs";
-import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, MonitorStats, DbProvider, CodexIngestRow, SyncStream, SyncCursor, SnapshotKind, StoredSnapshot } from "@/types";
+import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, MonitorStats, DbProvider, CodexIngestRow, SyncStream, SyncCursor, PurgeCounts, SnapshotKind, StoredSnapshot } from "@/types";
 import { extractExecCommand, classifyCommand } from "@/lib/exec-classify";
 import { LOCAL_MACHINE_ID, LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
 import { hasColumn, migrateTelemetryStorage } from "@/lib/telemetry/schema";
@@ -994,56 +994,117 @@ export function completeSessionAgents(sessionId: string, machineId: string = LOC
   prep("UPDATE agents SET status = 'completed', ended_at = ? WHERE machine_id = ? AND session_id = ? AND status IN ('working', 'idle')").run(now, machineId, sessionId);
 }
 
-// Delete every raw row tied to a session started before an absolute epoch-ms
-// cutoff. Runs in one transaction. Leaves daily_usage intact.
-// Rows belong to a session only when the machine matches too, so the old
-// `session_id IN (SELECT id FROM sessions ...)` becomes a machine-aware EXISTS.
+const sessionRecordTables = ["model_calls", "tool_steps", "turns"] as const;
+
 const OLD_SESSION_EXISTS = (table: string) =>
   `EXISTS (SELECT 1 FROM sessions s WHERE s.id = ${table}.session_id AND s.machine_id = ${table}.machine_id AND s.started_at < ?)`;
 
-function collectorRetentionScope(table: string, stream: SyncStream): { sql: string; args: number[] } {
-  if (!process.env.HUB_URL || !process.env.MACHINE_ID) return { sql: "", args: [] };
-  const cursor = getSyncCursor(stream);
+function shippedThrough(table: string, stream: SyncStream) {
+  const { seq, rowid } = getSyncCursor(stream);
   return stream === "events"
-    ? { sql: ` AND ${table}.machine_id = 'local' AND ${table}.id <= ?`, args: [cursor.seq] }
-    : { sql: ` AND ${table}.machine_id = 'local' AND (${table}.sync_seq < ? OR (${table}.sync_seq = ? AND ${table}.rowid <= ?))`, args: [cursor.seq, cursor.seq, cursor.rowid] };
+    ? { sql: `${table}.id <= ?`, args: [seq] }
+    : { sql: `(${table}.sync_seq, ${table}.rowid) <= (?, ?)`, args: [seq, rowid] };
 }
 
-export function deleteBefore(cutoffMs: number): import("@/types").PurgeCounts {
-  const d = getDb();
-  const run = d.transaction((): import("@/types").PurgeCounts => {
-    const eventScope = collectorRetentionScope("agent_events", "events");
-    const agentScope = collectorRetentionScope("agents", "agents");
-    const tokenScope = collectorRetentionScope("token_usage", "token_usage");
-    const sessionScope = collectorRetentionScope("sessions", "sessions");
-    const collector = Boolean(process.env.HUB_URL && process.env.MACHINE_ID);
-    const events = prep(`DELETE FROM agent_events WHERE ${OLD_SESSION_EXISTS("agent_events")}${eventScope.sql}`).run(cutoffMs, ...eventScope.args).changes;
-    // Counted before the delete: the parent/child FK cascades, and rows removed
-    // by a cascade don't show up in .changes.
-    let agents: number;
-    if (collector) {
-      // Delete leaves first so a shipped parent cannot cascade into an
-      // unshipped child. Repeat to clear fully shipped parent chains now.
-      agents = 0;
-      let removed: number;
-      do {
-        removed = prep(`DELETE FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}${agentScope.sql}
-          AND NOT EXISTS (SELECT 1 FROM agents child WHERE child.machine_id = agents.machine_id AND child.parent_agent_id = agents.id)`)
-          .run(cutoffMs, ...agentScope.args).changes;
-        agents += removed;
-      } while (removed > 0);
-    } else {
-      agents = (prep(`SELECT COUNT(*) n FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`).get(cutoffMs) as { n: number }).n;
-      prep(`DELETE FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`).run(cutoffMs);
+// Both paths use the same predicates. Only execution performs writes.
+function purgeRows(table: string, where: string, args: (string | number)[], remove: boolean): number {
+  if (remove) return prep(`DELETE FROM ${table} WHERE ${where}`).run(...args).changes;
+  return prep(`SELECT COUNT(*) FROM ${table} WHERE ${where}`).pluck().get(...args) as number;
+}
+
+// A collector may only delete shipped leaves. Visiting children before parents
+// avoids cascading into an unshipped (or newer-session) descendant.
+function collectorAgentPlan(cutoffMs: number) {
+  type Agent = { rowid: number; id: string; session_id: string; parent_agent_id: string | null };
+  const agents = prep("SELECT rowid, id, session_id, parent_agent_id FROM agents WHERE machine_id = ?")
+    .all(LOCAL_MACHINE_ID) as Agent[];
+  const shipped = shippedThrough("agents", "agents");
+  const eligible = new Set(prep(`SELECT rowid FROM agents WHERE machine_id = ?
+    AND ${OLD_SESSION_EXISTS("agents")} AND ${shipped.sql}`).pluck().all(LOCAL_MACHINE_ID, cutoffMs, ...shipped.args));
+  const byId = new Map(agents.map(row => [row.id, row]));
+  const children = new Map<string, number>();
+  for (const row of agents) {
+    if (row.parent_agent_id !== null) children.set(row.parent_agent_id, (children.get(row.parent_agent_id) ?? 0) + 1);
+  }
+  const leaves = agents.filter(row => eligible.has(row.rowid) && !children.has(row.id));
+  for (const row of leaves) {
+    const parent = row.parent_agent_id === null ? undefined : byId.get(row.parent_agent_id);
+    if (!parent) continue;
+    const remaining = children.get(parent.id)! - 1;
+    children.set(parent.id, remaining);
+    if (remaining === 0 && eligible.has(parent.rowid)) leaves.push(parent);
+  }
+  const removed = new Set(leaves.map(row => row.rowid));
+  const retainedSessions = new Set(agents.filter(row => !removed.has(row.rowid)).map(row => row.session_id));
+  return { leaves, retainedSessions };
+}
+
+function purgeAtSnapshot(cutoffMs: number, remove: boolean): PurgeCounts {
+  const collector = Boolean(process.env.HUB_URL && process.env.MACHINE_ID);
+  const agentPlan = collector ? collectorAgentPlan(cutoffMs) : null;
+  const predicates = ["sessions.started_at < ?"];
+  const args: (string | number)[] = [cutoffMs];
+
+  if (collector) {
+    const sessions = shippedThrough("sessions", "sessions");
+    predicates.push("sessions.machine_id = ?", sessions.sql);
+    args.push(LOCAL_MACHINE_ID, ...sessions.args);
+    for (const [table, stream] of [["agent_events", "events"], ["token_usage", "token_usage"]] as const) {
+      const shipped = shippedThrough(table, stream);
+      predicates.push(`NOT EXISTS (SELECT 1 FROM ${table} WHERE machine_id = sessions.machine_id
+        AND session_id = sessions.id AND NOT (${shipped.sql}))`);
+      args.push(...shipped.args);
     }
-    const token_usage = prep(`DELETE FROM token_usage WHERE ${OLD_SESSION_EXISTS("token_usage")}${tokenScope.sql}`).run(cutoffMs, ...tokenScope.args).changes;
-    const remaining = collector ? ` AND NOT EXISTS (SELECT 1 FROM agents a WHERE a.machine_id = sessions.machine_id AND a.session_id = sessions.id)
-      AND NOT EXISTS (SELECT 1 FROM agent_events e WHERE e.machine_id = sessions.machine_id AND e.session_id = sessions.id)
-      AND NOT EXISTS (SELECT 1 FROM token_usage t WHERE t.machine_id = sessions.machine_id AND t.session_id = sessions.id)` : "";
-    const sessions = prep(`DELETE FROM sessions WHERE started_at < ?${sessionScope.sql}${remaining}`).run(cutoffMs, ...sessionScope.args).changes;
-    return { sessions, agents, events, token_usage };
-  });
-  return run();
+    for (const table of sessionRecordTables) {
+      const live = shippedThrough(table, table);
+      const history = shippedThrough(table, `${table}_backfill`);
+      predicates.push(`NOT EXISTS (SELECT 1 FROM ${table} WHERE machine_id = sessions.machine_id
+        AND session_id = sessions.id AND NOT (
+          (origin = 'live' AND ${live.sql}) OR (origin = 'backfill' AND ${history.sql})
+        ))`);
+      args.push(...live.args, ...history.args);
+    }
+  }
+
+  const candidates = prep(`SELECT machine_id, id FROM sessions WHERE ${predicates.join(" AND ")}`)
+    .all(...args) as { machine_id: string; id: string }[];
+  const sessions = candidates.filter(row => !agentPlan?.retainedSessions.has(row.id));
+
+  // Legacy rows retain their independent eligibility even on a pending session.
+  function legacyRows(table: "agent_events" | "token_usage", stream: "events" | "token_usage") {
+    const where = OLD_SESSION_EXISTS(table);
+    if (!collector) return purgeRows(table, where, [cutoffMs], remove);
+    const shipped = shippedThrough(table, stream);
+    return purgeRows(table, `${where} AND machine_id = ? AND ${shipped.sql}`,
+      [cutoffMs, LOCAL_MACHINE_ID, ...shipped.args], remove);
+  }
+  const events = legacyRows("agent_events", "events");
+  const token_usage = legacyRows("token_usage", "token_usage");
+  let agents: number;
+  if (agentPlan) {
+    agents = agentPlan.leaves.length;
+    if (remove) {
+      const del = prep("DELETE FROM agents WHERE rowid = ?");
+      for (const row of agentPlan.leaves) del.run(row.rowid);
+    }
+  } else {
+    // The self-FK cascades, so count before deleting.
+    agents = purgeRows("agents", OLD_SESSION_EXISTS("agents"), [cutoffMs], false);
+    if (remove) purgeRows("agents", OLD_SESSION_EXISTS("agents"), [cutoffMs], true);
+  }
+
+  const counts: PurgeCounts = { sessions: sessions.length, agents, events, token_usage, model_calls: 0, tool_steps: 0, turns: 0 };
+  for (const session of sessions) {
+    for (const table of sessionRecordTables) {
+      counts[table] += purgeRows(table, "machine_id = ? AND session_id = ?", [session.machine_id, session.id], remove);
+    }
+    if (remove) prep("DELETE FROM sessions WHERE machine_id = ? AND id = ?").run(session.machine_id, session.id);
+  }
+  return counts;
+}
+
+export function deleteBefore(cutoffMs: number): PurgeCounts {
+  return getDb().transaction(() => purgeAtSnapshot(cutoffMs, true)).immediate();
 }
 
 // Back-compat wrapper: existing callers pass a duration, not an absolute time.
@@ -1051,87 +1112,22 @@ export function deleteOldSessions(olderThanMs: number): number {
   return deleteBefore(Date.now() - olderThanMs).sessions;
 }
 
-// Count the rows deleteBefore(cutoffMs) will remove without writing.
-export function previewPurge(cutoffMs: number): import("@/types").PurgeCounts {
-  return getDb().transaction(() => previewPurgeAtSnapshot(cutoffMs))();
+export function previewPurge(cutoffMs: number): PurgeCounts {
+  return getDb().transaction(() => purgeAtSnapshot(cutoffMs, false))();
 }
 
-function previewPurgeAtSnapshot(cutoffMs: number): import("@/types").PurgeCounts {
-  const one = (sql: string) => (prep(sql).get(cutoffMs) as { n: number }).n;
-  if (!process.env.HUB_URL || !process.env.MACHINE_ID) {
-    return {
-      sessions: one("SELECT COUNT(*) n FROM sessions WHERE started_at < ?"),
-      agents: one(`SELECT COUNT(*) n FROM agents WHERE ${OLD_SESSION_EXISTS("agents")}`),
-      events: one(`SELECT COUNT(*) n FROM agent_events WHERE ${OLD_SESSION_EXISTS("agent_events")}`),
-      token_usage: one(`SELECT COUNT(*) n FROM token_usage WHERE ${OLD_SESSION_EXISTS("token_usage")}`),
-    };
-  }
-
-  // These eligibility predicates are the same ones used by deleteBefore.
-  // Simulate the agent leaf pass so a shipped parent with an unshipped child
-  // is not counted, then keep sessions that still have any related rows.
-  const eventScope = collectorRetentionScope("agent_events", "events");
-  const agentScope = collectorRetentionScope("agents", "agents");
-  const tokenScope = collectorRetentionScope("token_usage", "token_usage");
-  const sessionScope = collectorRetentionScope("sessions", "sessions");
-  const eventWhere = `${OLD_SESSION_EXISTS("agent_events")}${eventScope.sql}`;
-  const agentWhere = `${OLD_SESSION_EXISTS("agents")}${agentScope.sql}`;
-  const tokenWhere = `${OLD_SESSION_EXISTS("token_usage")}${tokenScope.sql}`;
-  const key = (machineId: string, id: string) => JSON.stringify([machineId, id]);
-  const count = (table: string, where: string, args: number[]) =>
-    (prep(`SELECT COUNT(*) n FROM ${table} WHERE ${where}`).get(cutoffMs, ...args) as { n: number }).n;
-
-  const events = count("agent_events", eventWhere, eventScope.args);
-  const token_usage = count("token_usage", tokenWhere, tokenScope.args);
-  type AgentPreview = { rowid: number; id: string; machine_id: string; session_id: string; parent_agent_id: string | null };
-  const allAgents = prep("SELECT rowid, id, machine_id, session_id, parent_agent_id FROM agents").all() as AgentPreview[];
-  const eligible = new Set((prep(`SELECT rowid FROM agents WHERE ${agentWhere}`).all(cutoffMs, ...agentScope.args) as { rowid: number }[]).map(row => row.rowid));
-  const byKey = new Map(allAgents.map(row => [key(row.machine_id, row.id), row]));
-  const childCount = new Map(allAgents.map(row => [row.rowid, 0]));
-  for (const row of allAgents) {
-    if (row.parent_agent_id) {
-      const parent = byKey.get(key(row.machine_id, row.parent_agent_id));
-      if (parent) childCount.set(parent.rowid, (childCount.get(parent.rowid) ?? 0) + 1);
-    }
-  }
-  const queue = allAgents.filter(row => eligible.has(row.rowid) && childCount.get(row.rowid) === 0);
-  const deletedAgents = new Set<number>();
-  for (let i = 0; i < queue.length; i++) {
-    const row = queue[i];
-    deletedAgents.add(row.rowid);
-    if (!row.parent_agent_id) continue;
-    const parent = byKey.get(key(row.machine_id, row.parent_agent_id));
-    if (!parent) continue;
-    const remaining = (childCount.get(parent.rowid) ?? 0) - 1;
-    childCount.set(parent.rowid, remaining);
-    if (remaining === 0 && eligible.has(parent.rowid)) queue.push(parent);
-  }
-
-  const retainedSessions = new Set(allAgents.filter(row => !deletedAgents.has(row.rowid)).map(row => key(row.machine_id, row.session_id)));
-  type SessionRef = { machine_id: string; session_id: string };
-  for (const [table, where, args] of [
-    ["agent_events", eventWhere, eventScope.args],
-    ["token_usage", tokenWhere, tokenScope.args],
-  ] as const) {
-    const remaining = prep(`SELECT DISTINCT machine_id, session_id FROM ${table} WHERE NOT (${where})`).all(cutoffMs, ...args) as SessionRef[];
-    for (const row of remaining) retainedSessions.add(key(row.machine_id, row.session_id));
-  }
-  const sessionCandidates = prep(`SELECT id, machine_id FROM sessions WHERE started_at < ?${sessionScope.sql}`)
-    .all(cutoffMs, ...sessionScope.args) as { id: string; machine_id: string }[];
-  const sessions = sessionCandidates.filter(row => !retainedSessions.has(key(row.machine_id, row.id))).length;
-  return { sessions, agents: deletedAgents.size, events, token_usage };
-}
-
-// Clear all monitor data
-export function clearAllMonitorData(): { sessions: number; agents: number; events: number; token_usage: number } {
-  const events = prep("DELETE FROM agent_events").run().changes;
-  // Counted first: the agents self-FK cascades, and cascaded deletes don't
-  // count towards .changes.
-  const agents = (prep("SELECT COUNT(*) n FROM agents").get() as { n: number }).n;
-  prep("DELETE FROM agents").run();
-  const tokenUsage = prep("DELETE FROM token_usage").run().changes;
-  const sessions = prep("DELETE FROM sessions").run().changes;
-  return { sessions, agents, events, token_usage: tokenUsage };
+export function clearAllMonitorData(): PurgeCounts {
+  return getDb().transaction(() => {
+    const events = prep("DELETE FROM agent_events").run().changes;
+    const agents = prep("SELECT COUNT(*) FROM agents").pluck().get() as number;
+    prep("DELETE FROM agents").run();
+    const token_usage = prep("DELETE FROM token_usage").run().changes;
+    const model_calls = prep("DELETE FROM model_calls").run().changes;
+    const tool_steps = prep("DELETE FROM tool_steps").run().changes;
+    const turns = prep("DELETE FROM turns").run().changes;
+    const sessions = prep("DELETE FROM sessions").run().changes;
+    return { sessions, agents, events, token_usage, model_calls, tool_steps, turns };
+  }).immediate();
 }
 
 function dbFileBytes(): number {
@@ -1177,11 +1173,12 @@ export function maybeRollupRange(from: number, to: number, nowMs = Date.now()): 
 // delete raw rows before cutoffMs, optionally VACUUM to reclaim file space.
 export function purgeOlderThan(cutoffMs: number, opts?: { vacuum?: boolean }): import("@/types").PurgeResult {
   const d = getDb();
-  const oldest = (d.prepare("SELECT MIN(started_at) m FROM sessions WHERE started_at < ?").get(cutoffMs) as { m: number | null }).m;
-  if (oldest != null) rollupRangeChunked(oldest, cutoffMs);
-
   const before = dbFileBytes();
-  const deleted = deleteBefore(cutoffMs);
+  const deleted = d.transaction(() => {
+    const oldest = (d.prepare("SELECT MIN(started_at) m FROM sessions WHERE started_at < ?").get(cutoffMs) as { m: number | null }).m;
+    if (oldest != null) rollupRangeChunked(oldest, cutoffMs);
+    return purgeAtSnapshot(cutoffMs, true);
+  }).immediate();
   if (opts?.vacuum) d.exec("VACUUM");
   const after = dbFileBytes();
   return { deleted, bytes_freed: Math.max(0, before - after) };
@@ -1191,12 +1188,14 @@ export function purgeOlderThan(cutoffMs: number, opts?: { vacuum?: boolean }): i
 export function purgeEverything(opts?: { vacuum?: boolean }): import("@/types").PurgeResult {
   const d = getDb();
   const before = dbFileBytes();
-  const raw = clearAllMonitorData();
-  const daily = d.prepare("DELETE FROM daily_usage").run().changes;
+  const { deleted, daily } = d.transaction(() => ({
+    deleted: clearAllMonitorData(),
+    daily: d.prepare("DELETE FROM daily_usage").run().changes,
+  })).immediate();
   if (opts?.vacuum) d.exec("VACUUM");
   const after = dbFileBytes();
   return {
-    deleted: { sessions: raw.sessions, agents: raw.agents, events: raw.events, token_usage: raw.token_usage },
+    deleted,
     bytes_freed: Math.max(0, before - after),
     daily_usage_cleared: daily,
   };

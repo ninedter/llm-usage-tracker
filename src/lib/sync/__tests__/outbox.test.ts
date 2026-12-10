@@ -484,10 +484,10 @@ describe("collector outbox", () => {
       db.setSyncCursor(stream, { seq: 0, rowid: 0 });
     }
     expect(outbox.isCollectorMode()).toBe(true);
-    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0 });
+    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0, model_calls: 0, tool_steps: 0, turns: 0 });
     const page = outbox.readOutboxPage();
     outbox.commitOutboxPage(page);
-    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1 });
+    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1, model_calls: 0, tool_steps: 0, turns: 0 });
   });
 
   it("retention uses the full keyset when rows share sync_seq", () => {
@@ -508,16 +508,23 @@ describe("collector outbox", () => {
     process.env.MACHINE_ID = "collector-1";
     session("s");
     agent("parent");
+    store.upsertModelCall(call());
+    store.upsertToolStep(step());
+    store.upsertTurn(turn());
     const shipped = outbox.readOutboxPage();
     outbox.commitOutboxPage(shipped);
     agent("child", "parent");
 
-    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0 });
+    expect(db.previewPurge(Date.now())).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0, model_calls: 0, tool_steps: 0, turns: 0 });
+    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0, model_calls: 0, tool_steps: 0, turns: 0 });
     expect((db.getDb().prepare("SELECT COUNT(*) n FROM agents").get() as { n: number }).n).toBe(2);
+    for (const table of ["model_calls", "tool_steps", "turns"]) {
+      expect(db.getDb().prepare(`SELECT session_id FROM ${table}`).pluck().all()).toEqual(["s"]);
+    }
     expect(db.getSession("s", "local")).toBeTruthy();
 
     outbox.commitOutboxPage(outbox.readOutboxPage());
-    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 2, events: 0, token_usage: 0 });
+    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 2, events: 0, token_usage: 0, model_calls: 1, tool_steps: 1, turns: 1 });
   });
 
   it("previews exactly the rows the collector retention guard deletes", () => {
@@ -535,9 +542,9 @@ describe("collector outbox", () => {
     db.getDb().prepare("INSERT INTO token_usage (session_id, model, updated_at) VALUES ('s', 'unshipped-model', 1)").run();
     session("unshipped-session");
     const cutoff = Date.now();
-    expect(db.previewPurge(cutoff)).toEqual({ sessions: 1, agents: 0, events: 1, token_usage: 1 });
-    expect(db.deleteBefore(cutoff)).toEqual({ sessions: 1, agents: 0, events: 1, token_usage: 1 });
-    expect(db.previewPurge(cutoff)).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0 });
+    expect(db.previewPurge(cutoff)).toEqual({ sessions: 1, agents: 0, events: 1, token_usage: 1, model_calls: 0, tool_steps: 0, turns: 0 });
+    expect(db.deleteBefore(cutoff)).toEqual({ sessions: 1, agents: 0, events: 1, token_usage: 1, model_calls: 0, tool_steps: 0, turns: 0 });
+    expect(db.previewPurge(cutoff)).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0, model_calls: 0, tool_steps: 0, turns: 0 });
 
     outbox.commitOutboxPage(outbox.readOutboxPage());
     expect(db.previewPurge(cutoff)).toEqual(db.deleteBefore(cutoff));
@@ -548,6 +555,6 @@ describe("collector outbox", () => {
     agent("a");
     event(null);
     expect(outbox.isCollectorMode()).toBe(false);
-    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 0 });
+    expect(db.deleteBefore(Date.now())).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 0, model_calls: 0, tool_steps: 0, turns: 0 });
   });
 });

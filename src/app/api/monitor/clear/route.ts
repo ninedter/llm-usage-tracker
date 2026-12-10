@@ -1,10 +1,10 @@
 import { NextResponse } from "next/server";
 import { clearAllMonitorData } from "@/lib/db";
 import { broadcastEvent } from "@/lib/ws";
-import type { ApiResponse } from "@/types";
+import type { ApiResponse, PurgeCounts } from "@/types";
 
 // DELETE /api/monitor/clear — Clear all monitor data
-export async function DELETE(): Promise<NextResponse<ApiResponse<{ sessions: number; agents: number; events: number; token_usage: number }>>> {
+export async function DELETE(): Promise<NextResponse<ApiResponse<PurgeCounts>>> {
   try {
     const result = clearAllMonitorData();
 

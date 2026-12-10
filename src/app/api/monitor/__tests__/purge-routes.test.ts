@@ -1,10 +1,13 @@
 import { describe, it, expect, beforeAll, beforeEach } from "vitest";
 import { mkdtempSync } from "fs";
+import { call, step, turn } from "@/lib/telemetry/__tests__/fixtures/rows";
 import { tmpdir } from "os";
 import { join } from "path";
 import { NextRequest } from "next/server";
 
+let store: typeof import("@/lib/telemetry/store");
 let db: typeof import("@/lib/db");
+let clearRoute: typeof import("@/app/api/monitor/clear/route");
 let storageRoute: typeof import("@/app/api/monitor/storage/route");
 let retentionRoute: typeof import("@/app/api/monitor/retention/route");
 let purgeRoute: typeof import("@/app/api/monitor/purge/route");
@@ -12,6 +15,8 @@ let purgeRoute: typeof import("@/app/api/monitor/purge/route");
 beforeAll(async () => {
   process.env.LLM_DATA_DIR = mkdtempSync(join(tmpdir(), "purge-routes-"));
   db = await import("@/lib/db");
+  store = await import("@/lib/telemetry/store");
+  clearRoute = await import("@/app/api/monitor/clear/route");
   storageRoute = await import("@/app/api/monitor/storage/route");
   retentionRoute = await import("@/app/api/monitor/retention/route");
   purgeRoute = await import("@/app/api/monitor/purge/route");
@@ -19,7 +24,10 @@ beforeAll(async () => {
 
 function clearAll() {
   const d = db.getDb();
-  for (const t of ["agent_events", "agents", "token_usage", "sessions", "daily_usage", "app_settings"]) {
+  for (const t of [
+    "agent_events", "agents", "token_usage", "sessions", "daily_usage", "app_settings",
+    "model_calls", "tool_steps", "turns", "quota_samples", "model_prices", "file_ingest", "sync_deletions",
+  ]) {
     d.prepare(`DELETE FROM ${t}`).run();
   }
 }
@@ -30,6 +38,20 @@ function seedSession(id: string, startedAt: number) {
     .prepare("INSERT INTO sessions (id,status,project,cwd,entrypoint,started_at,ended_at,updated_at,metadata) VALUES (?,?,?,?,?,?,?,?,?)")
     .run(id, "completed", "p", "", "cli", startedAt, null, startedAt, null);
 }
+
+describe("DELETE /api/monitor/clear", () => {
+  it("returns session record counts alongside legacy counts", async () => {
+    seedSession("s", 1000);
+    store.upsertModelCall(call());
+    store.upsertToolStep(step());
+    store.upsertTurn(turn());
+    const res = await clearRoute.DELETE();
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ success: true, data: {
+      sessions: 1, agents: 0, events: 0, token_usage: 0, model_calls: 1, tool_steps: 1, turns: 1,
+    } });
+  });
+});
 
 describe("GET /api/monitor/storage", () => {
   it("returns table counts", async () => {

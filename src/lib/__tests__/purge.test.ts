@@ -1,31 +1,43 @@
-import { describe, it, expect, beforeAll, beforeEach } from "vitest";
+import { describe, it, expect, beforeAll, beforeEach, afterEach, vi } from "vitest";
 import { mkdtempSync } from "fs";
+import { call, step, turn, sample } from "@/lib/telemetry/__tests__/fixtures/rows";
 import { tmpdir } from "os";
 import { join } from "path";
 
 // Load db only after LLM_DATA_DIR points at an isolated temp DB, so getDb()
 // (lazy) opens the throwaway file rather than the real .data DB.
+let outbox: typeof import("@/lib/sync/outbox");
+let store: typeof import("@/lib/telemetry/store");
 let db: typeof import("@/lib/db");
 
 beforeAll(async () => {
   process.env.LLM_DATA_DIR = mkdtempSync(join(tmpdir(), "purge-test-"));
   db = await import("@/lib/db");
+  outbox = await import("@/lib/sync/outbox");
+  store = await import("@/lib/telemetry/store");
 });
 
 function clearAll() {
   const d = db.getDb();
-  for (const t of ["agent_events", "agents", "token_usage", "sessions", "daily_usage", "app_settings"]) {
+  for (const t of [
+    "agent_events", "agents", "token_usage", "sessions", "daily_usage", "app_settings",
+    "model_calls", "tool_steps", "turns", "quota_samples", "model_prices", "file_ingest", "sync_deletions",
+  ]) {
     d.prepare(`DELETE FROM ${t}`).run();
   }
 }
 
-beforeEach(() => clearAll());
+beforeEach(() => {
+  vi.stubEnv("HUB_URL", "");
+  clearAll();
+});
+afterEach(() => vi.unstubAllEnvs());
 
 // --- shared seed helpers (reused by later tasks) ---
-function seedSession(id: string, startedAt: number) {
+function seedSession(id: string, startedAt: number, machineId = "local") {
   db.getDb()
-    .prepare("INSERT INTO sessions (id,status,project,cwd,entrypoint,started_at,ended_at,updated_at,metadata) VALUES (?,?,?,?,?,?,?,?,?)")
-    .run(id, "completed", "proj", "", "cli", startedAt, startedAt + 1000, startedAt + 1000, null);
+    .prepare("INSERT INTO sessions (machine_id,id,status,project,cwd,entrypoint,started_at,ended_at,updated_at,metadata) VALUES (?,?,?,?,?,?,?,?,?,?)")
+    .run(machineId, id, "completed", "proj", "", "cli", startedAt, startedAt + 1000, startedAt + 1000, null);
 }
 function seedAgent(id: string, sessionId: string) {
   db.getDb()
@@ -42,7 +54,38 @@ function seedTokenUsage(sessionId: string, model = "claude", cost = 1) {
     .prepare("INSERT INTO token_usage (session_id,model,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost,updated_at) VALUES (?,?,?,?,?,?,?,?)")
     .run(sessionId, model, 100, 50, 0, 0, cost, 0);
 }
-export { }; // keep this a module
+const recordTables = ["model_calls", "tool_steps", "turns"] as const;
+
+function seedRecords(machineId = "local") {
+  store.upsertModelCall(call(), machineId);
+  store.upsertToolStep(step({ origin: "backfill" }), machineId);
+  store.upsertTurn(turn({ origin: "backfill" }), machineId);
+}
+
+function expectRecordOwners(machines: string[]) {
+  for (const table of recordTables) {
+    expect(db.getDb().prepare(`SELECT machine_id FROM ${table} ORDER BY machine_id`).pluck().all()).toEqual(machines);
+  }
+}
+
+function seedTombstone() {
+  db.getDb().prepare(`INSERT INTO sync_deletions (table_name, row_key, deleted_at)
+    VALUES ('turns', '["anthropic","unrelated"]', 10)`).run();
+  const page = outbox.readOutboxPage(1, ["deletions"]);
+  expect(page.batch.deletions).toHaveLength(1);
+  outbox.commitOutboxPage(page);
+}
+
+function tombstones() {
+  return db.getDb().prepare("SELECT * FROM sync_deletions ORDER BY machine_id, table_name, row_key").all();
+}
+
+function expectTombstonesPreserved(snapshot: unknown[]) {
+  expect(tombstones()).toEqual(snapshot);
+  const page = outbox.readOutboxPage(1, ["deletions"]);
+  expect(page.batch.deletions).toEqual([]);
+  expect(page.next.deletions).toBeUndefined();
+}
 
 describe("app_settings", () => {
   it("round-trips a setting", () => {
@@ -60,6 +103,92 @@ describe("app_settings", () => {
 });
 
 describe("previewPurge / deleteBefore", () => {
+  it("purges telemetry only with its eligible session", () => {
+    vi.stubEnv("HUB_URL", "https://hub.example");
+    vi.stubEnv("MACHINE_ID", "collector-1");
+    const cutoff = 1000;
+    seedSession("s", cutoff - 1);
+    seedSession("s", cutoff, "remote");
+    seedRecords();
+    seedRecords("remote");
+    store.recordQuotaSample(sample());
+    const d = db.getDb();
+    d.prepare("INSERT INTO model_prices VALUES ('m',1,2,3,4,NULL,'fixture','2026-01-01',100)").run();
+    d.prepare("INSERT INTO file_ingest (provider,file_path,byte_offset,last_seen_at) VALUES ('openai','session.jsonl',42,100)").run();
+    const unrelated = () => ["quota_samples", "model_prices", "file_ingest"].map(table => d.prepare(`SELECT * FROM ${table}`).all());
+    const original = unrelated();
+    seedTombstone();
+
+    outbox.commitOutboxPage(outbox.readOutboxPage(10, ["sessions", "model_calls", "tool_steps_backfill"]));
+    const lastTurnCursor = outbox.readOutboxPage(1, ["turns_backfill"]).next.turns_backfill!;
+    db.setSyncCursor("turns", lastTurnCursor);
+    db.setSyncCursor("turns_backfill", { seq: lastTurnCursor.seq, rowid: lastTurnCursor.rowid - 1 });
+    const pending = { sessions: 0, model_calls: 0, tool_steps: 0, turns: 0 };
+    expect(db.previewPurge(cutoff)).toMatchObject(pending);
+    expect(db.deleteBefore(cutoff)).toMatchObject(pending);
+    expectRecordOwners(["local", "remote"]);
+
+    db.setSyncCursor("turns_backfill", lastTurnCursor);
+    const beforePreview = tombstones();
+    const preview = db.previewPurge(cutoff);
+    expect(preview).toMatchObject({ sessions: 1, model_calls: 1, tool_steps: 1, turns: 1 });
+    expectRecordOwners(["local", "remote"]);
+    expectTombstonesPreserved(beforePreview);
+    const beforeDelete = tombstones();
+    expect(db.deleteBefore(cutoff)).toEqual(preview);
+    expectTombstonesPreserved(beforeDelete);
+    expectRecordOwners(["remote"]);
+    expect(db.getSession("s", "local")).toBeFalsy();
+    expect(db.getSession("s", "remote")).toBeTruthy();
+    expect(unrelated()).toEqual(original);
+    expect(db.getSyncCursor("turns_backfill")).toEqual(lastTurnCursor);
+  });
+
+  it("requires each origin cursor independently while an unrelated deletion is pending", () => {
+    vi.stubEnv("HUB_URL", "https://hub.example");
+    vi.stubEnv("MACHINE_ID", "collector-1");
+    seedSession("s", 1);
+    seedRecords();
+    store.upsertModelCall(call({ call_id: "history", origin: "backfill" }));
+    store.upsertToolStep(step({ step_id: "live" }));
+    store.upsertTurn(turn({ turn_id: "live" }));
+    const streams = ["model_calls", "model_calls_backfill", "tool_steps", "tool_steps_backfill", "turns", "turns_backfill"] as const;
+    outbox.commitOutboxPage(outbox.readOutboxPage(10, ["sessions", ...streams]));
+    seedTombstone();
+    db.setSyncCursor("deletions", { seq: -1, rowid: 0 });
+    const pendingDeletion = outbox.readOutboxPage(10, ["deletions"]);
+    expect(pendingDeletion.batch.deletions).toHaveLength(1);
+
+    for (const stream of streams) {
+      const cursor = db.getSyncCursor(stream);
+      db.setSyncCursor(stream, { seq: cursor.seq, rowid: cursor.rowid - 1 });
+      const preview = db.previewPurge(2);
+      expect(preview).toMatchObject({ sessions: 0, model_calls: 0, tool_steps: 0, turns: 0 });
+      expect(db.deleteBefore(2)).toEqual(preview);
+      expectRecordOwners(["local", "local"]);
+      db.setSyncCursor(stream, cursor);
+    }
+    const preview = db.previewPurge(2);
+    expect(preview).toMatchObject({ sessions: 1, model_calls: 2, tool_steps: 2, turns: 2 });
+    expect(db.deleteBefore(2)).toEqual(preview);
+    expectRecordOwners([]);
+    expect(outbox.readOutboxPage(10, ["deletions"])).toEqual(pendingDeletion);
+  });
+
+  it("purges hub session records across machines using the strict cutoff", () => {
+    seedSession("s", 999, "remote");
+    seedSession("s", 1000);
+    seedRecords("remote");
+    seedRecords();
+    seedTombstone();
+    const before = tombstones();
+    const preview = db.previewPurge(1000);
+    expect(preview).toMatchObject({ sessions: 1, model_calls: 1, tool_steps: 1, turns: 1 });
+    expect(db.purgeOlderThan(1000, { vacuum: false }).deleted).toEqual(preview);
+    expectRecordOwners(["local"]);
+    expectTombstonesPreserved(before);
+  });
+
   it("counts and deletes only rows strictly before the cutoff, keeping the boundary row", () => {
     const cutoff = 1_000_000;
     seedSession("old", cutoff - 1);
@@ -73,13 +202,13 @@ describe("previewPurge / deleteBefore", () => {
     seedSession("new", cutoff + 1); // newer → kept
     seedEvent("new", cutoff + 1);
 
-    expect(db.previewPurge(cutoff)).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1 });
+    expect(db.previewPurge(cutoff)).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1, model_calls: 0, tool_steps: 0, turns: 0 });
 
     const deleted = db.deleteBefore(cutoff);
-    expect(deleted).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1 });
+    expect(deleted).toEqual({ sessions: 1, agents: 1, events: 1, token_usage: 1, model_calls: 0, tool_steps: 0, turns: 0 });
 
     // preview is now empty and boundary + newer rows survive
-    expect(db.previewPurge(cutoff)).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0 });
+    expect(db.previewPurge(cutoff)).toEqual({ sessions: 0, agents: 0, events: 0, token_usage: 0, model_calls: 0, tool_steps: 0, turns: 0 });
     const d = db.getDb();
     expect((d.prepare("SELECT COUNT(*) n FROM sessions").get() as { n: number }).n).toBe(2);
     expect((d.prepare("SELECT COUNT(*) n FROM agents").get() as { n: number }).n).toBe(1);
@@ -103,14 +232,32 @@ describe("purgeOlderThan / purgeEverything", () => {
     expect((d.prepare("SELECT COUNT(*) n FROM sessions").get() as { n: number }).n).toBe(0);
   });
 
+  it("clears all monitor records locally and reports their counts", () => {
+    seedSession("s", 100);
+    seedRecords();
+    seedTombstone();
+    const before = tombstones();
+    expect(db.clearAllMonitorData()).toEqual({
+      sessions: 1, agents: 0, events: 0, token_usage: 0, model_calls: 1, tool_steps: 1, turns: 1,
+    });
+    expectRecordOwners([]);
+    expectTombstonesPreserved(before);
+  });
+
   it("purgeEverything clears raw tables AND daily_usage but keeps app_settings", () => {
     seedSession("s", 100);
     db.getDb().prepare("INSERT INTO daily_usage (date,model,project,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost,session_count,tool_calls,tool_failures) VALUES ('2026-01-01','m','',0,0,0,0,0,0,0,0)").run();
     db.setSetting("retention_enabled", "1");
 
+    seedRecords();
+    seedTombstone();
+    const before = tombstones();
     const res = db.purgeEverything({ vacuum: false });
 
     expect(res.deleted.sessions).toBe(1);
+    expect(res.deleted).toMatchObject({ model_calls: 1, tool_steps: 1, turns: 1 });
+    expectRecordOwners([]);
+    expectTombstonesPreserved(before);
     expect(res.daily_usage_cleared).toBeGreaterThan(0);
     const d = db.getDb();
     expect((d.prepare("SELECT COUNT(*) n FROM daily_usage").get() as { n: number }).n).toBe(0);
