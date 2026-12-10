@@ -1,6 +1,8 @@
+import { join } from "node:path";
 import { getDb, getSession, updateSession } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { grokHookSessionIds } from "@/lib/monitor/grok-live";
+import { antigravityUsageDirectory, readBoundedSnapshot } from "@/lib/providers/antigravity-analytics";
 import { setAgentFields, setAgentLink } from "@/lib/telemetry/store";
 import { maskSecrets } from "@/lib/telemetry/redact";
 import type { AgentLink, DbProvider, LaunchInfo, SessionRecord } from "@/types";
@@ -648,9 +650,53 @@ function readSteps(db: ReturnType<typeof getDb>, group: Child[]): Step[] {
     .all(LOCAL_MACHINE_ID, maxT + LINK_SKEW_MS, minT - HERDR_BOOT_MS, minT - OPEN_STEP_MAX_MS) as Step[];
 }
 
+const LAUNCH_FILE_MAX_BYTES = 256 * 1024;
+const HEX16 = /^[0-9a-f]{16}$/;
+
+export function readAntigravityLaunches(): Record<string, LaunchInfo> {
+  let raw: string | null;
+  try {
+    raw = readBoundedSnapshot(
+      join(antigravityUsageDirectory(), "launches.json"),
+      LAUNCH_FILE_MAX_BYTES,
+      "Unreadable Antigravity launches",
+    );
+  } catch {
+    // Oversized or otherwise unreadable. A bad snapshot must not fail the tick.
+    return {};
+  }
+  if (raw === null) return {};
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(raw);
+  } catch {
+    return {};
+  }
+  if (!isObject(parsed) || parsed.version !== 1 || !isObject(parsed.sessions)) return {};
+  const launches: Record<string, LaunchInfo> = {};
+  for (const [id16, entry] of Object.entries(parsed.sessions)) {
+    if (!HEX16.test(id16)) continue;
+    const launch = sanitizeLaunch(entry);
+    if (launch) launches[id16] = launch;
+  }
+  return launches;
+}
+
+// The file persists, so a session that is not here yet is retried next tick instead of parked.
+function recordPresentAntigravityLaunches(): void {
+  for (const [id16, launch] of Object.entries(readAntigravityLaunches())) {
+    const sessionId = `agy:${id16}`;
+    const session = getSession(sessionId, LOCAL_MACHINE_ID);
+    if (!session || session.provider !== "google") continue;
+    if (sanitizeLaunch(parseMetadata(session.metadata).launch)) continue;
+    recordLaunch("google", sessionId, launch, LOCAL_MACHINE_ID);
+  }
+}
+
 export function runLinker(nowMs: number): number {
   const db = getDb();
   drainPendingLaunches(nowMs, LOCAL_MACHINE_ID);
+  recordPresentAntigravityLaunches();
   const roster = grokHookSessionIds();
   return db.transaction(() => {
     const rows = db.prepare(`SELECT id, provider, started_at, updated_at, ended_at, status, cwd, entrypoint, metadata
