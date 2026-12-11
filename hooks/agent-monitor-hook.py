@@ -67,6 +67,16 @@ ENV_ALLOWLIST = {
 }
 ENV_FIELDS = {"env", "environment", "envVars"}
 
+# Bounds on the hook's work. Previews keep at most 2,000 characters, so each
+# string is cut to MAX_STRING_CHARS (2,000 plus room for the longest pattern
+# span) before masking: a secret that straddles the cut lies past character
+# 2,000 and is dropped anyway. A payload over MAX_STDIN_BYTES is skipped whole,
+# never cut, so no truncated, unmasked payload is ever stored.
+MAX_STDIN_BYTES = 8 * 1024 * 1024
+MAX_STRING_CHARS = 4096
+MAX_JSON_TEXT_CHARS = 65536
+MAX_DEPTH = 64
+
 try:
     with open(os.path.join(os.path.dirname(__file__), "secret-patterns.json"), encoding="utf-8") as f:
         SECRET_PATTERNS = tuple(
@@ -86,17 +96,37 @@ def mask_secrets(text):
     return text
 
 
-def redact_value(value, key=None):
+def parse_json_text(text):
+    """The dict or list a string of JSON text holds, else None."""
+    if len(text) > MAX_JSON_TEXT_CHARS or text.strip()[:1] not in ("{", "["):
+        return None
+    try:
+        parsed = json.loads(text)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
+def redact_value(value, key=None, depth=0):
+    if depth >= MAX_DEPTH:
+        return None
     if isinstance(value, str):
+        cut = value[:MAX_STRING_CHARS]
         # Match credential assignments whose names and values are separate JSON fields.
-        if key is not None and mask_secrets(json.dumps(key) + ":" + json.dumps(value)) == "[REDACTED]":
+        if key is not None and mask_secrets(json.dumps(key) + ":" + json.dumps(cut)) == "[REDACTED]":
             return "[REDACTED]"
-        return mask_secrets(value)
+        parsed = parse_json_text(value)
+        if parsed is not None:
+            # JSON carried as text gets the same field drops, env allowlist and
+            # key-aware masking as structured JSON, then the text pass.
+            text = json.dumps(redact_value(parsed, key, depth), separators=(",", ":"), ensure_ascii=False)
+            return mask_secrets(text[:MAX_STRING_CHARS])
+        return mask_secrets(cut)
     if isinstance(value, list):
-        return [redact_value(item) for item in value]
+        return [redact_value(item, None, depth + 1) for item in value]
     if isinstance(value, dict):
         return {
-            mask_secrets(name): redact_value(item, name)
+            mask_secrets(name[:MAX_STRING_CHARS]): redact_value(item, name, depth + 1)
             for name, item in value.items()
             if name not in DROP_FIELDS and (key not in ENV_FIELDS or name in ENV_ALLOWLIST)
         }
@@ -263,10 +293,23 @@ def build_body(d):
     return body
 
 
+def read_payload(stream):
+    """The parsed hook payload, or None when it is over MAX_STDIN_BYTES."""
+    raw = stream.read(MAX_STDIN_BYTES + 1)
+    if len(raw) > MAX_STDIN_BYTES:
+        # Drain the rest without keeping it, so the writer never sees a closed pipe.
+        while stream.read(1024 * 1024):
+            pass
+        return None
+    return json.loads(raw)
+
+
 def main():
     try:
-        d = json.load(sys.stdin)
+        d = read_payload(sys.stdin.buffer)
     except Exception:
+        return
+    if d is None:
         return
     event = build_body(d)
     if event is None:
