@@ -3,7 +3,7 @@ import { getLiveMonitorEnabled, getSyncIntervalMinutes } from "@/lib/db";
 import { checkIngestAuth } from "@/lib/ingest-auth";
 import { LOCAL_MACHINE_ID, MAX_BATCH_SIZE, normalizeMachineId, normalizeMachineLabel } from "@/lib/machine";
 import { applySyncBatch, snapshotKinds } from "@/lib/sync/apply";
-import type { SyncBatch, SyncResponse } from "@/lib/sync/types";
+import { checkSyncBounds, type SyncBatch, type SyncResponse } from "@/lib/sync/types";
 import type { ApiResponse } from "@/types";
 
 const streams = [
@@ -11,6 +11,9 @@ const streams = [
   "model_calls", "tool_steps", "turns", "quota_samples", "deletions",
 ] as const;
 const MAX_REQUEST_BYTES = 64 * 1024 * 1024;
+// The largest page the forwarder builds: its full tier reads up to MAX_BATCH_SIZE rows from each of the
+// ten row streams (outbox.ts readOutboxPage) and attaches at most one snapshot of each kind: 10 x 500 + 5.
+const MAX_SYNC_ROWS = (streams.length - 1) * MAX_BATCH_SIZE + snapshotKinds.length;
 
 function fail(status: number, code: string, message: string): NextResponse<ApiResponse<SyncResponse>> {
   return NextResponse.json({ success: false, error: { code, message } }, { status });
@@ -72,6 +75,10 @@ export async function POST(req: NextRequest): Promise<NextResponse<ApiResponse<S
       return fail(400, "INVALID_INPUT", "snapshots must have unique supported kinds");
     }
   }
+
+  // 413 rather than 400, so a collector that ever overshoots halves its page instead of stalling.
+  const bounds = checkSyncBounds(payload, MAX_SYNC_ROWS);
+  if (bounds) return fail(bounds.status, bounds.code, bounds.message);
 
   try {
     const machine = { id: machineId, label: normalizeMachineLabel(payload.label) };

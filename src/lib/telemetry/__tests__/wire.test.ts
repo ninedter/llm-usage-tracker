@@ -8,6 +8,8 @@ import { call, sample, step, turn } from "./fixtures/rows";
 
 const providers = ["anthropic", "openai", "xai", "google"];
 const badCounts = [-1, 1.5, Number.MAX_SAFE_INTEGER + 1, "7"];
+// Quota epochs are milliseconds; the wire rejects anything below 1e12.
+const EPOCH = 1_800_000_000_000;
 const agent: SyncAgentRow = {
   id: "a", session_id: "s", parent_agent_id: null, type: "main", subagent_type: null,
   description: "", status: "working", current_tool: null, started_at: 0, ended_at: null,
@@ -41,7 +43,7 @@ describe("validates all telemetry wire fields before SQLite coercion", () => {
     ...recordStreams.flatMap(([base, alias, row]) => [
       [base, row] as const, [alias, { ...row, origin: "backfill" }] as const,
     ]),
-    ["quota_samples", sample()] as const,
+    ["quota_samples", sample({ observed_at: EPOCH })] as const,
   ];
   it.each(streams)("checks required fields and all providers on %s", (stream, row) => {
     expect(validateSyncRow(stream, row)).toBeNull();
@@ -134,11 +136,11 @@ describe("validates all telemetry wire fields before SQLite coercion", () => {
   }
 
   it("checks quota percentages, epochs and sources", () => {
-    const row = sample();
+    const row = sample({ observed_at: EPOCH });
     for (const field of ["account_key", "window_key"]) check("quota_samples", row, field, ["a"], [""]);
     check("quota_samples", row, "used_percent", [0, 12.5, 100], [-0.1, 100.1, NaN, Infinity, "3"]);
-    check("quota_samples", row, "resets_at", [null, 0, 3], badCounts);
-    check("quota_samples", row, "observed_at", [0, 3], badCounts);
+    check("quota_samples", row, "resets_at", [null, EPOCH, EPOCH + 3], badCounts);
+    check("quota_samples", row, "observed_at", [EPOCH, EPOCH + 3], badCounts);
     check("quota_samples", row, "thread_id", [null, "thread"], [2]);
     check("quota_samples", row, "source", ["poll", "heartbeat", "rollout", "file"], ["unknown"]);
   });

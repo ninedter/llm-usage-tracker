@@ -31,6 +31,8 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
+// Rollout timestamps are epoch milliseconds; the sync wire rejects values below 1e12.
+const T0 = 1_700_000_000_000;
 const info = { total_token_usage: { total_tokens: 100 } };
 const weekly = { used_percent: 42, window_minutes: 10080, resets_at: 1799999999 };
 function count(time: number, primary: unknown, secondary: unknown = null, usage: typeof info | null = info) {
@@ -53,27 +55,27 @@ function stored(): QuotaSampleRow[] {
 it("samples weekly changes even on duplicate counts", () => {
   const jitter = { ...weekly, resets_at: 1800000001 };
   const changed = { ...jitter, used_percent: 43 };
-  ingest(count(1000, weekly));
-  ingest(count(2000, jitter));
-  ingest(count(3000, changed));
+  ingest(count(T0 + 1000, weekly));
+  ingest(count(T0 + 2000, jitter));
+  ingest(count(T0 + 3000, changed));
   const storedWeekly = stored();
   expect(storedWeekly.map(s => [s.used_percent, s.resets_at])).toEqual([[42, 1799999999000], [43, 1800000001000]]);
   expect(storedWeekly.map(s => s.account_key)).toEqual(["acct-codex", "acct-codex"]);
-  expect(storedWeekly.map(s => s.observed_at)).toEqual([1000, 3000]);
+  expect(storedWeekly.map(s => s.observed_at)).toEqual([T0 + 1000, T0 + 3000]);
   expect(storedWeekly[0]).toMatchObject({ provider: "openai", source: "rollout", thread_id: "c", window_key: "codex:10080m" });
   const keysBeforeSecondary = [...new Set(storedWeekly.map(s => s.window_key))];
   expect(keysBeforeSecondary).toEqual(["codex:10080m"]);
 
-  ingest(count(4000, changed, { window_minutes: 300, used_percent: 0 }, null));
+  ingest(count(T0 + 4000, changed, { window_minutes: 300, used_percent: 0 }, null));
   const rows = stored();
   expect(rows).toHaveLength(3);
   expect(rows[2]).toMatchObject({ account_key: "acct-codex", window_key: "codex:300m", used_percent: 0,
-    resets_at: null, observed_at: 4000, source: "rollout", thread_id: "c" });
+    resets_at: null, observed_at: T0 + 4000, source: "rollout", thread_id: "c" });
 });
 
 it("uses the default account when local auth is unavailable", () => {
   readAuth.mockReturnValue(null);
-  ingest(count(1000, weekly));
+  ingest(count(T0 + 1000, weekly));
   expect(stored()).toMatchObject([{ account_key: "default", window_key: "codex:10080m", resets_at: 1799999999000 }]);
 });
 

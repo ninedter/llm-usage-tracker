@@ -226,7 +226,7 @@ it("applies telemetry once under the collector id", () => {
     attribution_plugin: "example-plugin", service_tier: "standard", speed: "fast" });
   const rows = {
     sessions: [session], agents: [agent], model_calls: [claudeCall, call({ call_id: "bad", origin: "backfill", input_tokens: -1 })],
-    tool_steps: [step({ origin: "backfill" })], turns: [turn()], quota_samples: [sample()],
+    tool_steps: [step({ origin: "backfill" })], turns: [turn()], quota_samples: [sample({ observed_at: now })],
   };
   const readStoredCall = () => db.getDb().prepare("SELECT * FROM model_calls WHERE machine_id=? AND provider=? AND call_id=?")
     .get(edge.id, claudeCall.provider, claudeCall.call_id);
@@ -276,7 +276,7 @@ it("preserves mixed Grok turn usage and unreported Claude measurements on replay
 });
 
 it("publishes a quota-only change with an empty session list", () => {
-  expect(post({ quota_samples: [sample()] }).accepted.quota_samples).toBe(1);
+  expect(post({ quota_samples: [sample({ observed_at: now })] }).accepted.quota_samples).toBe(1);
   expect(broadcast).toHaveBeenCalledTimes(1);
   expect(broadcast).toHaveBeenCalledWith({ type: "telemetry_updated", data: { machine_id: "edge", session_ids: [] } });
 });
@@ -553,4 +553,34 @@ it("ignores remote storage fields and stale content before any deletion", () => 
   expect(db.getSessionTokenUsage("shared", edge.id)).toEqual(total);
   expect(JSON.stringify(broadcast.mock.calls)).not.toContain("untrusted");
   expect(broadcast).toHaveBeenCalledTimes(2);
+});
+
+it("keeps the newer session state when an older session row arrives later", () => {
+  const newer = { ...session, status: "completed" as const, ended_at: now, updated_at: now, metadata: '{"v":2}' };
+  const older = { ...session, status: "active" as const, ended_at: null, updated_at: now - 5000, metadata: '{"v":1}' };
+  expect(post({ sessions: [newer] }).accepted.sessions).toBe(1);
+  const replay = post({ sessions: [older] });
+  expect(replay.rejected).toEqual([]);
+  expect(replay.accepted.sessions).toBe(0);
+  expect(replay.duplicates).toBe(1);
+  expect(db.getDb().prepare("SELECT status, ended_at, updated_at, metadata FROM sessions WHERE machine_id=? AND id=?").get(edge.id, session.id))
+    .toEqual({ status: "completed", ended_at: now, updated_at: now, metadata: '{"v":2}' });
+  const same = post({ sessions: [{ ...newer, metadata: '{"v":3}' }] });
+  expect(same.accepted.sessions).toBe(1);
+  expect(db.getDb().prepare("SELECT metadata FROM sessions WHERE machine_id=? AND id=?").pluck().get(edge.id, session.id)).toBe('{"v":3}');
+});
+
+it("rejects quota epochs sent in seconds instead of milliseconds", () => {
+  const ms = 1_800_000_000_000;
+  const result = post({ quota_samples: [
+    sample({ observed_at: 1_800_000_000 }),
+    sample({ observed_at: ms, resets_at: 1_800_003_600 }),
+    sample({ observed_at: ms + 1, resets_at: ms + 3_600_000 }),
+    sample({ observed_at: ms + 2, resets_at: null }),
+  ] });
+  expect(result.rejected).toEqual([
+    { stream: "quota_samples", key: "openai:default:codex:10080m", reason: "invalid observed_at" },
+    { stream: "quota_samples", key: "openai:default:codex:10080m", reason: "invalid resets_at" },
+  ]);
+  expect(result.accepted.quota_samples).toBe(2);
 });

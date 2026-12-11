@@ -105,6 +105,7 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
       cwd = excluded.cwd, entrypoint = excluded.entrypoint, provider = excluded.provider,
       started_at = excluded.started_at, ended_at = excluded.ended_at,
       updated_at = excluded.updated_at, metadata = excluded.metadata
+    WHERE excluded.updated_at >= sessions.updated_at
   `);
   const extensionColumns = agentExtensions.join(", ");
   const readExtensions = d.prepare(`SELECT ${extensionColumns} FROM agents WHERE machine_id=? AND id=?`);
@@ -169,9 +170,8 @@ export function applySyncBatch(machine: MachineCtx, batch: SyncBatch): SyncResul
 
   d.transaction(() => {
     for (const row of validRows("sessions", batch.sessions ?? [], ["id"])) {
-      applyRow("sessions", row.id, () => {
-        sessionInsert.run(machine.id, row.id, machine.label ?? null, row.status, row.project, row.cwd, row.entrypoint, row.provider, Math.round(row.started_at), roundNullableTimestamp(row.ended_at), Math.round(row.updated_at), row.metadata);
-      });
+      // A replayed or late older row changes nothing and counts as a duplicate.
+      applyRow("sessions", row.id, () => sessionInsert.run(machine.id, row.id, machine.label ?? null, row.status, row.project, row.cwd, row.entrypoint, row.provider, Math.round(row.started_at), roundNullableTimestamp(row.ended_at), Math.round(row.updated_at), row.metadata).changes > 0);
     }
     for (const row of parentsFirst(validRows("agents", batch.agents ?? [], ["id"]))) {
       applyRow("agents", row.id, () => {

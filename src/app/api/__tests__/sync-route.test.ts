@@ -137,6 +137,29 @@ describe("POST /api/ingest/v1/sync", () => {
     expect((await (await machines.GET()).json()).data).toEqual([]);
   });
 
+  it("accepts the largest page a collector can send: 500 rows in each of ten streams plus every snapshot kind", async () => {
+    const rows = Array.from({ length: MAX_BATCH_SIZE }, () => ({}));
+    const page = Object.fromEntries(streams.filter(stream => stream !== "snapshots").map(stream => [stream, rows]));
+    const snapshots = ["grok_sessions", "antigravity", "grok_usage", "antigravity_usage", "monitor_live"].map(kind => ({ kind, generated_at: 1, payload: {} }));
+    const { status, json } = await post({ machine_id: "auriga-macmini", ...page, snapshots });
+    expect(status).toBe(200);
+    expect(json.data.rejected).toHaveLength(10 * MAX_BATCH_SIZE + 1);
+  });
+
+  it("rejects an oversized identity field with 400 and writes nothing", async () => {
+    const { status, json } = await post({ machine_id: "auriga-macmini", sessions: [session(), { ...session(), id: "é".repeat(257) }] });
+    expect(status).toBe(400);
+    expect(json.error).toMatchObject({ code: "INVALID_INPUT", message: expect.stringContaining("sessions[1].id") });
+    expect(db.getDb().prepare("SELECT COUNT(*) FROM sessions").pluck().get()).toBe(0);
+  });
+
+  it("truncates oversized session metadata to 65,536 bytes before storing it", async () => {
+    const { status } = await post({ machine_id: "auriga-macmini", sessions: [{ ...session(), metadata: "m".repeat(70_000) }] });
+    expect(status).toBe(200);
+    const stored = db.getDb().prepare("SELECT metadata FROM sessions WHERE machine_id = ? AND id = ?").pluck().get("auriga-macmini", "session-1") as string;
+    expect(stored.length).toBe(65_536);
+  });
+
   it("returns 400 INVALID_INPUT when the body is not JSON", async () => {
     const res = await sync.POST(request("{bad-json"));
     expect(res.status).toBe(400);

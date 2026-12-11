@@ -18,6 +18,17 @@ export interface TelemetrySessionInput {
   metadata?: Record<string, unknown>;
 }
 
+/** Stored metadata as an object; malformed or non-object JSON reads as empty so one bad row cannot block later ingests. */
+function storedMetadata(raw: string | null): Record<string, unknown> {
+  if (raw === null) return {};
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed) ? parsed as Record<string, unknown> : {};
+  } catch {
+    return {};
+  }
+}
+
 export function ensureTelemetrySession(input: TelemetrySessionInput, machine: MachineCtx = LOCAL_MACHINE): void {
   const { sessionId, agentState, lastActivityAt } = input;
   const status = agentState === "completed" ? "completed" : "active";
@@ -35,7 +46,7 @@ export function ensureTelemetrySession(input: TelemetrySessionInput, machine: Ma
       if (session.status !== status) updates.status = status;
       if (session.ended_at === null || session.ended_at < lastActivityAt) updates.ended_at = lastActivityAt;
       if (input.metadata) {
-        const merged = JSON.stringify({ ...JSON.parse(session.metadata ?? "{}"), ...input.metadata });
+        const merged = JSON.stringify({ ...storedMetadata(session.metadata), ...input.metadata });
         if (merged !== session.metadata) updates.metadata = merged;
       }
       if (Object.keys(updates).length) updateSession(sessionId, updates, machine.id);

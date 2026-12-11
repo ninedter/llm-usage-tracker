@@ -34,6 +34,15 @@ afterEach(() => {
   rmSync(dataDir, { recursive: true, force: true });
 });
 
+it("treats malformed or non-object stored metadata as empty instead of failing the ingest", () => {
+  for (const stored of ["{not json", "[1,2]", "null", "7"]) {
+    rows.ensureTelemetrySession(input);
+    db.getDb().prepare("UPDATE sessions SET metadata = ? WHERE machine_id = 'local' AND id = ?").run(stored, input.sessionId);
+    expect(() => rows.ensureTelemetrySession({ ...input, metadata: { fresh: true } })).not.toThrow();
+    expect(JSON.parse(db.getSession(input.sessionId, "local")!.metadata!)).toEqual({ fresh: true });
+  }
+});
+
 it("keeps legacy reads unchanged", async () => {
   db.ensureAgent("claude-main", "claude-session", "demo", "cli");
   const legacyActivity = () => ({
