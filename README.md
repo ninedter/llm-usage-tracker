@@ -19,7 +19,7 @@ test -f .env.local || (umask 077 && echo "ENCRYPTION_KEY=$(openssl rand -hex 32)
 docker compose up -d --build
 ```
 
-Open [the dashboard](http://localhost:3789) and check **Settings** to see which providers are connected. Follow the setup steps for [Claude](docs/guide.md#claude-code-hook-setup), [Codex](docs/guide.md#openai--codex-tracking), [Grok](docs/guide.md#grok) or [Antigravity](integrations/antigravity/README.md) to start seeing your own usage.
+Open [the dashboard](http://localhost:3789) and check **Settings** to see which providers are connected. Follow the setup steps for [Claude](docs/guide.md#claude-code-hook-setup), [Codex](docs/guide.md#openai--codex-tracking), [Grok](docs/guide.md#grok) or [Antigravity](integrations/antigravity/README.md) to start seeing your own usage. To attach a child process to the session that started it, see [Parent links for child processes](docs/guide.md#parent-links-for-child-processes).
 
 ## Follow a live session
 

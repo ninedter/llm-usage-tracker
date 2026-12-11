@@ -117,12 +117,48 @@ One caveat: a `--resume`d session copies its inherited history into a new transc
 
 ## OpenAI / Codex tracking
 
-Zero setup if you use the Codex CLI:
+Quota, credits and rollout activity need no extra setup if you use the Codex CLI:
 
 - **Quota** — the dashboard reads your ChatGPT/Codex rate-limit windows using the OAuth credentials in `~/.codex/auth.json`.
 - **Credits** — the same usage response carries your Codex credit balance, shown on the OpenAI card (see [dashboard](../README.md)).
 - **Activity** — the server tails `~/.codex/sessions/**/rollout-*.jsonl` (4-second tail of today's directory, full rescan once a minute, byte-offset cursors so nothing is re-read), converting Codex turns into the same sessions/agents/events model. In Docker, `~/.codex` is mounted read-only; tokens never leave the machine.
 - In analytics, Codex `exec` shell commands are classified by verb into explore vs. modify so the ratio stays honest across both providers.
+- **Parent links** — quota and rollout activity need nothing else. Linking a `codex exec` child to the session that launched it needs the hook below. See [Parent links for child processes](#parent-links-for-child-processes).
+
+### Parent links for child processes
+
+A child process is linked to the session that started it. The link has a method and a quality. The quality rates the evidence for the **parent session**. Which agent inside that session ran the launching call is a separate placement. A placement never raises or lowers the quality, and when no single call fits, the child stays on the session with the agent unknown.
+
+| Method | What it means | Quality |
+| --- | --- | --- |
+| `agent_tool` | A Claude subagent started by the Agent tool in the same session. | `exact` |
+| `native_subagent` | A Codex thread whose rollout names a parent thread, or an Antigravity conversation started by `invoke_subagent`. | `exact` |
+| `exec_child` | A process started from an orchestrator: `codex exec`, `claude -p`, `grok -p`, or `agy -p`. | `exact` when the child's hook reports the inherited session id, or when `claude -p` matches the parent process; otherwise `strong` or `guess` from the Bash-window fallback |
+| `herdr_child` | A terminal started with `hc run`. | `exact` when both the child terminal and the parent terminal were reported; `strong` when only one side was |
+| `unknown` | No parent was established. | — |
+
+`exact` means the parent session itself is identified. An inherited `CLAUDE_CODE_SESSION_ID` reported by the child's own hook is `exact` for every provider. `strong` and `guess` are the ratings of the fallback that does not have that hook report: `strong` when one Bash call's time window contains the child's start, `guess` when the match is weaker (for example the working directory is unknown). Those are the ratings used for `grok -p` and `agy -p` when no hook reported the session id. They are not a second label on top of an inherited session id.
+
+Checked against the launchers this tracker runs:
+
+- Codex runs the SessionStart hook only after the hook is trusted. Until then Codex skips it silently and still writes the rollout. Trust is given in the Codex terminal, either from the startup dialog **Hooks need review** → **Review hooks**, or with `/hooks`, once per machine. The payload key that matches the rollout session id is `session_id`. A trusted `codex exec` therefore links at `exact` through the inherited session id. The Bash-window fallback is only for a child whose hook did not run.
+- `claude -p` replaces `CLAUDE_CODE_SESSION_ID` with its own id, so that child does not link through an inherited session id. It links from the parent `claude` process in its process chain: `exact` when that process matches a session, and the Bash-window fallback otherwise.
+- `grok -p` does run SessionStart. The session id it reports is the new session directory's name, and it inherits the launching session id, so that child links at `exact` when the hook ran.
+- A Herdr child started with `hc run` inherits none of the caller's environment. It links only through the parent terminal id (`hc get`'s `parent`), never through an inherited session id.
+
+Install the Codex hook from the checkout. It appends one SessionStart command, `python3 -I -S "<checkout>/hooks/codex-telemetry-hook.py"`, with a timeout of 5 seconds, and leaves every existing hook group unchanged. A second run changes nothing. The first change saves the previous file once, beside it, as `hooks.json.bak-llm-tracker`.
+
+```sh
+python3 scripts/install-codex-hook.py
+python3 scripts/install-codex-hook.py --dry-run
+python3 scripts/install-codex-hook.py --codex-home "$CODEX_HOME"
+```
+
+The default home is `~/.codex`, or `CODEX_HOME` when that is set. Then open `codex`, run `/hooks`, and approve the new SessionStart hook once per machine. Codex only runs hooks you have trusted.
+
+Running that installer and approving the hook on each machine is the deployment step: the hub and every collector, and only after you have agreed to change that machine. The container does not edit `~/.codex` for you.
+
+Known gap: the hook posts the launch to the tracker listening on this machine (`DOCKER_MONITOR_PORT`, default port 3789, then port 3000). It ignores `MONITOR_URL`, so a tunnel URL set on the Claude hook is not used for Codex launches. The edge shipper drops a `launch` field instead of forwarding it. A child on a machine that can only reach the tracker through the edge, or through `MONITOR_URL`, does not record a launch.
 
 ## Grok
 
