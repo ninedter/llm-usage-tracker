@@ -132,9 +132,42 @@ it("keeps the previous successful sweep time when a sweep fails", () => {
   store.upsertToolStep(oldStep);
   db.setSetting("last_preview_clear_at", "1");
   d.exec("CREATE TRIGGER fail_clear BEFORE UPDATE ON tool_steps BEGIN SELECT RAISE(ABORT, 'sweep failed'); END");
-  expect(() => db.runRetentionIfDue(now)).toThrow("sweep failed");
-  expect(db.getSetting("last_preview_clear_at")).toBe("1");
-  expect(readCall().preview).toBe("reply");
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    expect(() => db.runRetentionIfDue(now)).not.toThrow();
+    expect(db.getSetting("last_preview_clear_at")).toBe("1");
+    expect(readCall().preview).toBe("reply");
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith("[telemetry] preview sweep failed", "SQLITE_CONSTRAINT_TRIGGER");
+  } finally {
+    log.mockRestore();
+  }
+});
+
+it("runs the age purge when the preview sweep fails", () => {
+  store.upsertModelCall(oldCall);
+  store.upsertToolStep(oldStep);
+  d.prepare(`INSERT INTO sessions (machine_id, id, status, started_at, updated_at)
+    VALUES ('local', 'aged', 'completed', ?, ?)`).run(old, old);
+  db.setSetting("retention_enabled", "1");
+  db.setSetting("retention_days", "30");
+  db.setSetting("last_preview_clear_at", "1");
+  d.exec("CREATE TRIGGER fail_clear BEFORE UPDATE ON tool_steps BEGIN SELECT RAISE(ABORT, 'sweep failed'); END");
+  const log = vi.spyOn(console, "error").mockImplementation(() => {});
+  try {
+    const result = db.runRetentionIfDue(now);
+    expect(result).not.toBeNull();
+    expect(result!.deleted.sessions).toBe(1);
+    expect(d.prepare("SELECT COUNT(*) FROM sessions").pluck().get()).toBe(0);
+    expect(db.getSetting("last_preview_clear_at")).toBe("1");
+    expect(db.getSetting("last_purge_at")).toBe(String(now));
+    expect(readCall().preview).toBe("reply");
+    expect(log).toHaveBeenCalledTimes(1);
+    expect(log).toHaveBeenCalledWith("[telemetry] preview sweep failed", "SQLITE_CONSTRAINT_TRIGGER");
+    expect(JSON.stringify(log.mock.calls)).not.toContain("reply");
+  } finally {
+    log.mockRestore();
+  }
 });
 
 it("arms the daily retry when the startup sweep fails", async () => {

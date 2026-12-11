@@ -1129,6 +1129,11 @@ export function previewPurge(cutoffMs: number): PurgeCounts {
 
 export function clearAllMonitorData(): PurgeCounts {
   return getDb().transaction(() => {
+    // Same transaction as the table wipes: a crash must not leave a local parked
+    // launch that a later session with the same id can drain. Other machines stay.
+    if (prep("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'launch_pending'").get()) {
+      prep("DELETE FROM launch_pending WHERE machine_id = ?").run(LOCAL_MACHINE_ID);
+    }
     const events = prep("DELETE FROM agent_events").run().changes;
     const agents = prep("SELECT COUNT(*) FROM agents").pluck().get() as number;
     prep("DELETE FROM agents").run();
@@ -1233,11 +1238,23 @@ export function getStorageInfo(): import("@/types").StorageInfo {
 
 const RETENTION_INTERVAL_MS = 24 * 60 * 60 * 1000;
 
+function previewSweepCode(error: unknown): string {
+  const code = typeof error === "object" && error !== null && "code" in error
+    ? (error as { code?: unknown }).code
+    : undefined;
+  return typeof code === "string" && /^SQLITE_[A-Z0-9_]+$/.test(code) ? code : "error";
+}
+
 // Runs the retention purge at most once per 24h. Returns the purge result when
 // it ran, or null when disabled/throttled/misconfigured. Called from the stats
 // maintenance path; skips VACUUM to stay off the hot path's lock.
 export function runRetentionIfDue(nowMs: number): import("@/types").PurgeResult | null {
-  clearPreviewsIfDue(nowMs);
+  try {
+    clearPreviewsIfDue(nowMs);
+  } catch (error) {
+    // Code only. The SQLite message can quote the row the sweep was writing.
+    console.error("[telemetry] preview sweep failed", previewSweepCode(error));
+  }
   if (getSetting("retention_enabled") !== "1") return null;
   const days = parseInt(getSetting("retention_days") || "30", 10);
   if (!Number.isFinite(days) || days <= 0) return null;

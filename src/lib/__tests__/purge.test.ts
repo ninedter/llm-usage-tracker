@@ -262,6 +262,34 @@ describe("purgeOlderThan / purgeEverything", () => {
     expectTombstonesPreserved(before);
   });
 
+  it("drops local parked launches in the clear transaction and keeps other machines", () => {
+    seedSession("s", 100);
+    const d = db.getDb();
+    d.exec(`CREATE TABLE IF NOT EXISTS launch_pending (
+      machine_id TEXT NOT NULL, session_id TEXT NOT NULL, provider TEXT NOT NULL,
+      launches TEXT NOT NULL, received_at INTEGER NOT NULL,
+      PRIMARY KEY (machine_id, session_id))`);
+    const insert = d.prepare(
+      "INSERT INTO launch_pending (machine_id, session_id, provider, launches, received_at) VALUES (?, ?, 'openai', '[]', 1)",
+    );
+    insert.run("local", "parked-local");
+    insert.run("other", "parked-remote");
+    const parked = () => d.prepare("SELECT machine_id, session_id FROM launch_pending ORDER BY session_id").all();
+    d.exec(`CREATE TEMP TRIGGER fail_clear BEFORE DELETE ON sessions
+      BEGIN SELECT RAISE(ABORT, 'clear aborted'); END`);
+    try {
+      expect(() => db.clearAllMonitorData()).toThrow("clear aborted");
+      expect(parked()).toEqual([
+        { machine_id: "local", session_id: "parked-local" },
+        { machine_id: "other", session_id: "parked-remote" },
+      ]);
+    } finally {
+      d.exec("DROP TRIGGER fail_clear");
+    }
+    db.clearAllMonitorData();
+    expect(parked()).toEqual([{ machine_id: "other", session_id: "parked-remote" }]);
+  });
+
   it("purgeEverything clears raw tables AND daily_usage but keeps app_settings", () => {
     seedSession("s", 100);
     db.getDb().prepare("INSERT INTO daily_usage (date,model,project,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,cost,session_count,tool_calls,tool_failures) VALUES ('2026-01-01','m','',0,0,0,0,0,0,0,0)").run();
