@@ -155,4 +155,56 @@ describe("price settings", () => {
     const still = await route.GET();
     expect(await still.json()).toEqual(await afterInvalidBody.json());
   });
+
+  it("rejects price edits past the row, string, and rate bounds", async () => {
+    const before = await route.GET();
+    const beforeBody = await before.json();
+    const rates = ["input_per_mtok", "output_per_mtok", "cache_read_per_mtok", "cache_write_per_mtok", "reasoning_per_mtok"] as const;
+    const prefix = "https://example.com/";
+    const source2048 = prefix + "a".repeat(2_048 - prefix.length);
+    const source2049 = prefix + "a".repeat(2_049 - prefix.length);
+    const pattern256 = `${"p".repeat(255)}*`;
+    const pattern257 = `${"p".repeat(256)}*`;
+
+    const rejected: [string, () => Promise<Response>][] = [
+      ["more than 500 rows", () => put({ prices: Array.from({ length: 501 }, (_, index) => draft(`zz-over-${index}`)) })],
+      ["model over 256 characters", () => put({ prices: [draft("m".repeat(257))] })],
+      ["pattern over 256 characters", () => put({ prices: [draft(pattern257)] })],
+      ["source over 2048 characters", () => put({ prices: [draft("zz-src", { source: source2049 })] })],
+    ];
+    for (const field of rates) {
+      rejected.push(
+        [`${field} negative`, () => put({ prices: [draft("zz-neg", { [field]: -1 })] })],
+        [`${field} over 10000`, () => put({ prices: [draft("zz-high", { [field]: 10_001 })] })],
+        [`${field} not finite`, () => rawPut(JSON.stringify({ prices: [draft("zz-inf", { [field]: 1 })] }).replace(`"${field}":1`, `"${field}":1e309`))],
+      );
+    }
+    for (const [label, send] of rejected) {
+      const invalid = await send();
+      expect(invalid.status, label).toBe(400);
+      expect((await invalid.json()).error.code, label).toBe("INVALID_INPUT");
+    }
+    for (const field of rates) {
+      expect(() => prices.putPrices([draft("zz-nan", { [field]: Number.NaN })]), field)
+        .toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+      expect(() => prices.putPrices([draft("zz-inf", { [field]: Number.POSITIVE_INFINITY })]), field)
+        .toThrow(expect.objectContaining({ code: "INVALID_INPUT" }));
+    }
+    expect(await (await route.GET()).json()).toEqual(beforeBody);
+
+    const boundary = draft("m".repeat(256), {
+      input_per_mtok: 10_000, output_per_mtok: 10_000, cache_read_per_mtok: 10_000, cache_write_per_mtok: 10_000,
+      reasoning_per_mtok: 10_000, source: source2048,
+    });
+    const accepted = await put({ prices: [boundary, draft(pattern256, { source: source2048 })] });
+    expect(accepted.status).toBe(200);
+    expect(prices.listPrices().find(row => row.model_pattern === "m".repeat(256))).toMatchObject({
+      input_per_mtok: 10_000, reasoning_per_mtok: 10_000, source: source2048,
+    });
+    const batch = Array.from({ length: 500 }, (_, index) => draft(`zz-batch-${index}`));
+    const full = await put({ prices: batch });
+    expect(full.status).toBe(200);
+    expect(prices.listPrices().some(row => row.model_pattern === "zz-batch-499")).toBe(true);
+    expect(prices.listPrices().some(row => row.model_pattern.startsWith("zz-over-"))).toBe(false);
+  });
 });

@@ -27,6 +27,10 @@ export interface Weigher {
 }
 
 const MTOK = 1_000_000;
+const MAX_PRICE_ROWS = 500;
+const MAX_PATTERN_CHARS = 256;
+const MAX_SOURCE_CHARS = 2_048;
+const MAX_RATE_PER_MTOK = 10_000;
 const CLASSES = ["input", "output", "cache_read", "cache_write", "reasoning"] as const;
 
 let seeded = false;
@@ -77,15 +81,17 @@ function failPrice(code: PriceFailure["code"], message: string): never {
 }
 
 function finiteRate(value: unknown, field: string): number {
-  if (typeof value !== "number" || !Number.isFinite(value) || value < 0) {
-    failPrice("INVALID_INPUT", `${field} must be a finite nonnegative number`);
+  if (typeof value !== "number" || !Number.isFinite(value) || value < 0 || value > MAX_RATE_PER_MTOK) {
+    failPrice("INVALID_INPUT", `${field} must be a finite number from 0 to ${MAX_RATE_PER_MTOK}`);
   }
   return value;
 }
 
 function modelPattern(value: unknown): string {
-  const wildcard = "model_pattern must be a nonblank literal or a single trailing wildcard";
-  if (typeof value !== "string" || value.length === 0 || value !== value.trim()) failPrice("INVALID_INPUT", wildcard);
+  const wildcard = "model_pattern must be a nonblank literal or a single trailing wildcard of at most 256 characters";
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_PATTERN_CHARS || value !== value.trim()) {
+    failPrice("INVALID_INPUT", wildcard);
+  }
   const star = value.indexOf("*");
   if (star === -1) return value;
   const prefix = value.slice(0, -1);
@@ -96,8 +102,10 @@ function modelPattern(value: unknown): string {
 }
 
 function sourceUrl(value: unknown): string {
-  const message = "source must be an absolute http(s) URL";
-  if (typeof value !== "string" || value.length === 0 || value !== value.trim()) failPrice("INVALID_INPUT", message);
+  const message = "source must be an absolute http(s) URL of at most 2048 characters";
+  if (typeof value !== "string" || value.length === 0 || value.length > MAX_SOURCE_CHARS || value !== value.trim()) {
+    failPrice("INVALID_INPUT", message);
+  }
   let url: URL;
   try {
     url = new URL(value);
@@ -143,6 +151,7 @@ function parsePrice(value: unknown): Omit<PriceRow, "updated_at"> {
 export function putPrices(rows: Omit<PriceRow, "updated_at">[]): PriceRow[] {
   if (isCollectorMode()) failPrice("HUB_ONLY", "Prices are read and edited on the hub");
   if (!Array.isArray(rows) || rows.length === 0) failPrice("INVALID_INPUT", "prices must be a nonempty array");
+  if (rows.length > MAX_PRICE_ROWS) failPrice("INVALID_INPUT", `prices must contain at most ${MAX_PRICE_ROWS} rows`);
   const parsed = rows.map(parsePrice);
   const seen = new Set<string>();
   for (const row of parsed) {
@@ -207,8 +216,10 @@ function thinkingLevelBase(model: string, exact: ReadonlyMap<string, PriceRow>):
 }
 
 function weigh(t: TokenClasses, p: PriceRow): number {
+  // reasoning is a subset of output. Clamp a stored row that breaks it so a cheaper reasoning rate cannot under-weight the call.
+  const reasoning = Math.min(t.reasoning, t.output);
   return (t.input * p.input_per_mtok + t.cache_read * p.cache_read_per_mtok + t.cache_write * p.cache_write_per_mtok
-    + (t.output - t.reasoning) * p.output_per_mtok + t.reasoning * (p.reasoning_per_mtok ?? p.output_per_mtok)) / MTOK;
+    + (t.output - reasoning) * p.output_per_mtok + reasoning * (p.reasoning_per_mtok ?? p.output_per_mtok)) / MTOK;
 }
 
 /** The (model, tokens) parts a row is priced by, or null when the row cannot be priced. */

@@ -219,6 +219,37 @@ describe("model prices", () => {
       input_per_mtok: 10, output_per_mtok: 50, cache_read_per_mtok: 1, cache_write_per_mtok: 12.5, reasoning_per_mtok: null });
   });
 
+  it("clamps reasoning tokens to output before weighing a cheaper reasoning rate", () => {
+    const handEdited = rate("hand-edited-reason", { output: 10, reasoning: 1 });
+    const weigher = prices.makeWeigher([handEdited]);
+    const broken = call({
+      model: "hand-edited-reason", input_tokens: 0, output_tokens: 1_000_000, reasoning_tokens: 3_000_000,
+    });
+    // Unclamped, (output - reasoning) is negative and the $1 reasoning rate under-weights the call to -17.
+    expect(weigher(broken)).toBe(1);
+    expect(weigher.components(broken)).toEqual([{
+      model: "hand-edited-reason", weight_usd: 1,
+      tokens: { input: 0, output: 1_000_000, cache_read: 0, cache_write: 0, reasoning: 3_000_000 },
+    }]);
+    expect(broken).toMatchObject({ output_tokens: 1_000_000, reasoning_tokens: 3_000_000 });
+
+    const expensive = prices.makeWeigher([rate("hand-edited-reason", { output: 10, reasoning: 40 })]);
+    expect(expensive(broken)).toBe(40);
+
+    const subset = call({
+      model: "hand-edited-reason", input_tokens: 0, output_tokens: 2_000_000, reasoning_tokens: 500_000,
+    });
+    expect(weigher(subset)).toBe(15.5);
+
+    const mapped = call({
+      model: "hand-edited-reason",
+      model_usage: JSON.stringify({
+        "hand-edited-reason": { input: 0, output: 1, cache_read: 0, cache_write: 0, reasoning: 5 },
+      }),
+    });
+    expect(weigher(mapped)).toBeNull();
+  });
+
   it("seeds on first price use (any machine, ruling F12)", async () => {
     vi.resetModules();
     const fresh = await import("@/lib/telemetry/prices");

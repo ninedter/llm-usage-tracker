@@ -246,6 +246,88 @@ it("keeps account rises whole across filters and resets", async () => {
   ]);
 });
 
+it("reads only spans that can overlap the burn window", async () => {
+  const from = 1_000;
+  const to = 2_000;
+  const root = mkdtempSync(join(tmpdir(), "burn-span-bound-"));
+  const dataDir = join(root, "data");
+  mkdirSync(dataDir);
+  vi.stubEnv("LLM_DATA_DIR", dataDir);
+  vi.resetModules();
+  const freshDb = await import("@/lib/db");
+  const freshStore = await import("@/lib/telemetry/store");
+  const freshBurn = await import("@/lib/telemetry/burn");
+  const seen: { sql: string; args: unknown[]; ended: number[] }[] = [];
+  try {
+    freshDb.getDb().prepare(`
+      INSERT INTO sessions (machine_id, id, status, project, cwd, entrypoint, provider, started_at, ended_at, updated_at)
+      VALUES ('A', 'sess-run', 'active', 'fixture', '/fixture', 'cli', 'openai', 50, NULL, ?)
+    `).run(NOW);
+    expect(freshStore.upsertTurn(turn({
+      provider: "openai", turn_id: "sess-run:t", session_id: "sess-run", agent_id: "agent-run",
+      started_at: 40, ended_at: null, outcome: "running", updated_at: NOW,
+    }), "A")).toBe(true);
+    // Call ended before `from`. The turn is still running, so the span stays open across the window.
+    expect(freshStore.upsertModelCall(call({
+      provider: "openai", call_id: "running-old", session_id: "sess-run", agent_id: "agent-run",
+      turn_id: "sess-run:t", started_at: 50, ended_at: 200, model: "priced-openai", updated_at: NOW,
+    }), "A")).toBe(true);
+    // Closed calls. `ended_at <= from` cannot overlap [from, to) and must not be read.
+    expect(freshStore.upsertModelCall(call({
+      provider: "openai", call_id: "closed-before", session_id: "s-before", agent_id: "a-before",
+      turn_id: null, started_at: 10, ended_at: 100, model: "priced-openai", updated_at: NOW,
+    }), "A")).toBe(true);
+    expect(freshStore.upsertModelCall(call({
+      provider: "openai", call_id: "closed-at-from", session_id: "s-at", agent_id: "a-at",
+      turn_id: null, started_at: 20, ended_at: from, model: "priced-openai", updated_at: NOW,
+    }), "A")).toBe(true);
+    // Running outcome is not enough: a stored turn end drops the second clause.
+    expect(freshStore.upsertTurn(turn({
+      provider: "openai", turn_id: "sess-ended:t", session_id: "sess-ended", agent_id: "agent-ended",
+      started_at: 30, ended_at: 900, outcome: "running", updated_at: NOW,
+    }), "A")).toBe(true);
+    expect(freshStore.upsertModelCall(call({
+      provider: "openai", call_id: "running-but-ended", session_id: "sess-ended", agent_id: "agent-ended",
+      turn_id: "sess-ended:t", started_at: 30, ended_at: 300, model: "priced-openai", updated_at: NOW,
+    }), "A")).toBe(true);
+    expect(freshStore.upsertModelCall(call({
+      provider: "openai", call_id: "closed-after", session_id: "s-after", agent_id: "a-after",
+      turn_id: null, started_at: 1_600, ended_at: 1_800, model: "priced-openai", updated_at: NOW,
+    }), "A")).toBe(true);
+
+    const database = freshDb.getDb();
+    const prepare = database.prepare.bind(database);
+    database.prepare = ((sql: string) => {
+      const stmt = prepare(sql);
+      if (!sql.includes("FROM model_calls c")) return stmt;
+      const all = stmt.all.bind(stmt);
+      stmt.all = (...args: unknown[]) => {
+        const rows = all(...args) as { call_ended_at: number }[];
+        seen.push({ sql, args, ended: rows.map(row => row.call_ended_at) });
+        return rows;
+      };
+      return stmt;
+    }) as typeof database.prepare;
+
+    const insertSample = database.prepare(`
+      INSERT INTO quota_samples (machine_id, provider, account_key, window_key, used_percent, resets_at, observed_at, source, thread_id)
+      VALUES ('obs', 'openai', 'acct-span', 'codex:10080m', ?, ?, ?, 'poll', NULL)
+    `);
+    insertSample.run(10, 500_000, 1_100);
+    insertSample.run(16, 500_000, 1_400);
+
+    const measured = windowBy(freshBurn.measureWindows({ from, to }), "acct-span", "codex:10080m");
+    expect(measured).toMatchObject({ rise_points: 6, unattributed_min_points: 0 });
+    expect(seen).toHaveLength(1);
+    expect(seen[0]?.sql).toContain("c.ended_at > ?");
+    expect(seen[0]?.sql).toContain("t.outcome = 'running' AND t.ended_at IS NULL");
+    expect(seen[0]?.args).toEqual([from]);
+    expect([...(seen[0]?.ended ?? [])].sort((left, right) => left - right)).toEqual([200, 1_800]);
+  } finally {
+    freshDb.getDb().close();
+  }
+});
+
 async function measureOpenTurn(session: { status: string; ended_at: number | null; updated_at: number }): Promise<MeasuredWindow> {
   const root = mkdtempSync(join(tmpdir(), "burn-open-"));
   const dataDir = join(root, "data");

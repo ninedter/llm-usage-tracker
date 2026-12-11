@@ -906,7 +906,8 @@ function readSamples(q: Pick<BurnQuery, "from" | "to" | "provider">): SampleRow[
   `).all(q.from, q.to, q.provider ?? null, q.provider ?? null) as SampleRow[];
 }
 
-function readCallSpans(now: number): CallSpan[] {
+function readCallSpans(now: number, from: number): CallSpan[] {
+  // A closed call with ended_at <= from cannot overlap [from, to). A running turn can, even when its call row ended earlier.
   const rows = getDb().prepare(`
     SELECT c.started_at AS call_started_at, c.ended_at AS call_ended_at, c.turn_id,
       t.started_at AS turn_started_at, t.ended_at AS turn_ended_at, t.outcome AS turn_outcome,
@@ -917,7 +918,9 @@ function readCallSpans(now: number): CallSpan[] {
       ON t.machine_id = c.machine_id AND t.provider = c.provider AND t.turn_id = c.turn_id
     LEFT JOIN sessions s
       ON s.machine_id = c.machine_id AND s.id = c.session_id
-  `).all() as SpanRow[];
+    WHERE c.ended_at > ?
+       OR (t.outcome = 'running' AND t.ended_at IS NULL)
+  `).all(from) as SpanRow[];
   return rows.map(row => callSpan(row, now));
 }
 
@@ -1052,7 +1055,7 @@ function compareWindows(a: MeasuredWindow, b: MeasuredWindow): number {
 
 /** Whole-account rises for `[from, to)`. Machine and group filters do not apply. */
 export function measureWindows(q: Pick<BurnQuery, "from" | "to" | "provider">): MeasuredWindow[] {
-  const spans = readCallSpans(Date.now());
+  const spans = readCallSpans(Date.now(), q.from);
   const windows: MeasuredWindow[] = [];
   for (const samples of groupSamples(readSamples(q))) {
     const provider = samples[0]?.provider;
