@@ -157,16 +157,19 @@ function writeCumulative(sessionId: string, totals: CodexTokenTotals, now: numbe
 function closeIdle(now: number) {
   const db = getDb();
   const cutoff = now - LIVE_WINDOW_MS;
-  const stale = db.prepare(`SELECT s.id,
+  const stale = db.prepare(`SELECT s.id, s.updated_at,
     (SELECT MAX(timestamp) FROM agent_events WHERE machine_id = s.machine_id AND session_id = s.id) AS last_ts
     FROM sessions s WHERE s.machine_id = ? AND s.provider = 'openai' AND s.status = 'active' AND s.updated_at < ?`)
-    .all(LOCAL_MACHINE_ID, cutoff) as { id: string; last_ts: number | null }[];
+    .all(LOCAL_MACHINE_ID, cutoff) as { id: string; updated_at: number; last_ts: number | null }[];
   const session = db.prepare("UPDATE sessions SET status = 'completed', ended_at = ?, updated_at = ? WHERE machine_id = ? AND id = ?");
   const agents = db.prepare(`UPDATE agents SET status = 'completed', ended_at = ?, current_tool = NULL
     WHERE machine_id = ? AND session_id = ? AND status IN ('working', 'idle')`);
   for (const row of stale) {
     const end = row.last_ts ?? cutoff;
-    session.run(end, end, LOCAL_MACHINE_ID, row.id);
+    // The last owned record may have produced no event, so `end` can sit below
+    // the stored version. The completion must be a strictly newer version, or
+    // the hub's session guard drops it as a duplicate.
+    session.run(end, Math.max(row.updated_at + 1, end), LOCAL_MACHINE_ID, row.id);
     agents.run(end, LOCAL_MACHINE_ID, row.id);
   }
   return stale.length;
