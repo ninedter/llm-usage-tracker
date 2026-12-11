@@ -723,6 +723,37 @@ class HookIdentity(TempDirs):
 
 
 class Planner(TempDirs):
+    def test_string_args_holding_json_get_structured_redaction(self):
+        masker = collector._get_hook_masker()
+        self.assertIsNotNone(masker)
+        doc = {
+            "instructions": "DROP_INST",
+            "env": {"HC_TERMINAL_ID": "t7", "OUT_OF_ALLOWLIST": "SECRET_ENV_VAL"},
+            "nested": [{"session_context": "DROP_CTX", "keep": "café"}],
+            "api_key": "FAKEKEY",
+        }
+        expected = {"env": {"HC_TERMINAL_ID": "t7"}, "nested": [{"keep": "café"}], "api_key": "[REDACTED]"}
+        text = "  " + json.dumps(doc, indent=2) + "\n"
+        preview, raw_bytes = collector._project_tool_args(text, masker, True)
+        self.assertEqual(preview, json.dumps(expected, ensure_ascii=False, separators=(",", ":")))
+        self.assertEqual(raw_bytes, len(text.encode("utf-8")))
+        for secret in ("DROP_INST", "DROP_CTX", "SECRET_ENV_VAL", "FAKEKEY"):
+            self.assertNotIn(secret, preview)
+
+        # Arrays parse too; text that is not a JSON object/array, or is over 65,536 chars, stays on the text path.
+        self.assertEqual(collector._project_tool_args('[{"wireToolInputs":"x","n":1}]', masker, True)[0], '[{"n":1}]')
+        self.assertEqual(collector._project_tool_args("{not json password=FAKEPASS}", masker, True)[0], "{not json [REDACTED]}")
+        self.assertEqual(collector._project_tool_args('"instructions"', masker, True)[0], '"instructions"')
+        big = '{"instructions":"kept-as-text","pad":"' + "x" * 65_536 + '"}'
+        self.assertTrue(collector._project_tool_args(big, masker, True)[0].startswith('{"instructions":"kept-as-text"'))
+        head = '{"instructions":"DROP_INST","pad":"'
+        at_limit = head + "x" * (65_536 - len(head) - 2) + '"}'
+        self.assertEqual(len(at_limit), 65_536)
+        self.assertTrue(collector._project_tool_args(at_limit, masker, True)[0].startswith('{"pad":"x'))
+        # No masker or no preview still reports only the byte count.
+        self.assertEqual(collector._project_tool_args(text, None, True), (None, len(text.encode("utf-8"))))
+        self.assertEqual(collector._project_tool_args(text, masker, False), (None, len(text.encode("utf-8"))))
+
     def test_project_planner(self):
         T = int(datetime(2026, 12, 10, 0, 0, 0, tzinfo=timezone.utc).timestamp() * 1000)
         DAY30 = 30 * 86_400_000

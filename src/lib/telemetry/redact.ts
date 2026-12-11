@@ -23,13 +23,35 @@ export function maskSecrets(text: string): string {
   return text;
 }
 
+/** Longest string that is parsed as JSON text before masking; the Python hook and collector use the same bound. */
+export const JSON_TEXT_MAX_CHARS = 65_536;
+
+// Match credential assignments whose names and values are separate JSON fields.
+function isCredentialField(key: string, value: string): boolean {
+  return maskSecrets(JSON.stringify(key) + ":" + JSON.stringify(value)) === "[REDACTED]";
+}
+
+/** The parsed object or array when the text is bounded JSON for one; else undefined. */
+function parseJsonContainer(text: string): object | undefined {
+  if (text.length > JSON_TEXT_MAX_CHARS) return undefined;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed !== null && typeof parsed === "object" ? parsed : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function redactValue(value: unknown, key?: string): unknown {
   if (typeof value === "string") {
-    // Match credential assignments whose names and values are separate JSON fields.
-    if (key !== undefined && maskSecrets(JSON.stringify(key) + ":" + JSON.stringify(value)) === "[REDACTED]") {
-      return "[REDACTED]";
-    }
-    return maskSecrets(value);
+    if (key !== undefined && isCredentialField(key, value)) return "[REDACTED]";
+    const container = parseJsonContainer(value);
+    return container === undefined ? maskSecrets(value) : JSON.stringify(redactValue(container, key));
+  }
+  if (typeof value === "number" || typeof value === "boolean") {
+    return key !== undefined && isCredentialField(key, String(value)) ? "[REDACTED]" : value;
   }
   if (Array.isArray(value)) {
     return value.map((item) => redactValue(item));
@@ -55,7 +77,7 @@ export function toPreview(value: unknown, max = 2000): { preview: string | null;
     if (original === undefined) return { preview: null, bytes: null };
 
     const masked = typeof value === "string"
-      ? maskSecrets(original)
+      ? redactValue(original) as string
       : JSON.stringify(redactValue(JSON.parse(original)));
     let preview = masked;
     if (masked.length > max) {

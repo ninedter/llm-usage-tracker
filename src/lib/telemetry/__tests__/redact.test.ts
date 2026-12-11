@@ -233,6 +233,94 @@ describe("telemetry redaction", () => {
     expect(expected.map(maskSecrets)).toEqual(expected);
   });
 
+  it("masks widened credential names, URL userinfo, any auth scheme and JWTs in TypeScript and the Python hook", () => {
+    const jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiJzeW50aGV0aWMifQ.c3ludGhldGljLXNpZ25hdHVyZQ";
+    const cases = [
+      ["AWS_SECRET_ACCESS_KEY=orchid-42", "[REDACTED]"],
+      ["aws_secret_access_key = orchid-42", "[REDACTED]"],
+      ["AWS_ACCESS_KEY_ID=orchid-42", "[REDACTED]"],
+      ["API_KEY=orchid-42", "[REDACTED]"],
+      ['{"api_key": "orchid-42"}', "{[REDACTED]}"],
+      ['{"apiKey":"orchid-42"}', "{[REDACTED]}"],
+      ["awsApiKey=orchid-42", "[REDACTED]"],
+      ["s3AccessKeyId: orchid-42", "[REDACTED]"],
+      ["x-api-key: orchid-42", "[REDACTED]"],
+      ['"private_key_id": "orchid-42"', "[REDACTED]"],
+      ["auth-key=orchid-42", "[REDACTED]"],
+      ["postgres://user:orchid-42@host/db", "postgres://user:[REDACTED]@host/db"],
+      ["https://user:orchid-42@host/repo.git", "https://user:[REDACTED]@host/repo.git"],
+      ["REDIS_URL=redis://:orchid-42@host:6379", "REDIS_URL=redis://:[REDACTED]@host:6379"],
+      ["Authorization: token orchid-42", "[REDACTED]"],
+      ["Proxy-Authorization: Bearer orchid-42", "[REDACTED]"],
+      ['"proxy-authorization": "Digest orchid 42"', "[REDACTED]"],
+      [jwt, "[REDACTED]"],
+      ["got " + jwt + " back", "got [REDACTED] back"],
+      // Benign lookalikes stay as they are.
+      ["keyboard=1", "keyboard=1"],
+      ["monkey: x", "monkey: x"],
+      ["key=value", "key=value"],
+      ["public_key=orchid-42", "public_key=orchid-42"],
+      ["api_keys_count=3", "api_keys_count=3"],
+      ["privateKeyPath=/synthetic/id.pem", "privateKeyPath=/synthetic/id.pem"],
+      ["https://host/path@v2", "https://host/path@v2"],
+      ["https://host:8080/path@v2", "https://host:8080/path@v2"],
+      ["ssh://git@host/repo.git", "ssh://git@host/repo.git"],
+      ["git@github.com:org/repo.git", "git@github.com:org/repo.git"],
+      ["Authorization required", "Authorization required"],
+      ['"Authorization": "required"', '"Authorization": "required"'],
+      ["eyJhbGciOi.e30.c2ln", "eyJhbGciOi.e30.c2ln"],
+      ["eyJdocs.md", "eyJdocs.md"],
+    ];
+    const inputs = cases.map(([input]) => input);
+    const expected = cases.map(([, masked]) => masked);
+    expect.soft(inputs.map(maskSecrets)).toEqual(expected);
+    expect(expected.map(maskSecrets)).toEqual(expected);
+    expect(runHook([], inputs).masks).toEqual(expected.map(masked => [masked, masked]));
+  });
+
+  it("masks scalars stored under credential keys", () => {
+    const raw = { api_key: 12345678, apiKey: true, enabled_token: false, max_tokens: 4096, keyboard: 1, password: null };
+    expect(JSON.parse(toPreview(raw).preview!)).toEqual({
+      api_key: "[REDACTED]", apiKey: "[REDACTED]", enabled_token: "[REDACTED]",
+      max_tokens: 4096, keyboard: 1, password: null,
+    });
+  });
+
+  it("applies structured redaction to bounded JSON carried as text", () => {
+    const doc = {
+      instructions: "omit",
+      env: { PRIVATE_TAG: "orchid-42", HC_TERMINAL_ID: "t7" },
+      api_key: "orchid-42",
+      note: "ok",
+    };
+    const expected = { env: { HC_TERMINAL_ID: "t7" }, api_key: "[REDACTED]", note: "ok" };
+    const top = toPreview("  " + JSON.stringify(doc, null, 2) + "\n");
+    expect(top.preview).toBe(JSON.stringify(expected));
+    expect(top.bytes).toBe(Buffer.byteLength("  " + JSON.stringify(doc, null, 2) + "\n"));
+
+    const nested = { result: JSON.stringify([{ session_context: "omit", n: 1 }]), inner: JSON.stringify({ text: JSON.stringify(doc) }) };
+    expect(JSON.parse(toPreview(nested).preview!)).toEqual({
+      result: '[{"n":1}]',
+      inner: JSON.stringify({ text: JSON.stringify(expected) }),
+    });
+
+    // JSON text under an env key keeps only allowlisted variables.
+    expect(JSON.parse(toPreview({
+      environment: '{"PATH":"/bin","AWS_SECRET_ACCESS_KEY":"x","HC_TERMINAL_ID":"t1"}',
+    }).preview!)).toEqual({ environment: '{"HC_TERMINAL_ID":"t1"}' });
+
+    // Text path: not JSON, JSON scalars, and documents over 65,536 characters.
+    expect(toPreview("{not json password=orchid-42}").preview).toBe("{not json [REDACTED]}");
+    expect(toPreview('"instructions"').preview).toBe('"instructions"');
+    const big = '{"instructions":"kept-as-text","password":"orchid-42","pad":"' + "x".repeat(65_536) + '"}';
+    const bigPreview = toPreview(big).preview!;
+    expect(bigPreview.startsWith('{"instructions":"kept-as-text",[REDACTED],"pad":"x')).toBe(true);
+    const head = '{"instructions":"omit","pad":"';
+    const atLimit = head + "x".repeat(65_536 - head.length - 2) + '"}';
+    expect(atLimit).toHaveLength(65_536);
+    expect(toPreview(atLimit).preview).toMatch(/^\{"pad":"x+$/);
+  });
+
   it("filters nested tool maps while retaining original byte counts", () => {
     expect(DROP_FIELDS).toEqual(["session-owner", "session_context", "instructions", "wireToolInputs"]);
     expect(ENV_ALLOWLIST).toEqual([

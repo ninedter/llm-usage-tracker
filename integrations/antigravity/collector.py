@@ -723,6 +723,23 @@ def project_child_evidence(
     return {"field": path, "id": child_id}
 
 
+JSON_TEXT_MAX_CHARS = 65_536  # same bound as redact.ts and the Claude hook
+
+
+def _parse_json_container(text: str) -> Optional[Any]:
+    """The parsed dict or list when ``text`` is bounded JSON for one; else None."""
+    if len(text) > JSON_TEXT_MAX_CHARS:
+        return None
+    trimmed = text.strip()
+    if not trimmed.startswith(("{", "[")):
+        return None
+    try:
+        parsed = json.loads(trimmed)
+    except (ValueError, RecursionError):
+        return None
+    return parsed if isinstance(parsed, (dict, list)) else None
+
+
 def _project_tool_args(args: object, masker: Optional[Any], allow_preview: bool) -> Tuple[Optional[str], Optional[int]]:
     if args is None:
         return None, None
@@ -734,7 +751,12 @@ def _project_tool_args(args: object, masker: Optional[Any], allow_preview: bool)
         if not allow_preview or masker is None:
             return None, raw_bytes
         try:
-            return masker.mask_secrets(args)[:PREVIEW_MAX_CHARS], raw_bytes
+            container = _parse_json_container(args)
+            if container is None:
+                return masker.mask_secrets(args)[:PREVIEW_MAX_CHARS], raw_bytes
+            redacted = masker.redact_value(container)
+            serialized = json.dumps(redacted, ensure_ascii=False, separators=(",", ":"), allow_nan=False)
+            return serialized[:PREVIEW_MAX_CHARS], raw_bytes
         except (ValueError, TypeError, RecursionError):
             return None, raw_bytes
     try:
