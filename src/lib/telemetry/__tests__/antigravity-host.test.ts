@@ -23,7 +23,7 @@ describe("antigravity host Python suites", () => {
     runPythonSuite(["integrations/antigravity/test_collector.py", "-v"]);
   }, TEST_TIMEOUT_MS);
 
-  it("invocation hook suite", () => {
-    runPythonSuite(["-m", "unittest", "discover", "-s", "hooks/tests", "-p", "test_antigravity_invocation.py"]);
+  it("hooks suites (invocation hook, launch info)", () => {
+    runPythonSuite(["-m", "unittest", "discover", "-s", "hooks/tests", "-p", "test_*.py"]);
   }, TEST_TIMEOUT_MS);
 });
