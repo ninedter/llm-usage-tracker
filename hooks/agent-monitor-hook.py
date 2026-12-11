@@ -4,6 +4,7 @@ discover listening tracker instances, POST to each. Never blocks Claude Code:
 every failure path exits 0 fast. -S skips site-packages for ~2-3x faster start."""
 import http.client
 import json
+import math
 import os
 import re
 import socket
@@ -107,13 +108,31 @@ def parse_json_text(text):
     return parsed if isinstance(parsed, (dict, list)) else None
 
 
+def is_credential_field(key, text):
+    """Match credential assignments whose names and values are separate JSON fields."""
+    return mask_secrets(json.dumps(key) + ":" + json.dumps(text)) == "[REDACTED]"
+
+
+def js_string(scalar):
+    """The scalar as JavaScript's String() spells it, for the keyed probe."""
+    if isinstance(scalar, bool):
+        return "true" if scalar else "false"
+    if isinstance(scalar, float):
+        if math.isnan(scalar):
+            return "NaN"
+        if math.isinf(scalar):
+            return "Infinity" if scalar > 0 else "-Infinity"
+        if scalar.is_integer() and abs(scalar) < 1e21:
+            return str(int(scalar))
+    return repr(scalar)
+
+
 def redact_value(value, key=None, depth=0):
     if depth >= MAX_DEPTH:
         return None
     if isinstance(value, str):
         cut = value[:MAX_STRING_CHARS]
-        # Match credential assignments whose names and values are separate JSON fields.
-        if key is not None and mask_secrets(json.dumps(key) + ":" + json.dumps(cut)) == "[REDACTED]":
+        if key is not None and is_credential_field(key, cut):
             return "[REDACTED]"
         parsed = parse_json_text(value)
         if parsed is not None:
@@ -122,6 +141,9 @@ def redact_value(value, key=None, depth=0):
             text = json.dumps(redact_value(parsed, key, depth), separators=(",", ":"), ensure_ascii=False)
             return mask_secrets(text[:MAX_STRING_CHARS])
         return mask_secrets(cut)
+    # bool is an int subclass; js_string spells it true/false like the TypeScript side.
+    if isinstance(value, (bool, int, float)):
+        return "[REDACTED]" if key is not None and is_credential_field(key, js_string(value)) else value
     if isinstance(value, list):
         return [redact_value(item, None, depth + 1) for item in value]
     if isinstance(value, dict):

@@ -9,7 +9,7 @@ const day = 86_400_000;
 const now = 100 * day;
 const cutoff = now - 30 * day;
 const old = cutoff - 1;
-const rollout = "telemetry_events_masked_v1";
+const rollout = "telemetry_events_masked_v2";
 let dir: string;
 let db: typeof import("@/lib/db");
 let store: typeof import("../store");
@@ -282,4 +282,20 @@ it("withholds the DB after a failed migration chunk and retries from committed p
   d = db.getDb();
   expect(d.prepare("SELECT files_affected FROM agent_events WHERE id=513").pluck().get()).toBe("broken [REDACTED]");
   expect(db.getSetting(rollout)).toBe("1");
+});
+
+it("re-runs the pass once on a database marked only v1, with the widened patterns", async () => {
+  d.prepare(`INSERT INTO agent_events (agent_id,event_type,summary,content,files_affected,timestamp,created_at)
+    VALUES ('agent','tool','API_KEY=x','clean',NULL,10,11)`).run();
+  d.prepare("DELETE FROM app_settings WHERE key = ?").run(rollout);
+  db.setSetting("telemetry_events_masked_v1", "1");
+  d.close();
+  vi.resetModules();
+  db = await import("@/lib/db");
+  d = db.getDb();
+  expect(d.prepare("SELECT summary,content FROM agent_events WHERE id=1").get())
+    .toEqual({ summary: "[REDACTED]", content: "clean" });
+  expect(db.getSetting(rollout)).toBe("1");
+  const { maskExistingEvents } = await import("../retention");
+  expect(maskExistingEvents()).toBe(0);
 });

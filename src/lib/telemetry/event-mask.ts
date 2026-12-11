@@ -17,7 +17,8 @@ function maskFiles(raw: string | null): string | null {
 type LegacyEvent = { id: number; summary: string | null; content: string | null; files_affected: string | null };
 
 export function maskLegacyEvents(db: Database.Database): number {
-  const key = "telemetry_events_masked_v1";
+  // Bump the version when the secret patterns widen, so every database re-runs the pass once.
+  const key = "telemetry_events_masked_v2";
   if (db.prepare("SELECT value FROM app_settings WHERE key = ?").pluck().get(key) === "1") return 0;
 
   const page = db.prepare("SELECT id,summary,content,files_affected FROM agent_events WHERE id > ? ORDER BY id LIMIT 500");

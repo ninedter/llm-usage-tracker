@@ -311,6 +311,17 @@ class RedactionBoundsTest(unittest.TestCase):
         self.assertIn("\\u", text)
         self.assertEqual(hook.redact_value(text), '{"city":"台灣"}')
 
+    def test_keyed_scalars_match_the_typescript_rule(self):
+        raw = {"api_key": 12345678, "apiKey": True, "enabled_token": False,
+               "max_tokens": 4096, "keyboard": 1, "password": None}
+        self.assertEqual(hook.redact_value(raw), {
+            "api_key": "[REDACTED]", "apiKey": "[REDACTED]", "enabled_token": "[REDACTED]",
+            "max_tokens": 4096, "keyboard": 1, "password": None,
+        })
+        self.assertEqual(hook.redact_value({"api_key": 12345678.0})["api_key"], "[REDACTED]")
+        self.assertEqual(hook.redact_value({"max_tokens": 4096.5})["max_tokens"], 4096.5)
+        self.assertEqual(hook.redact_value([12345678, True]), [12345678, True])
+
     def test_json_text_keeps_the_keyed_probe(self):
         self.assertEqual(hook.redact_value({"password": '["hunter2-synthetic"]'})["password"], "[REDACTED]")
 
