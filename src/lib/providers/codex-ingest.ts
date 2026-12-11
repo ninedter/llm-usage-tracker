@@ -47,6 +47,11 @@ interface Checkpoint {
   discovered?: { end: number; cutoverMs: number };
   archive?: { size: number; mtimeMs: number; prefixHash?: string };
   purged?: boolean;
+  // A purge or Clear all removed the session at this byte. Bytes below it are
+  // history; only live bytes appended after it bring the session back.
+  purgedAt?: number;
+  // Cumulative counts at the purge, so fallback totals cover only new work.
+  purgedTotals?: CodexTokenTotals | null;
   startOrdinal: number | null;
   decoder: CodexState | null;
   cumulative: CodexTokenTotals | null;
@@ -114,20 +119,28 @@ function plainLookup(fd: number, path: string, end: number, state: Checkpoint): 
   };
 }
 
-function ensureOwner(info: CodexSessionInfo) {
+function ensureOwner(info: CodexSessionInfo, startedAt = info.started_at) {
   const sessionId = sessionIdFor(info.thread_id);
   const agentId = agentIdFor(info.thread_id);
   const metadata = info.is_subagent ? JSON.stringify({ parent_thread_id: info.parent_thread_id, subagent: true }) : null;
   createSession({ id: sessionId, status: "active", project: maskSecrets(info.project), cwd: maskSecrets(info.cwd),
-    entrypoint: maskSecrets(info.entrypoint), started_at: info.started_at, ended_at: null, metadata }, "openai");
+    entrypoint: maskSecrets(info.entrypoint), started_at: startedAt, ended_at: null, metadata }, "openai");
   createAgent({ id: agentId, session_id: sessionId, parent_agent_id: null, type: "main",
     subagent_type: info.is_subagent ? "codex" : null, description: maskSecrets(info.description),
-    status: "working", current_tool: null, started_at: info.started_at, ended_at: null, metadata });
+    status: "working", current_tool: null, started_at: startedAt, ended_at: null, metadata });
   setAgentFields(agentId, { kind: info.kind });
   if (info.parent_thread_id) {
     setAgentLink(agentId, { link_parent_session_id: sessionIdFor(info.parent_thread_id),
       link_parent_agent_id: agentIdFor(info.parent_thread_id), launch_method: "native_subagent", link_quality: "exact" });
   }
+}
+
+function sinceBaseline(totals: CodexTokenTotals, base: CodexTokenTotals | null | undefined): CodexTokenTotals {
+  if (!base) return totals;
+  const since = (k: "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens") =>
+    Math.max(0, totals[k] - base[k]);
+  return { model: totals.model, input_tokens: since("input_tokens"), output_tokens: since("output_tokens"),
+    cache_read_tokens: since("cache_read_tokens"), cache_write_tokens: since("cache_write_tokens") };
 }
 
 function writeCumulative(sessionId: string, totals: CodexTokenTotals, now: number) {
@@ -176,6 +189,22 @@ function updateActivity(threadId: string, lastTs: number, live: boolean, tool: s
     .run(agentStatus, currentTool, end, LOCAL_MACHINE_ID, agentIdFor(threadId), agentStatus, currentTool, end);
 }
 
+function trackLegacyModel(record: unknown, state: Checkpoint) {
+  const context = record as { type?: string; payload?: { model?: unknown } };
+  if (context.type === "turn_context" && typeof context.payload?.model === "string" && context.payload.model) {
+    state.legacyModel = context.payload.model;
+  }
+}
+
+// A skipped purged record writes nothing, but its cumulative counts move the
+// baseline that totals published after the session returns are measured from.
+function skipPurged(record: unknown, state: Checkpoint, decoder: CodexState) {
+  if (decoder.exactMode) return;
+  trackLegacyModel(record, state);
+  const totals = readTokenTotals([record]);
+  if (totals) state.cumulative = state.purgedTotals = { ...totals, model: state.legacyModel };
+}
+
 // The decoder only needs positioned records and a source lookup. Keep the
 // accounting cutover independent of how a reader obtained those records.
 function persistTelemetry(record: unknown, ref: SourceRef, state: Checkpoint, decoder: CodexState,
@@ -195,10 +224,7 @@ function persistTelemetry(record: unknown, ref: SourceRef, state: Checkpoint, de
     changed = upsertModelCall(call);
   }
   if (!decoder.exactMode) {
-    const context = record as { type?: string; payload?: { model?: unknown } };
-    if (context.type === "turn_context" && typeof context.payload?.model === "string" && context.payload.model) {
-      state.legacyModel = context.payload.model;
-    }
+    trackLegacyModel(record, state);
     const totals = readTokenTotals([record]);
     if (totals) {
       totals.model = state.legacyModel;
@@ -253,14 +279,23 @@ interface BatchOptions {
   events?: AgentEvent[];
   singleBatch?: boolean;
   parseLines?: typeof readCodexLines;
+  // Reads the rollout's owner header, to recreate a purged session.
+  owner?: () => CodexSessionInfo | null;
 }
 
 function persistBatches(filePath: string, path: string, cursor: CodexIngestRow | null, state: Checkpoint,
   batches: Iterable<Buffer>, options: BatchOptions): IngestResult {
-  const { lookup, origin, now, live, events, singleBatch, parseLines = readCodexLines } = options;
+  const { lookup, origin, now, live, events, singleBatch, parseLines = readCodexLines, owner } = options;
   const watermark = cursor?.byte_offset ?? 0;
   let priorSession = cursor?.thread_id ? getSession(sessionIdFor(cursor.thread_id), LOCAL_MACHINE_ID) : null;
-  if (state.purged || (cursor?.thread_id && !priorSession)) return unchanged(cursor);
+  if (state.purged) return unchanged(cursor);
+  if (priorSession) delete state.purgedAt;
+  else if (cursor?.thread_id) {
+    // Archives are closed files, and a cursor without a decoder has no position to resume from.
+    if (state.archive || !state.decoder || !owner) return unchanged(cursor);
+    if (state.purgedAt === undefined) state.purgedTotals = state.cumulative;
+    state.purgedAt = Math.max(state.purgedAt ?? 0, watermark);
+  }
 
   if (state.decoder && !state.decoder.exactMode) state.decoder.exactMode = hasExact(state.decoder.ownerThreadId);
   let inserted = 0;
@@ -301,6 +336,17 @@ function persistBatches(filePath: string, path: string, cursor: CodexIngestRow |
       const restoredHistory = state.discovered && ref.offset < state.discovered.end &&
         readLastTimestamp([record]) < state.discovered.cutoverMs;
       const rowOrigin = ref.offset < state.cutoff || restoredHistory ? "backfill" : origin;
+      if (state.purgedAt !== undefined) {
+        // History and automatic backfill must not resurrect a purged session (ruling F14).
+        if (rowOrigin !== "live" || ref.offset < state.purgedAt) {
+          skipPurged(record, state, decoder);
+          continue;
+        }
+        const info = owner?.();
+        if (info?.thread_id !== threadId) throw new Error("Codex rollout owner changed");
+        ensureOwner(info, readLastTimestamp([record]) || now);
+        delete state.purgedAt;
+      }
       const result = persistTelemetry(record, ref, state, decoder, rowOrigin, now, lookup, account);
       if (result.changed) changedCalls = true;
       if (result.observedTotals) observedTotals = true;
@@ -328,7 +374,7 @@ function persistBatches(filePath: string, path: string, cursor: CodexIngestRow |
   }
   if (state.byteOffset === start) return unchanged(cursor);
   const threadId = state.decoder?.ownerThreadId ?? null;
-  if (threadId) {
+  if (threadId && state.purgedAt === undefined) {
     const sessionId = sessionIdFor(threadId);
     // A migrated legacy cursor may already include later cumulative counts.
     // Publish reconstructed fallback totals only after catching its watermark.
@@ -339,7 +385,7 @@ function persistBatches(filePath: string, path: string, cursor: CodexIngestRow |
     } else if (caughtUp && state.cumulative && (observedTotals || crossedWatermark)) {
       if (state.incomplete || state.legacyModel !== state.cumulative.model) {
         state.incomplete = true;
-        writeCumulative(sessionId, { ...state.cumulative, model: state.legacyModel }, now);
+        writeCumulative(sessionId, sinceBaseline({ ...state.cumulative, model: state.legacyModel }, state.purgedTotals), now);
       } else if (changedCalls || crossedWatermark) {
         deriveTokenUsage(sessionId, "openai");
       }
@@ -353,6 +399,18 @@ function persistBatches(filePath: string, path: string, cursor: CodexIngestRow |
   upsertCodexIngest({ file_path: filePath, byte_offset: byteOffset, thread_id: threadId ?? cursor?.thread_id ?? "",
     last_seen_at: now, status: state.archive || live ? "active" : "done", telemetry_state: JSON.stringify(state) });
   return { inserted, newByteOffset: byteOffset, threadId };
+}
+
+function readOwner(fd: number, path: string, end: number): CodexSessionInfo | null {
+  let offset = 0;
+  for (const bytes of completeBatches(fd, 0, end)) {
+    for (const { record } of readCodexLines(bytes, path, offset, 1)) {
+      const info = readSessionInfo([record]);
+      if (info) return info;
+    }
+    offset += bytes.length;
+  }
+  return null;
 }
 
 function rolloutPath(filePath: string, root: string) {
@@ -446,7 +504,7 @@ export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) =>
       const limit = opts?.singleBatch && start < state.cutoff ? Math.min(end, state.cutoff) : end;
       const res = persistBatches(filePath, path, cursor, state, completeBatches(fd, start, limit), {
         lookup: plainLookup(fd, path, end, state), origin, now, live: now - stat.mtimeMs < LIVE_WINDOW_MS,
-        events, singleBatch: opts?.singleBatch,
+        events, singleBatch: opts?.singleBatch, owner: () => readOwner(fd, path, end),
       });
       if (state.byteOffset > start && state.byteOffset < end) res.hasMore = true;
       return res;
