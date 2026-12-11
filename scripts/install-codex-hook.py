@@ -13,8 +13,10 @@ hook is replaced in place when its path changed.
 from __future__ import annotations
 
 import argparse
+import errno
 import json
 import os
+import stat
 import sys
 import tempfile
 from pathlib import Path
@@ -35,23 +37,21 @@ def hook_command() -> str:
 
 def install(hooks_path: Path, command: str) -> bool:
     """Insert or update the telemetry hook. True means the file changed."""
-    if hooks_path.exists():
-        raw = hooks_path.read_bytes()
+    raw = _read_existing(hooks_path)
+    if raw is None:
+        text = None
+    else:
         try:
             text = raw.decode("utf-8")
             json.loads(text)
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise ValueError("malformed hooks.json") from exc
-    else:
-        raw = None
-        text = None
     new_text = plan_edit(text, command)
     if new_text is None:
         return False
     if raw is not None:
         backup = hooks_path.with_name(hooks_path.name + ".bak-llm-tracker")
-        if not backup.exists():
-            backup.write_bytes(raw)
+        _write_backup_once(backup, raw)
     _atomic_write(hooks_path, new_text.encode("utf-8"))
     return True
 
@@ -355,6 +355,72 @@ def _last(items: list[tuple[str, int, int]], key: str) -> tuple[int, int] | None
     return found
 
 
+def _read_existing(path: Path) -> bytes | None:
+    """Read a regular hooks file. None when the path is absent.
+
+    Symlinks and other non-regular files are refused before they are opened,
+    so a fifo cannot block and a symlink is not followed. O_NOFOLLOW covers
+    a swap between the lstat and the open.
+    """
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("hooks.json must be a regular file")
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            raise ValueError("hooks.json must be a regular file") from exc
+        raise
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError("hooks.json must be a regular file")
+        chunks: list[bytes] = []
+        while True:
+            block = os.read(fd, 1024 * 1024)
+            if not block:
+                break
+            chunks.append(block)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _write_backup_once(backup: Path, raw: bytes) -> None:
+    """Create the backup once as a private regular file and fsync it.
+
+    Mode 0600 is requested directly so a permissive umask cannot broaden it.
+    O_EXCL | O_NOFOLLOW leaves an existing backup, including a symlink, as it is.
+    """
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW
+    try:
+        fd = os.open(backup, flags, 0o600)
+    except FileExistsError:
+        return
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return
+        raise
+    try:
+        view = memoryview(raw)
+        while view:
+            written = os.write(fd, view)
+            if written == 0:
+                raise OSError("short write while creating hooks backup")
+            view = view[written:]
+        os.fsync(fd)
+    except Exception:
+        try:
+            os.unlink(backup)
+        except OSError:
+            pass
+        raise
+    finally:
+        os.close(fd)
+
+
 def _atomic_write(path: Path, data: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, name = tempfile.mkstemp(dir=str(path.parent), prefix=f".{path.name}.", suffix=".tmp")
@@ -404,9 +470,9 @@ def main(argv: list[str] | None = None) -> int:
     command = hook_command()
     try:
         if args.dry_run:
-            text = None
-            if hooks_path.exists():
-                text = hooks_path.read_text(encoding="utf-8")
+            raw = _read_existing(hooks_path)
+            text = None if raw is None else raw.decode("utf-8")
+            if text is not None:
                 json.loads(text)
             new_text = plan_edit(text, command)
             print(_describe(new_text is not None, command, dry_run=True))

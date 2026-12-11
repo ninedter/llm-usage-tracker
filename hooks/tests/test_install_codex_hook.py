@@ -11,6 +11,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -221,6 +222,60 @@ class InstallCodexHookTest(unittest.TestCase):
         self.assertFalse(install_mod.install(self.hooks, COMMAND))
         self.assertEqual(backup.read_bytes(), original)
         self.assertNotEqual(self.hooks.read_bytes(), original)
+
+    def test_backup_mode_is_0600_under_permissive_umask(self):
+        """The backup is created mode 0600 even when umask would allow 0644."""
+        original = PRETTY.encode("utf-8")
+        self.hooks.write_bytes(original)
+        os.chmod(self.hooks, 0o600)
+        backup = self.home / "hooks.json.bak-llm-tracker"
+        preexisting = b"already backed up\n"
+        backup.write_bytes(preexisting)
+        os.chmod(backup, 0o640)
+        previous = os.umask(0o022)
+        try:
+            self.assertTrue(install_mod.install(self.hooks, COMMAND))
+            self.assertEqual(backup.read_bytes(), preexisting)
+            self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o640)
+            backup.unlink()
+            self.hooks.write_bytes(original)
+            os.chmod(self.hooks, 0o600)
+            self.assertTrue(install_mod.install(self.hooks, COMMAND))
+        finally:
+            os.umask(previous)
+        self.assertTrue(backup.is_file())
+        self.assertFalse(backup.is_symlink())
+        self.assertEqual(stat.S_IMODE(backup.stat().st_mode), 0o600)
+        self.assertEqual(backup.read_bytes(), original)
+
+    def test_symlink_target_is_refused_and_left_untouched(self):
+        target = self.home / "real hooks.json"
+        original = PRETTY.encode("utf-8")
+        target.write_bytes(original)
+        self.hooks.symlink_to(target.name)
+        proc = run_cli(self.home)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertTrue(self.hooks.is_symlink())
+        self.assertEqual(os.readlink(self.hooks), target.name)
+        self.assertEqual(target.read_bytes(), original)
+        self.assertFalse((self.home / "hooks.json.bak-llm-tracker").exists())
+        dry = run_cli(self.home, "--dry-run")
+        self.assertEqual(dry.returncode, 2)
+        self.assertTrue(self.hooks.is_symlink())
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_non_regular_hooks_file_is_refused_and_left_untouched(self):
+        self.hooks.mkdir()
+        marker = self.hooks / "keep.txt"
+        marker.write_text("leave me", encoding="utf-8")
+        proc = run_cli(self.home)
+        self.assertEqual(proc.returncode, 2)
+        self.assertNotIn("Traceback", proc.stderr)
+        self.assertTrue(self.hooks.is_dir())
+        self.assertFalse(self.hooks.is_symlink())
+        self.assertEqual(marker.read_text(encoding="utf-8"), "leave me")
+        self.assertFalse((self.home / "hooks.json.bak-llm-tracker").exists())
 
     def test_dry_run_prints_and_writes_nothing(self):
         self.hooks.write_text(PRETTY, encoding="utf-8")
