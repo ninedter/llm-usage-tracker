@@ -6,8 +6,10 @@ import http.client
 import json
 import os
 import re
+import socket
 import sys
 import threading
+import time
 
 
 PORT_FILE = os.path.expanduser(
@@ -135,6 +137,7 @@ def build_body(d):
     event_type = ""
     summary = ""
     content = ""
+    launch = None
 
     if hook_type == "PreToolUse":
         event_type = "tool_call"
@@ -191,6 +194,20 @@ def build_body(d):
                 "permission_mode": d.get("permission_mode", ""),
             }
         )
+        # Only a new session id (startup, clear) or a new process (resume) is one capture.
+        if d.get("source") in ("startup", "resume", "clear"):
+            try:
+                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+                import launch_info
+                launch = launch_info.collect_launch(
+                    os.environ,
+                    now_ms=int(time.time() * 1000),
+                    cwd=cwd or None,
+                    host=socket.gethostname(),
+                )
+            except Exception:
+                # A failed capture must still deliver the session_start event.
+                launch = None
 
     elif hook_type == "SessionEnd":
         event_type = "session_end"
@@ -241,6 +258,8 @@ def build_body(d):
         "tool_outcome": tool_outcome,
     }
     body.update((k, v) for k, v in extras.items() if v is not None)
+    if launch is not None:
+        body["launch"] = launch
     return body
 
 
