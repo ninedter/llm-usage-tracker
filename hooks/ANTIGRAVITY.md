@@ -117,6 +117,26 @@ minutes, and an in-flight call only until its `expiresAt`. With an older hook
 that writes only `invocations.json`, it falls back to the completed calls there,
 without session attribution.
 
+### Conversation launches
+
+On the first pre event for a conversation, the hook captures launch information
+before taking the state lock or timing the call. It publishes
+`$ANTIGRAVITY_USAGE_DIR/launches.json` atomically with mode `0644`. Each key
+in `sessions` matches the opaque `session` value in `live.json`.
+
+```json
+{"version":1,"sessions":{"1111111111111111":{"host":"fixture-host","started_at":1800000000000}}}
+```
+
+`started_at` is the capture time in Unix milliseconds. An observation can
+include the hostname, Claude session ID, Claude PID, nearest ancestor Claude
+PID, owned Herdr terminal and parent terminal, and Claude entrypoint. The
+collector reads only `CLAUDE_CODE_SESSION_ID`, `CLAUDE_PID`, `HC_TERMINAL_ID`
+and `CLAUDE_CODE_ENTRYPOINT` from the environment for these fields. It omits
+the working directory. The hook keeps the first observation for each of the
+256 most recent conversations. Either hook event retries a failed publication
+after saving its call records.
+
 ## What `durationMs` measures
 
 `durationMs` is wall-clock time from the end of the PreInvocation hook (the
@@ -162,7 +182,7 @@ event is dropped rather than stalling the agent.
   termination) with exit code 0. That holds for malformed or oversized
   (>16 MiB) input, unwritable directories, and any other failure. Set
   `ANTIGRAVITY_HOOK_DEBUG=1` to see the failing exception's type on stderr.
-- **What is read:** only `conversationId`, `invocationNum`,
+- **Hook payload fields:** only `conversationId`, `invocationNum`,
   `initialNumSteps` and `modelName`.
 - **What is never stored:** `lastUserInput`, `transcriptPath`,
   `workspacePaths` and `artifactDirectoryPath`.

@@ -37,6 +37,8 @@ FIXTURE = json.loads((Path(__file__).parent / "fixtures" / "antigravity-invocati
 _spec = importlib.util.spec_from_file_location("antigravity_invocation", SCRIPT)
 hook = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(hook)
+with mock.patch.object(sys, "path", [str(HOOKS), *sys.path]):
+    import launch_info
 
 T0 = 1_800_000_000 * 10**9  # fixed wall clock for in-process tests (2027-01-15)
 SEC = 10**9
@@ -60,6 +62,9 @@ def payload(base=None, **overrides):
 
 class HookTestCase(unittest.TestCase):
     def setUp(self):
+        commands = mock.patch.object(launch_info, "run_cmd", return_value=None)
+        commands.start()
+        self.addCleanup(commands.stop)
         self._tmp = tempfile.TemporaryDirectory(prefix="ag hook ")
         self.root = Path(self._tmp.name)
         self.home = self.root / "home dir"
@@ -74,7 +79,7 @@ class HookTestCase(unittest.TestCase):
     # in-process, injected clock
     def feed(self, event, doc, now_ns, env=None):
         raw = doc if isinstance(doc, bytes) else json.dumps(doc).encode()
-        with mock.patch.dict(os.environ, env or self.env):
+        with mock.patch.dict(os.environ, env or self.env, clear=True):
             hook.handle(event, raw, now_ns)
 
     # real subprocess, exactly as Antigravity would spawn it
@@ -137,7 +142,9 @@ class EndToEnd(HookTestCase):
         self.assertEqual(stat.S_IMODE(export_path.stat().st_mode), 0o644)
         self.assertEqual(stat.S_IMODE(self.state_dir.stat().st_mode), 0o700)
         self.assertEqual(stat.S_IMODE((self.state_dir / "state.json").stat().st_mode), 0o600)
-        self.assertEqual(sorted(p.name for p in self.usage_dir.iterdir()), ["calls", "invocations.json", "live.json"])
+        self.assertEqual(sorted(p.name for p in self.usage_dir.iterdir()),
+                         ["calls", "invocations.json", "launches.json", "live.json"])
+        self.assertEqual(stat.S_IMODE((self.usage_dir / "launches.json").stat().st_mode), 0o644)
         self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["state.json", "state.lock"])
         self.assert_no_private_data(self.state_dir, self.usage_dir)
 
@@ -288,6 +295,111 @@ class EndToEnd(HookTestCase):
         self.assertEqual(len(self.export()["calls"]), 1)
 
 
+class LaunchInfo(HookTestCase):
+    def sessions(self):
+        doc = json.loads((self.usage_dir / "launches.json").read_bytes())
+        self.assertEqual(set(doc), {"version", "sessions"})
+        self.assertEqual(doc["version"], 1)
+        return doc["sessions"]
+
+    def test_first_pre_of_a_conversation_records_launch_keyed_like_live_json(self):
+        env = {**self.env, "CLAUDE_CODE_SESSION_ID": "orch-1", "HC_TERMINAL_ID": "t7",
+               "CLAUDE_CODE_MESSAGING_TOKEN": "SEKRET-VALUE"}
+        with mock.patch("socket.gethostname", return_value="fixture-host"), \
+                mock.patch.object(hook.time, "time_ns", return_value=T0):
+            self.feed("pre", FIXTURE, T0, env=env)
+        live = json.loads((self.usage_dir / "live.json").read_bytes())
+        self.assertEqual(self.sessions(), {live["active"][0]["session"]: {
+            "claude_code_session_id": "orch-1", "host": "fixture-host", "started_at": T0 // 10**6}})
+        self.assertEqual(stat.S_IMODE((self.usage_dir / "launches.json").stat().st_mode), 0o644)
+        self.assert_no_private_data(self.usage_dir, self.state_dir)
+        for directory in (self.usage_dir, self.state_dir):
+            for path in directory.rglob("*"):
+                if path.is_file():
+                    self.assertNotIn(b"SEKRET", path.read_bytes())
+
+    def test_second_pre_and_every_post_collect_nothing(self):
+        first = {"started_at": T0 // 10**6}
+        with mock.patch.object(launch_info, "collect_launch", return_value=first) as collect:
+            self.feed("post", FIXTURE, T0)
+            collect.assert_not_called()
+            self.feed("pre", FIXTURE, T0 + SEC)
+            self.feed("post", FIXTURE, T0 + 2 * SEC)
+            self.feed("pre", payload(invocationNum=9), T0 + 3 * SEC)
+            collect.assert_called_once()
+        self.assertEqual(list(self.sessions().values()), [first])
+
+    @unittest.skipIf(hook.fcntl is None, "POSIX flock only")
+    def test_collection_runs_outside_the_lock_and_before_the_pre_stamp(self):
+        timestamps = []
+
+        def collect(*args, **kwargs):
+            with (self.state_dir / "state.lock").open("a+b") as probe:
+                hook.fcntl.flock(probe, hook.fcntl.LOCK_EX | hook.fcntl.LOCK_NB)
+                timestamps.append(time.time_ns())
+            return {"started_at": kwargs["now_ms"]}
+
+        with mock.patch.object(launch_info, "collect_launch", side_effect=collect):
+            self.feed("pre", FIXTURE, None)
+        self.assertEqual(len(timestamps), 1)
+        self.assertGreater(next(iter(self.state()["pending"].values()))["t"], timestamps[0])
+
+    def test_launches_are_capped_and_survive_state_reload(self):
+        for i in range(300):
+            with mock.patch.object(hook.time, "time_ns", return_value=T0 + i * SEC):
+                self.feed("pre", payload(conversationId=f"fixture-{i}"), T0 + i * SEC)
+        state = self.state()
+        expected = {hook.session_id(state["salt"], f"fixture-{i}") for i in range(44, 300)}
+        self.assertEqual(set(state["launches"]), expected)
+        self.assertEqual(self.sessions(), state["launches"])
+        self.assertIs(state["launches_dirty"], False)
+        (self.usage_dir / "launches.json").rename(self.root / "previous.json")
+        self.feed("post", payload(conversationId="fixture-299"), T0 + 300 * SEC)
+        self.assertEqual(self.sessions(), state["launches"])
+
+    def test_a_failed_publication_heals_on_the_next_event(self):
+        write = hook.atomic_write
+
+        def fail_launches(path, doc, mode):
+            if Path(path).name == "launches.json":
+                raise OSError("synthetic write failure")
+            write(path, doc, mode)
+
+        with mock.patch.object(hook, "atomic_write", side_effect=fail_launches):
+            self.feed("pre", FIXTURE, T0)
+        live = json.loads((self.usage_dir / "live.json").read_bytes())
+        session = live["active"][0]["session"]
+        self.assertEqual(next(iter(self.state()["pending"].values()))["q"], session)
+        self.assertIs(self.state()["launches_dirty"], True)
+        self.assertFalse((self.usage_dir / "launches.json").exists())
+        self.feed("post", FIXTURE, T0 + SEC)
+        self.assertEqual(self.durations(), [1000])
+        self.assertEqual(list(self.sessions()), [session])
+        self.assertIs(self.state()["launches_dirty"], False)
+        (self.usage_dir / "launches.json").rename(self.root / "previous.json")
+        with mock.patch.object(hook, "atomic_write", side_effect=fail_launches):
+            self.feed("post", FIXTURE, T0 + 2 * SEC)
+        self.assertIs(self.state()["launches_dirty"], True)
+        self.feed("pre", FIXTURE, T0 + 3 * SEC)
+        self.assertEqual(list(self.sessions()), [session])
+        self.assertIs(self.state()["launches_dirty"], False)
+
+    def test_subprocess_under_dash_I_dash_S_is_neutral_and_publishes(self):
+        self.run_hook("pre", env={**self.env, "CLAUDE_CODE_SESSION_ID": "orch-1"})
+        entry, = self.sessions().values()
+        self.assertEqual(entry["claude_code_session_id"], "orch-1")
+        self.assertNotIn("cwd", entry)
+
+    def test_launch_capture_failure_does_not_lose_the_call(self):
+        with mock.patch.object(launch_info, "collect_launch", side_effect=OSError) as collect:
+            self.feed("pre", FIXTURE, T0)
+            collect.assert_called_once()
+        self.assertEqual(len(self.state()["pending"]), 1)
+        self.assertFalse((self.usage_dir / "launches.json").exists())
+        self.feed("post", FIXTURE, T0 + SEC)
+        self.assertEqual(self.durations(), [1000])
+
+
 class Matching(HookTestCase):
     def test_burst_survives_ring(self):
         T = T0 // 1_000_000
@@ -423,8 +535,10 @@ class Matching(HookTestCase):
                 raise PermissionError("synthetic read failure")
             return real_open(name, *args, **kwargs)
 
-        with mock.patch("builtins.open", side_effect=denied), self.assertRaises(PermissionError):
-            self.feed("pre", FIXTURE, T0)
+        with mock.patch("builtins.open", side_effect=denied), mock.patch.object(launch_info, "collect_launch") as collect:
+            with self.assertRaises(PermissionError):
+                self.feed("pre", FIXTURE, T0)
+            collect.assert_not_called()
         self.assertFalse(self.usage_dir.exists())
         self.assertEqual(path.read_bytes(), original)
         self.assertEqual(sorted(p.name for p in self.state_dir.iterdir()), ["state.json", "state.lock"])
@@ -607,6 +721,13 @@ class Matching(HookTestCase):
         self.feed("pre", FIXTURE, T0)
         self.feed("post", FIXTURE, T0 + SEC)
         self.assertEqual(self.durations(), [1000])
+        state = self.state()
+        self.assertEqual(len(state["launches"]), 1)
+        state["salt"] = "invalid"
+        (self.state_dir / "state.json").write_text(json.dumps(state))
+        self.feed("post", FIXTURE, T0 + 2 * SEC)
+        self.assertEqual(self.state()["launches"], {})
+        self.assertEqual(json.loads((self.usage_dir / "launches.json").read_bytes())["sessions"], {})
 
     def test_state_entries_are_validated(self):
         self.state_dir.mkdir(mode=0o700)
@@ -616,6 +737,8 @@ class Matching(HookTestCase):
             "version": 1, "salt": salt,
             "pending": {good: {"t": T0, "s": 10, "m": "/Users/me"}, "NOTHEX": {"t": T0}, "0" * 32: {"t": -1}},
             "done": {"1" * 32: {"t": True}},
+            "launches": {"2" * 16: {"started_at": T0 // 10**6}, "bad": {}, "3" * 16: [],
+                         "4" * 16: {"started_at": T0 // 10**6, "cwd": "/fixture"}},
             "calls": [{"c": T0, "d": 5, "m": "m"}, {"c": "x", "d": 1}, {"c": T0, "d": -3}, "junk"],
         }))
         post = payload()
@@ -624,6 +747,7 @@ class Matching(HookTestCase):
         state = self.state()
         self.assertEqual(state["pending"], {})
         self.assertEqual(list(state["done"]), [good])
+        self.assertEqual(state["launches"], {"2" * 16: {"started_at": T0 // 10**6}})
         self.assertEqual(self.export()["calls"], [
             {"model": None, "completedAt": "2027-01-15T08:00:01.000Z", "durationMs": 1000},
             {"model": "m", "completedAt": "2027-01-15T08:00:00.000Z", "durationMs": 5},

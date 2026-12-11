@@ -85,6 +85,7 @@ MAX_STDIN_BYTES = 16 * 1024 * 1024  # lastUserInput can be large; never parse mo
 MAX_STATE_BYTES = 4 * 1024 * 1024
 MAX_CALLS = 100
 MAX_PENDING = 256
+MAX_LAUNCHES = 256
 MAX_DONE = 1024
 PENDING_TTL_NS = 3600 * 10**9  # a PostInvocation later than this stays unmatched
 DONE_TTL_NS = 24 * 3600 * 10**9  # how long completed pairs suppress replays
@@ -102,6 +103,7 @@ LOCK_FILE = "state.lock"
 TRANSITION_FILE = "transition.json"
 EXPORT_FILE = "invocations.json"
 LIVE_FILE = "live.json"
+LAUNCH_FILE = "launches.json"
 ACTIVE_TTL_NS = 15 * 60 * 10**9  # an unmatched pre counts as in flight for at most this long
 RECENT_NS = 10 * 60 * 10**9  # completed calls kept in live.json
 CLOCK_SKEW_NS = 60 * 10**9
@@ -268,7 +270,8 @@ def atomic_write(path: str, doc: dict, mode: int) -> None:
 # --- state -----------------------------------------------------------------
 
 def fresh_state() -> dict:
-    return {"version": VERSION, "salt": secrets.token_hex(32), "pending": {}, "done": {}, "calls": []}
+    return {"version": VERSION, "salt": secrets.token_hex(32), "pending": {}, "done": {}, "calls": [],
+            "launches": {}, "launches_dirty": False}
 
 
 def optional_count(value: object) -> int | None:
@@ -283,6 +286,48 @@ def read_json(path: str) -> dict:
     return json.loads(data)
 
 
+def valid_salt(raw) -> bool:
+    return isinstance(raw, dict) and isinstance(raw.get("salt"), str) and bool(SALT_RE.fullmatch(raw["salt"]))
+
+
+def valid_launch(entry) -> bool:
+    if not isinstance(entry, dict) or not is_count(entry.get("started_at"), 2**53 - 1):
+        return False
+    for key, value in entry.items():
+        if key in ("claude_pid", "claude_ancestor_pid"):
+            if not is_count(value):
+                return False
+        elif key != "started_at" and (key not in ("claude_code_session_id", "hc_terminal_id",
+                                                  "hc_parent_terminal", "entrypoint", "host")
+                                      or not isinstance(value, str)):
+            return False
+    return True
+
+
+def collect_new_launch(path: str, conversation: str) -> dict | None:
+    """Read the atomic snapshot without the lock. Only the locked check commits a capture."""
+    try:
+        raw = read_json(path)
+    except (FileNotFoundError, UnicodeDecodeError, ValueError):
+        raw = None  # the locked reader will initialize state
+    except OSError:
+        return None  # skip capture; the locked reader handles an unreadable checkpoint
+    if valid_salt(raw):
+        entries = raw.get("launches")
+        if isinstance(entries, dict) and valid_launch(entries.get(session_id(raw["salt"], conversation))):
+            return None
+    try:
+        import socket
+        directory = os.path.dirname(os.path.abspath(__file__))
+        if sys.path[:1] != [directory]:  # isolated Python excludes the script directory
+            sys.path.insert(0, directory)
+        from launch_info import collect_launch
+        return collect_launch(os.environ, now_ms=time.time_ns() // 10**6, cwd=None,
+                              host=socket.gethostname(), include_cwd=False)
+    except Exception:
+        return None
+
+
 def read_or_initialize_state(path: str) -> dict:
     """Caller holds state.lock. Only replace missing state or a readable, lost salt."""
     try:
@@ -291,7 +336,7 @@ def read_or_initialize_state(path: str) -> dict:
         raw = None
     except (UnicodeDecodeError, ValueError):
         raw = None
-    if isinstance(raw, dict) and isinstance(raw.get("salt"), str) and SALT_RE.fullmatch(raw["salt"]):
+    if valid_salt(raw):
         return raw
     state = fresh_state()
     if isinstance(raw, dict):
@@ -301,7 +346,15 @@ def read_or_initialize_state(path: str) -> dict:
 
 
 def normalized_state(raw: dict) -> dict:
-    state = {"version": VERSION, "salt": raw["salt"], "pending": {}, "done": {}, "calls": []}
+    state = {"version": VERSION, "salt": raw["salt"], "pending": {}, "done": {}, "calls": [],
+             "launches": {}, "launches_dirty": raw.get("launches_dirty") is True}
+    launches = raw.get("launches")
+    if isinstance(launches, dict):
+        state["launches"] = {key: entry for key, entry in launches.items()
+                             if isinstance(key, str) and HEX16_RE.fullmatch(key) and valid_launch(entry)}
+        cap_launches(state["launches"])
+        if len(state["launches"]) != len(launches):
+            state["launches_dirty"] = True
     if raw.get("hookSeeded") is True:
         state["hookSeeded"] = True
     calls = raw.get("calls")
@@ -325,6 +378,13 @@ def normalized_state(raw: dict) -> dict:
                         kept["q"] = entry["q"]
                 state[name][key] = kept
     return state
+
+
+def cap_launches(launches: dict) -> None:
+    excess = len(launches) - MAX_LAUNCHES
+    if excess > 0:
+        for key in sorted(launches, key=lambda k: launches[k]["started_at"])[:excess]:
+            del launches[key]
 
 
 def pair_key(salt: str, conversation: str, invocation: int) -> str:
@@ -528,8 +588,10 @@ def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
     if state_exposed(state_dir, usage_dir) or state_exposed(usage_dir, state_dir):
         raise ValueError("state and usage directories must be separate")
     make_directory(state_dir, 0o700)
+    state_path = os.path.join(state_dir, STATE_FILE)
+    launch_path = os.path.join(usage_dir, LAUNCH_FILE)
+    launch = collect_new_launch(state_path, fields[0]) if event == "pre" else None
     with locked(os.path.join(state_dir, LOCK_FILE)):
-        state_path = os.path.join(state_dir, STATE_FILE)
         state = normalized_state(read_or_initialize_state(state_path))
         transition_path = os.path.join(state_dir, TRANSITION_FILE)
         try:
@@ -538,10 +600,19 @@ def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
             prepared = None
         if prepared is not None:
             finish_transition(state_dir, usage_dir, prepared)
-            state = prepared["state"]
+            state = normalized_state(prepared["state"])  # also accepts a pre-upgrade transition
+
+        if launch is not None:
+            session = session_id(state["salt"], fields[0])
+            if session not in state["launches"]:
+                state["launches"][session] = launch
+                cap_launches(state["launches"])
+                state["launches_dirty"] = True
 
         # Migrate before apply_event prunes old entries or evicts a ring member.
         if not state.get("hookSeeded"):
+            if os.path.exists(launch_path):
+                state["launches_dirty"] = True  # replace any snapshot under a lost salt
             for key, entry in state["pending"].items():
                 if entry.get("q"):
                     publish_record(usage_dir, pending_record(state["salt"], key, entry, origin="backfill"))
@@ -550,6 +621,8 @@ def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
                     publish_record(usage_dir, completed_record(state["salt"], call, origin="backfill"))
             state["hookSeeded"] = True
 
+        if state["launches"] and not state["launches_dirty"] and not os.path.exists(launch_path):
+            state["launches_dirty"] = True
         if now_ns is None:
             now_ns = time.time_ns()
         record = apply_event(state, event, fields, now_ns)
@@ -560,6 +633,15 @@ def handle(event: str, raw: bytes, now_ns: int | None = None) -> None:
         else:
             atomic_write(state_path, state, 0o600)
             publish_snapshots(usage_dir, state, now_ns, event, False)
+
+        # Save the dirty flag with the call first. Either event can retry this export.
+        try:
+            if state["launches_dirty"]:
+                atomic_write(launch_path, {"version": VERSION, "sessions": state["launches"]}, 0o644)
+                state["launches_dirty"] = False
+                atomic_write(state_path, state, 0o600)
+        except Exception:
+            pass
 
 
 def main(argv: list | None = None) -> int:
