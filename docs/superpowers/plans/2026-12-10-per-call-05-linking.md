@@ -572,7 +572,10 @@ Recorded 2026-12-11 on this Mac from a Claude Code Bash tool inside a Herdr term
 - Notes for Tasks 13-14: from a Bash tool, `codex exec "<prompt>"` with a prompt argument still waits on stdin ("Reading additional input from stdin...") and never finishes, so give it `< /dev/null`. In a Codex TUI driven through Herdr, `hc send` delivers text as a chat message wrapped in an `<hc from=…>` tag, so type slash commands such as `/hooks` with `hc keys` (one key per character, then `enter`).
 
 ## Deployment log (Task 14 fills this in)
-- Owner go-ahead (date, machines): _none yet_
+- Owner go-ahead (date, machines): 2026-12-11, hub + Auriga + MacBook
+- 2026-12-12 MacBook (`henrymacbook-pro`): installed yes, trusted yes, local read-back yes (`exec_child` / `exact`), hub read-back yes (same link columns).
+- 2026-12-12 Hub (`henrys-mac-mini`): installed yes, trusted yes, local read-back yes (no Claude ancestor, so `launch_method`, `link_quality` and both parent columns stay null, as the linker writes links only for a found parent), hub read-back n/a (the hub is the local tracker).
+- 2026-12-12 Auriga (`auriga-macmini`): installed yes, trusted yes, local read-back yes (all four link columns null, as on the hub; `codex` is not on PATH, so the app-server-daemon release binary ran), hub read-back yes (row present with the same null link columns).
 
 ## Self-review
 1. **Spec/contract coverage.** Hook allowlist + hostname + cwd on SessionStart (T2, T3); `claude_ancestor_pid` (T2); `hc get` once, 200 ms, skipped when unset/missing (T2); token-never-leaves test (T2, T3, T4, T5, T9, T11); events route → `recordLaunch` (T5); `POST /api/monitor/launch`, `recordLaunch`, `runLinker` on its own 60 s timer (T4-T8); env, pid chain, Herdr two-sided and one-sided, placement, grok/agy fallback, upgrade-only transitions (T1, T6, T7); Codex hook + installer + docs (T9, T10); Antigravity launch info keyed by the HMAC id (T11, T12); Grok as `xai`/`grok:<id>` through adoption of the hook copy's launch (T6); real hook and three-machine acceptance (T13, T14). Native links (`agent_tool`, Codex and Antigravity `native_subagent`) belong to plans 2, 3 and 4b and are only protected here (T6, T7).
