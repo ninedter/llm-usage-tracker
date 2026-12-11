@@ -102,7 +102,7 @@ describe("Grok ingestion", () => {
   });
 
   it.each([20, 40])("ingests a session once, resumes, and backfills previews for old activity (%i days)", async days => {
-    const { dir, events } = fixture(poll - days * day);
+    const { dir, events, tool } = fixture(poll - days * day);
     vi.setSystemTime(poll);
     const { listSessionCalls } = await import("../store");
     const { getSession, getAgent } = await import("@/lib/db");
@@ -111,8 +111,11 @@ describe("Grok ingestion", () => {
     const beforeReplay = changes.get();
     expect(ingest.ingestGrokSession(dir, { now: poll })).toEqual({ calls: 0, steps: 0, turns: 0, done: true });
     expect(changes.get()).toBe(beforeReplay);
-    expect(listSessionCalls(ctx.sessionId)).toMatchObject([{ turn_id: "grok:g1:turn:0", latency_ms: 8200,
-      preview: days === 20 ? "Done. All set [REDACTED]" : null, input_tokens: 600, origin: "backfill", updated_at: poll }]);
+    const [call] = listSessionCalls(ctx.sessionId);
+    expect(call).toMatchObject({ turn_id: "grok:g1:turn:0", latency_ms: 8200,
+      preview: days === 20 ? "Done. All set [REDACTED]" : null, input_tokens: 600, origin: "backfill", updated_at: poll });
+    expect(JSON.parse(call.source_ref!)).toEqual({ path: "proj%2Fdemo/g1/updates.jsonl",
+      offset: Buffer.byteLength(tool), line: 3 });
     expect(step("t1")).toMatchObject({ call_id: "grok:g1:turn:0", input_preview: days === 20 ? '{"path":"/a"}' : null,
       result_preview: days === 20 ? "OK" : null, outcome: "ok", origin: "backfill" });
     const session = getSession(ctx.sessionId, "local")!;
@@ -195,6 +198,22 @@ describe("Grok ingestion", () => {
     expect(result.pending + result.sessions).toBe(400);
     expect(result.steps).toBe(1);
     expect(step("recent").session_id).toBe("grok:317");
+  });
+
+  it("ingests a symlinked sessions root and still skips symlinked children", () => {
+    vi.setSystemTime(poll);
+    const built = fixture();
+    const link = join(dataDir, "sessions-link");
+    symlinkSync(built.dir.root, link);
+    vi.stubEnv("GROK_SESSIONS_DIR", link);
+    const outside = join(dataDir, "outside");
+    mkdirSync(join(outside, "foreign"), { recursive: true });
+    writeFileSync(join(outside, "foreign", "events.jsonl"), completed(poll, "foreign"));
+    symlinkSync(outside, join(built.dir.root, "linked-project"));
+    expect(ingest.pollGrokSessions({ now: poll, budgetMs: Infinity }))
+      .toMatchObject({ sessions: 1, calls: 1, pending: 0 });
+    expect(step("t1").session_id).toBe("grok:g1");
+    expect(step("foreign")).toBeUndefined();
   });
 
   it("visits sessions beyond 5,000 directories and skips linked directories", () => {
@@ -416,17 +435,65 @@ describe("Grok ingestion", () => {
     expect(listSessionCalls(ctx.sessionId)[0]).toMatchObject({ latency_ms: 8200, preview: "Done. All set [REDACTED]" });
   });
 
-  it("limits range replay to one MiB and keeps only the latest 500 text-free API matches", async () => {
+  it("stores a masked preview and updates reference when the fresh span exceeds one MiB", async () => {
     vi.setSystemTime(poll);
     const { dir, updates, first, last } = fixture();
     const api = update(poll - day, "turn_completed", { usage: { ...counts, apiDurationMs: 1 } });
-    writeFileSync(updates, api.repeat(501) + first + line({ ignored: "x".repeat(1024 * 1024) }) + last);
+    const prefix = api.repeat(501);
+    writeFileSync(updates, prefix + first + line({ ignored: "x".repeat(1024 * 1024) }) + last);
     ingest.ingestGrokSession(dir, { now: poll });
     const { getFileIngest, listSessionCalls } = await import("../store");
     const state = getFileIngest("xai", "proj%2Fdemo/g1/updates.jsonl")!.state!;
     expect(JSON.parse(state).api).toHaveLength(500);
     expect(state).not.toContain("Done.");
-    expect(listSessionCalls(ctx.sessionId)[0]).toMatchObject({ latency_ms: 8200, preview: null });
+    expect(state).not.toMatch(/All set|sk-ant|REDACTED|XXXXX|YYYYY/);
+    const [call] = listSessionCalls(ctx.sessionId);
+    expect(call).toMatchObject({ latency_ms: 8200, preview: "Done. All set [REDACTED]" });
+    expect(JSON.parse(call.source_ref!)).toEqual({ path: "proj%2Fdemo/g1/updates.jsonl",
+      offset: Buffer.byteLength(prefix), line: 502 });
+  });
+
+  it("nulls a replayed preview after 40 days, keeps the updates reference, and stores no reply text", async () => {
+    vi.setSystemTime(poll);
+    const { dir, usage } = fixture(poll);
+    ingest.ingestGrokSession(dir, { now: poll });
+    const { getFileIngest, listSessionCalls } = await import("../store");
+    const call = () => listSessionCalls(ctx.sessionId)[0];
+    const ref = JSON.parse(call().source_ref!);
+    expect(call().preview).toBe("Done. All set [REDACTED]");
+    expect(ref.path).toBe("proj%2Fdemo/g1/updates.jsonl");
+
+    const later = poll + 40 * day;
+    vi.setSystemTime(later);
+    writeFileSync(usage, readFileSync(usage));
+    utimesSync(usage, new Date(later), new Date(later));
+    ingest.ingestGrokSession(dir, { now: later });
+
+    expect(call().preview).toBeNull();
+    expect(JSON.parse(call().source_ref!)).toEqual(ref);
+    const cursor = getFileIngest("xai", "proj%2Fdemo/g1/updates.jsonl")!.state!;
+    expect(cursor).not.toMatch(/Done|All set|sk-ant|XXXXX|YYYYY|REDACTED/);
+  });
+
+  it("does not downgrade an updates reference when usage.json is rewritten while the match is cached", async () => {
+    vi.setSystemTime(poll);
+    const { dir, updates, usage, first, last } = fixture();
+    writeFileSync(updates, first + line({ ignored: "x".repeat(1024 * 1024) }) + last);
+    ingest.ingestGrokSession(dir, { now: poll });
+    const { listSessionCalls } = await import("../store");
+    const before = listSessionCalls(ctx.sessionId)[0];
+    expect(before.preview).toBe("Done. All set [REDACTED]");
+    const ref = JSON.parse(before.source_ref!);
+    expect(ref.path).toBe("proj%2Fdemo/g1/updates.jsonl");
+
+    writeFileSync(usage, readFileSync(usage, "utf8").replace('"modelCalls":3', '"modelCalls":4'));
+    utimesSync(usage, new Date(poll + 1000), new Date(poll + 1000));
+    vi.setSystemTime(poll + 1000);
+    ingest.ingestGrokSession(dir, { now: poll + 1000 });
+    const after = listSessionCalls(ctx.sessionId)[0];
+    expect(after.request_count).toBe(4);
+    expect(after.preview).toBe(before.preview);
+    expect(JSON.parse(after.source_ref!)).toEqual(ref);
   });
 
   it.each(["missing", "shorter", "changed"])("omits a preview when its stored source range is %s", async kind => {

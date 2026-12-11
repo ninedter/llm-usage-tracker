@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { statSync } from "node:fs";
 import { sessionRoot } from "@/lib/monitor/grok-live";
 import { pollGrokSessions } from "./grok-ingest";
 import { recordGrokQuota } from "./grok-quota";
@@ -8,7 +8,7 @@ const DEFAULT_INTERVAL_MS = 4_000;
 const DEFAULT_QUOTA_MS = 60_000;
 
 function hasSessionRoot(): boolean {
-  return lstatSync(sessionRoot(), { throwIfNoEntry: false })?.isDirectory() ?? false;
+  return statSync(sessionRoot(), { throwIfNoEntry: false })?.isDirectory() ?? false;
 }
 
 export function startGrokTelemetryWatcher(opts?: { intervalMs?: number; quotaMs?: number }): () => void {

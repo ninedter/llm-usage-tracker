@@ -177,10 +177,15 @@ export function grokCallRows(
     const turnId = eventNumber === undefined ? null : `${ctx.sessionId}:turn:${eventNumber}`;
     const callId = turnId ?? `${ctx.sessionId}:turn:u${turn.number}`;
     const update = matches.get(turn);
-    const previous = update ? undefined : stored?.get(callId);
-    const reply = update?.reply;
+    const storedCall = stored?.get(callId);
+    // Latency stays with the matched update. Preview and source_ref still fall back to the stored call.
+    const previous = update ? undefined : storedCall;
+    const reply = update?.reply ?? null;
     const fresh = turn.endedAt >= opts.now - previewAgeMs;
-    const sourceRef = reply ? JSON.stringify({ path: updatesPath, offset: reply.offset, line: reply.line }) : usageRef;
+    const hasRange = reply !== null;
+    const sourceRef = hasRange
+      ? JSON.stringify({ path: updatesPath, offset: reply.offset, line: reply.line })
+      : storedCall?.source_ref !== undefined ? storedCall.source_ref : usageRef;
     const previousSource = previous?.latency_source;
     const latencySource = previousSource === "turn_api_duration" || previousSource === "api_request" || previousSource === "hook"
       ? previousSource : null;
@@ -193,8 +198,8 @@ export function grokCallRows(
       cache_write_tokens: turn.created, reasoning_tokens: turn.reasoning, usage_quality: "exact",
       cache_write_1h_tokens: null, stop_reason: null, skill: null, attribution_plugin: null,
       service_tier: null, speed: null, context_tokens: null, context_window: null,
-      preview: fresh ? (reply ? toPreview(reply.text).preview : previous?.preview ?? null) : null,
-      source_ref: previous?.source_ref === undefined ? sourceRef : previous.source_ref,
+      preview: !fresh ? null : reply?.text ? toPreview(reply.text).preview : storedCall?.preview ?? null,
+      source_ref: sourceRef,
       origin: opts.origin(turn.endedAt), updated_at: opts.now,
     };
   });
@@ -310,9 +315,9 @@ export function parseGrokUpdates(
         const usage = record(update.usage);
         const tokens = tokenCounts(usage);
         if (ts !== null && tokens && count(usage?.apiDurationMs)) {
-          const preview = fresh && reply ? toPreview(reply.text).preview : null;
+          const masked = fresh && reply ? toPreview(reply.text).preview : null;
           api.push({ at: ts, ...tokens, apiDurationMs: usage.apiDurationMs,
-            reply: reply && preview !== null ? { ...reply, text: preview } : null });
+            reply: reply ? { text: masked ?? "", bytes: reply.bytes, offset: reply.offset, line: reply.line } : null });
         }
         reply = null;
         break;

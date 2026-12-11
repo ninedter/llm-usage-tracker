@@ -102,6 +102,32 @@ describe("Grok per-turn calls", () => {
       expect(origin).toHaveBeenCalledWith(end);
     }
   });
+
+  it("keeps a stored preview and updates reference when a match has no recoverable text", () => {
+    const turns = readUsageTurns({ turns: [first] });
+    const storedRef = JSON.stringify(replyRef);
+    const stored = new Map([["grok:g1:turn:0", {
+      latency_ms: 100, latency_source: "hook" as const, preview: "kept", source_ref: storedRef,
+    }]]);
+    const [row] = grokCallRows(turns, grokCtx("g1"), [api], eventTurns, opts, stored);
+    expect(row).toMatchObject({ preview: "kept", source_ref: storedRef, latency_ms: 8200,
+      latency_source: "turn_api_duration" });
+    expect(row.source_ref).not.toBe(JSON.stringify(usageRef));
+  });
+
+  it("writes an updates reference from an age-gated range and nulls only the preview", () => {
+    const turns = readUsageTurns({ turns: [first] });
+    const later = end + 40 * day;
+    const aged = { text: "", bytes: 12, line: replyRef.line, offset: replyRef.offset };
+    const stored = new Map([["grok:g1:turn:0", {
+      latency_ms: 100, latency_source: "turn_api_duration" as const, preview: "kept",
+      source_ref: JSON.stringify(usageRef),
+    }]]);
+    const [row] = grokCallRows(turns, grokCtx("g1"), [{ ...api, reply: aged }], eventTurns,
+      { ...opts, now: later }, stored);
+    expect(row.preview).toBeNull();
+    expect(JSON.parse(row.source_ref!)).toEqual(replyRef);
+  });
 });
 
 const updateOpts = { path: "proj/g1/updates.jsonl", now };
@@ -278,13 +304,15 @@ describe("Grok update stream", () => {
     const later = end + 40 * day;
     vi.setSystemTime(later);
     const recent = seconds + 20 * day / 1000;
-    const text = toolStart("old", "not a name", "/old") + toolEnd("old", "old") + message("old") + turnEnd
+    const prefix = toolStart("old", "not a name", "/old") + toolEnd("old", "old");
+    const text = prefix + message("old") + turnEnd
       + toolStart("spans", "read_file", "/old") + updateLine("tool_call_update",
         { toolCallId: "spans", status: "completed", rawOutput: "recent" }, { timestamp: recent * 1000 });
     const r = parseGrokUpdates(text, start, EMPTY_UPDATE_STATE, ctx, { ...updateOpts, now: later });
     expect(r.steps[0]).toMatchObject({ step_id: "old", tool_name: "other", outcome: "ok", input_preview: null,
       input_bytes: 15, result_preview: null, result_bytes: 17, updated_at: later });
     expect(r.steps[1]).toMatchObject({ input_preview: null, result_preview: "recent", ended_at: recent * 1000 });
-    expect(r.api).toEqual([{ ...api, reply: null }]);
+    expect(r.api).toEqual([{ ...api, reply: { text: "", bytes: Buffer.byteLength("old"),
+      offset: Buffer.byteLength(prefix), line: 3 } }]);
   });
 });

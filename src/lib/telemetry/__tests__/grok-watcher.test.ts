@@ -1,4 +1,4 @@
-import { appendFileSync, mkdirSync, mkdtempSync, rmSync, utimesSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type Database from "better-sqlite3";
@@ -171,6 +171,17 @@ it("closes idle sessions after 5 minutes without writes", async () => {
   expect(getSession("grok:g1", "local")).toMatchObject({ status: "completed", updated_at: START + 304_000 });
   expect(getAgent("grok:g1", "local")?.status).toBe("completed");
   expect(closeSpy.mock.calls.length).toBe(1 + 304_000 / 4_000);
+});
+
+it("polls when the sessions root is a symlink to a directory", () => {
+  const real = join(root, "real-sessions");
+  mkdirSync(real, { recursive: true });
+  symlinkSync(real, sessionsDir);
+  const pollSpy = vi.spyOn(ingestMod, "pollGrokSessions");
+  createSessionDir("g1", START);
+  stopWatcher = watcherMod.startGrokTelemetryWatcher();
+  expect(pollSpy).toHaveBeenCalled();
+  expect(step("t1")).toMatchObject({ origin: "backfill" });
 });
 
 it("keeps timers running when quota or idle-close throws, skips non-directory roots, and uses custom intervals", () => {

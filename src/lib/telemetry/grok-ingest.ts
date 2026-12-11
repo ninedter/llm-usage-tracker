@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { lstatSync, opendirSync } from "node:fs";
+import { lstatSync, opendirSync, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { readBoundedSnapshot } from "@/lib/providers/antigravity-analytics";
 import { sessionRoot } from "@/lib/monitor/grok-live";
@@ -74,6 +74,7 @@ type Poll = { now: number; maxBytes?: number };
 type Position = { offset: number; line: number };
 type Reference = Position & { end: number };
 type ApiReference = Omit<GrokApiRow, "reply"> & { reply: Reference | null; digest: string | null };
+type RememberedReply = NonNullable<GrokApiRow["reply"]>;
 interface UpdateCursor {
   reply: (Position & { bytes: number }) | null;
   digest: string | null;
@@ -166,12 +167,15 @@ function readRange(path: string, ref: Reference, expected: string | null) {
   return null;
 }
 
-function apiForJoin(row: ApiReference, root: string, ctx: GrokCtx, opts: { path: string; now: number }): GrokApiRow {
+function apiForJoin(row: ApiReference, root: string, ctx: GrokCtx, opts: { path: string; now: number },
+  memory: WeakMap<ApiReference, RememberedReply>): GrokApiRow {
   const { reply, digest: expected, ...counts } = row;
   // grokCallRows accesses reply only after finding a unique time-and-counter match.
   return {
     ...counts,
     get reply() {
+      const remembered = memory.get(row);
+      if (remembered) return remembered;
       if (!reply) return null;
       const text = readRange(join(root, opts.path), reply, expected);
       return text ? parseGrokUpdates(text, reply, EMPTY_UPDATE_STATE, ctx, opts).api[0]?.reply ?? null : null;
@@ -180,7 +184,8 @@ function apiForJoin(row: ApiReference, root: string, ctx: GrokCtx, opts: { path:
 }
 
 function consumeUpdates(text: string, at: Position, saved: UpdateCursor, root: string,
-  ctx: GrokCtx, opts: { path: string; now: number }, onStep: (patch: StepPatch) => void) {
+  ctx: GrokCtx, opts: { path: string; now: number }, onStep: (patch: StepPatch) => void,
+  memory: WeakMap<ApiReference, RememberedReply>) {
   let state: GrokUpdateState = EMPTY_UPDATE_STATE;
   let hash = createHash("sha256");
   let valid = true;
@@ -207,7 +212,12 @@ function consumeUpdates(text: string, at: Position, saved: UpdateCursor, root: s
     for (const patch of parsed.steps) onStep(patch);
     for (const row of parsed.api) {
       const ref = before && { offset: before.offset, line: before.line, end: offset };
-      api.push({ ...row, reply: ref, digest: ref && valid ? hash.copy().digest("hex") : null });
+      const { reply: parsedReply, ...counts } = row;
+      const entry: ApiReference = { ...counts, reply: ref,
+        digest: ref && valid ? hash.copy().digest("hex") : null };
+      // The cursor keeps the range. This tick's join can still use the masked preview.
+      if (ref && valid && parsedReply) memory.set(entry, parsedReply);
+      api.push(entry);
       added = true;
     }
     if (before && !parsed.state.reply) {
@@ -235,7 +245,8 @@ function firstEventAt(text: string) {
 }
 
 function ingestUsage(dir: GrokSessionDir, ctx: GrokCtx, opts: Poll, eventState: GrokEventState,
-  refs: ApiReference[], refresh: boolean, changedSteps: Set<string>) {
+  refs: ApiReference[], refresh: boolean, changedSteps: Set<string>,
+  memory: WeakMap<ApiReference, RememberedReply>) {
   const usagePath = join(dir.project, dir.session, "usage.json");
   const usageFile = join(dir.root, usagePath);
   const stat = fileStat(usageFile);
@@ -256,7 +267,7 @@ function ingestUsage(dir: GrokSessionDir, ctx: GrokCtx, opts: Poll, eventState: 
       .all(ctx.sessionId) as { turn_id: string; ended_at: number }[];
     for (const row of closed) ends[row.turn_id.slice((ctx.sessionId + ":turn:").length)] = row.ended_at;
     const map = mapGrokTurns(turns, ends);
-    const api = refs.map(row => apiForJoin(row, dir.root, ctx, { path: join(dir.project, dir.session, "updates.jsonl"), now: opts.now }));
+    const api = refs.map(row => apiForJoin(row, dir.root, ctx, { path: join(dir.project, dir.session, "updates.jsonl"), now: opts.now }, memory));
     const stored = new Map(listSessionCalls(ctx.sessionId).filter(row => row.provider === "xai").map(row => [row.call_id, row]));
     const previousCalls = new Map(stored);
     const obsolete = new Set<string>();
@@ -312,6 +323,7 @@ function ingestSession(dir: GrokSessionDir, opts: Poll) {
   let mappingChanged = false;
   let newApi = false;
   const earlierApi: ApiReference[] = [];
+  const memory = new WeakMap<ApiReference, RememberedReply>();
   const merge = (patch: StepPatch, origin: RowOrigin) => {
     lastRowTime = Math.max(lastRowTime, patch.ended_at ?? 0, patch.started_at ?? 0);
     if (mergeGrokStep(patch, ctx, opts.now, origin)) changedSteps.add(patch.step_id);
@@ -337,13 +349,13 @@ function ingestSession(dir: GrokSessionDir, opts: Poll) {
   // same first-writer precedence whether they fit in one poll or take several.
   const updatePoll = events.backfilling ? { ...opts, maxBytes: 0 } : opts;
   const updates = tailLog(dir.root, updatePath, updatePoll, emptyUpdates, (text, at, origin, saved) => {
-    const parsed = consumeUpdates(text, at, saved, dir.root, ctx, updateOpts, patch => merge(patch, origin));
+    const parsed = consumeUpdates(text, at, saved, dir.root, ctx, updateOpts, patch => merge(patch, origin), memory);
     newApi ||= parsed.added;
     for (const row of parsed.earlier) earlierApi.push(row);
     return parsed.state;
   });
 
-  const usage = ingestUsage(dir, ctx, opts, events.state, earlierApi.concat(updates.state.api), newApi || mappingChanged, changedSteps);
+  const usage = ingestUsage(dir, ctx, opts, events.state, earlierApi.concat(updates.state.api), newApi || mappingChanged, changedSteps, memory);
   const summaryFile = join(folder, "summary.json");
   const skillsFile = join(folder, "announcement_state.json");
   const summary = readObject(summaryFile, 256 * 1024);
@@ -401,7 +413,7 @@ export function pollGrokSessions(opts: { now: number; budgetMs?: number; maxByte
   const deadline = performance.now() + (opts.budgetMs ?? 250);
   const root = sessionRoot();
   const totals = { sessions: 0, pending: 0, calls: 0, steps: 0, turns: 0 };
-  if (!lstatSync(root, { throwIfNoEntry: false })?.isDirectory()) return totals;
+  if (!statSync(root, { throwIfNoEntry: false })?.isDirectory()) return totals;
   const cursorFor = getDb().prepare(`SELECT file_size, mtime_ms, byte_offset FROM file_ingest
     WHERE provider = 'xai' AND file_path = ?`);
   const dirty: { dir: GrokSessionDir; newest: number }[] = [];
