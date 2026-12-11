@@ -18,7 +18,7 @@ The design principle: **one canonical database**. The Docker container is the al
 flowchart TB
     subgraph capture [Capture]
         CC["Claude Code<br/>7 hook events"] -->|"hook script<br/>(1 python3 process/event)"| API
-        CT["Claude Code transcripts<br/>~/.claude/projects"] -->|"token watcher<br/>(15s sweep, per-session recompute)"| API
+        CT["Claude Code transcripts<br/>~/.claude/projects"] -->|"per-call watcher<br/>(2s tail of active files, 60s discovery)"| API
         CX["Codex CLI<br/>~/.codex rollout logs"] -->|"built-in watcher<br/>(4s tail, 60s full scan)"| API
     end
 
@@ -43,7 +43,7 @@ flowchart TB
 - **Other machines are edges, not clients.** A second machine runs its own watchers and posts batches to `POST /api/ingest/v1` with its `machine_id`; it doesn't run its own UI or DB. The Monitor and Analytics pages then scope to All or to a single machine.
 - **The SQLite DB lives in a Docker named volume** (`llm-tracker-data`) — never a macOS bind mount (see [Troubleshooting](#troubleshooting) for the WAL/mmap story). Use `npm run db:export` for a host-side snapshot.
 
-**Database schema** (7 tables): `sessions`, `agents` (main agents + subagents, parent-linked), `agent_events` (every tool call/result/lifecycle event), `token_usage` (per-session per-model tokens + cost, both providers), `daily_usage` (rolled-up daily summaries that survive purges), `codex_ingest` (per-file cursors shared by the Codex and Claude-transcript watchers), `app_settings`.
+**Database schema** (18 tables). Monitor data: `sessions`, `agents` (main agents + subagents, parent-linked), `agent_events` (every tool call/result/lifecycle event), `token_usage` (per-session per-model tokens + cost), `daily_usage` (rolled-up daily summaries that survive purges), `app_settings`. Watcher cursors: `codex_ingest` (Codex) and `file_ingest` (Claude byte cursors). Per-call telemetry: `model_calls`, `tool_steps`, `turns`, `quota_samples`, `model_prices`, `launch_pending`. Multi-machine sync: `machine_sync`, `machine_snapshots`, `sync_counter`, `sync_deletions`.
 
 ## Quick start
 
@@ -106,14 +106,16 @@ What each event becomes: `PreToolUse` → a `tool_call` (or `subagent_start` whe
 
 ## Claude token usage (transcripts)
 
-Hook events don't carry token counts, so Claude's token analytics come from a second source: the transcripts Claude Code writes under `~/.claude/projects`. A built-in watcher (15 s sweep, cursors persisted in the DB) recomputes a session's per-model totals whenever its transcript bytes change — no hook setup involved:
+Hook events don't carry token counts, so Claude's token analytics come from a second source: the transcripts Claude Code writes under `~/.claude/projects` (in Docker, the read-only `CLAUDE_PROJECTS_DIR` mount from the local-watchers overlay). A built-in watcher (`src/lib/providers/claude-watcher.ts`, with `src/lib/telemetry/claude-ingest.ts` and `claude-calls.ts`) records every model call; no hook setup is involved:
 
-- **Session groups** — one session is `<uuid>.jsonl` plus everything under `<uuid>/subagents/**` (Task agents, workflow journals). Every line in those files carries the parent session id, so subagent usage rolls up into its session — and the ids match the ones the hooks report, so tokens attach to the sessions you already see in the monitor.
-- **Exact accounting** — streaming repeats a message's `usage` on every content-block line, so usage is deduped per `message.id` (last line wins); each recompute REPLACE-upserts absolute totals, making ingestion idempotent and self-healing by construction.
-- **History included** — first boot backfills the last 90 days (a few seconds for ~500 MB of transcripts; later boots only touch changed sessions). Sessions that predate the tracker get a synthetic completed `sessions` row so their usage still shows up in analytics.
+- **Byte cursors** — each transcript has a cursor in `file_ingest`, so a byte is read once and a restart resumes where it stopped.
+- **Live first, then history** — every 2 s the watcher tails the files that changed in the last 5 min, then spends what is left of a 16 MiB budget for that tick on older files. Discovery of new files runs every 60 s. A hook event that names its `transcript_path` makes that file active at once.
+- **Per-call records** — one `model_calls` row per `message.id` (streaming repeats a message's `usage` on every content-block line; the last line wins), plus `tool_steps`, `turns` and subagent links.
+- **Session groups** — one session is `<uuid>.jsonl` plus everything under `<uuid>/subagents/**` (Task agents, workflow journals), so subagent calls roll up into their session. The ids match the ones the hooks report, so calls attach to the sessions you already see in the monitor.
+- **Session totals come from the calls** — once a session's files are fully read, its `token_usage` rows (provider `anthropic`) are derived from its calls. Until then any totals it already had are kept.
+- **Resumed and forked sessions** — a `--resume`d or forked session copies earlier history into its new transcript. Copied rows that name another session in `requestSessionId` stay with the session that made the call, so that usage is not counted twice.
+- **History included** — everything still on disk is read, with no age cutoff. With auto-retention on, a purged session is not brought back when its transcript is read again. Sessions that predate the tracker get a synthetic completed `sessions` row so their usage still shows up in analytics.
 - **Cost stays $0** — Claude Code runs on a flat subscription, so a dollar figure would be fiction (same policy as Codex). Analytics rank and chart by token volume instead.
-
-One caveat: a `--resume`d session copies its inherited history into a new transcript, so that usage counts again under the new session — transcripts don't carry enough identity to dedupe across sessions.
 
 ## OpenAI / Codex tracking
 
@@ -479,9 +481,11 @@ llm-usage-tracker/
 │   │   ├── activity-merge.ts    # merge server history with live SSE events
 │   │   ├── exec-classify.ts     # Codex exec verb classification (explore vs modify)
 │   │   ├── credentials.ts       # AES-256-GCM storage
-│   │   └── providers/           # claude-client, openai-client, codex-watcher, codex-ingest,
-│   │                            # claude-watcher + claude-transcript (token ingestion),
-│   │                            # usage-cache (shared 30s TTL)
+│   │   ├── providers/           # claude-client, openai-client, codex-watcher, codex-ingest,
+│   │   │                        # claude-watcher (per-call ingestion loop),
+│   │   │                        # usage-cache (shared 30s TTL)
+│   │   └── telemetry/           # per-call ingestion: claude-ingest + claude-calls,
+│   │                            # codex-calls, grok-*, antigravity-*, linker, prices, full-text
 │   └── types/
 ├── docs/screenshots/            # README images
 ├── Dockerfile                   # multi-stage; standalone output; HEALTHCHECK /api/live
@@ -561,7 +565,14 @@ The machine filter limits all tabs to the selected host. Grok Build and Antigrav
 
 ## Recent updates
 
-**Codex totals now use exact response records when available. Native child-thread totals go down because inherited parent history is excluded. Older rollouts retain their cumulative totals.**
+### Per-call telemetry — what changes when you upgrade
+
+- **Codex totals now use exact response records when available. Native child-thread totals go down because inherited parent history is excluded. Older rollouts retain their cumulative totals.** A Codex thread that was started on an older CLI and resumed on a newer one counts only its exact records: the usage it recorded before the upgrade drops out of its total.
+- **Claude totals change once.** Resumed and forked sessions stop counting the history they copied from another session, so their totals go down. Claude history older than 90 days is now read too, so older periods gain usage. See [Claude token usage](#claude-token-usage-transcripts).
+- **The first start takes a while.** The Claude and Codex watchers read all history still on disk, serving live files first. For scale, the per-call plan measured about 2.5 GB of Claude transcripts on one Mac.
+- **Gemini 3.6 Flash and 3.8 Flash prices.** The seeded prices for `gemini-3.6-flash` and `gemini-3.8-flash` are the list prices through 2026-12-31. The list price doubles on 2027-01-01, and the seed does not change by itself: update both rows then with `PUT /api/settings/prices`.
+- **Full text needs the overlay.** Full reply text stays unavailable on a machine until `docker-compose.full-text.yml` is the overlay in use there. See [Call detail and machine-local full text](#call-detail-and-machine-local-full-text).
+- **Codex launch links** are not recorded through a tunnel or the edge shipper. See the known gap under [Parent links for child processes](#parent-links-for-child-processes).
 
 ### 0.3.0 — November 30, 2026
 
