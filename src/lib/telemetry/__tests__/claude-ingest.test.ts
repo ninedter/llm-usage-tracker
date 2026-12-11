@@ -19,7 +19,7 @@ const { getDb } = db;
 const store = await import("@/lib/telemetry/store");
 const { clearExpiredPreviews } = await import("@/lib/telemetry/retention");
 const { readOutboxPage } = await import("@/lib/sync/outbox");
-const { ingestClaudeFile, resolveClaudeAgent, sessionGroupFiles } = await import("@/lib/telemetry/claude-ingest");
+const { ingestClaudeFile, recordHookStep, resolveClaudeAgent, sessionGroupFiles } = await import("@/lib/telemetry/claude-ingest");
 
 const TABLES = ["model_calls", "tool_steps", "turns", "file_ingest", "token_usage", "daily_usage", "sync_deletions",
   "agent_events", "agents", "sessions", "app_settings"];
@@ -684,4 +684,99 @@ it("keeps a carried-over turn without widening session start, and keeps sessions
   expect(ingest(noHeadTs, { retentionFloor: FLOOR })).toMatchObject({ status: "ok", calls: 1 });
   expect(callIds(SID2)).toEqual(["u1"]);
   expect(db.getSession(SID2, "local")!.started_at).toBe(NOW - 40 * DAY);
+});
+
+/** A new inode and mtime force a full re-read; the bytes are the caller's. */
+function republish(path: string, mtime: number, body: string): void {
+  const next = `${path}.new`;
+  writeFileSync(next, body);
+  utimesSync(next, mtime / 1000, mtime / 1000);
+  renameSync(next, path);
+}
+function version(table: string, column: string, id: string): { updated_at: number; sync_seq: number } {
+  return getDb().prepare(
+    `SELECT updated_at, sync_seq FROM ${table} WHERE machine_id = 'local' AND provider = 'anthropic' AND ${column} = ?`,
+  ).get(id) as { updated_at: number; sync_seq: number };
+}
+
+it("floors a changed Claude row above its stored version when the clock moves backwards, and does not rewrite an unchanged row", () => {
+  const high = T0 + 500_000;
+  const early = T0 + 1_000;
+  const promptLine = prompt({ at: T0, uuid: "00000000-0000-4000-8000-0000000000a1" });
+  const openLine = asst({ mid: "m1", at: T0 + 10, uuid: "00000000-0000-4000-8000-0000000000a2", block: toolUse("toolu_1", "Bash", { command: "x" }), u: usage(10, 5) });
+  const resultLine = result({ id: "toolu_1", at: T0 + 80 });
+  const closeLine = asst({ mid: "m1", at: T0 + 90, uuid: "00000000-0000-4000-8000-0000000000a4", stop: "end_turn", u: usage(10, 9) });
+  const changedBody = [promptLine, openLine, resultLine, closeLine].join("\n") + "\n";
+
+  write(main, promptLine, openLine);
+  ingest(main, { now: high });
+  const turnId = `${SID}:turn:00000000-0000-4000-8000-0000000000a1`;
+  const before = {
+    call: version("model_calls", "call_id", "m1"),
+    step: version("tool_steps", "step_id", "toolu_1"),
+    turn: version("turns", "turn_id", turnId),
+  };
+  expect([before.call.updated_at, before.step.updated_at, before.turn.updated_at]).toEqual([high, high, high]);
+  expect(store.listSessionSteps(SID).find((s) => s.step_id === "toolu_1")!.outcome).toBe("running");
+
+  appendFileSync(main, [resultLine, closeLine].join("\n") + "\n");
+  ingest(main, { now: early });
+  expect(store.listSessionCalls(SID).find((c) => c.call_id === "m1")).toMatchObject({ output_tokens: 9, updated_at: high + 1 });
+  expect(store.listSessionSteps(SID).find((s) => s.step_id === "toolu_1")).toMatchObject({ outcome: "ok", updated_at: high + 1 });
+  expect(version("turns", "turn_id", turnId)).toMatchObject({ updated_at: high + 1 });
+  expect(version("model_calls", "call_id", "m1").updated_at).toBeGreaterThan(early);
+
+  const stamped = {
+    call: version("model_calls", "call_id", "m1"),
+    step: version("tool_steps", "step_id", "toolu_1"),
+    turn: version("turns", "turn_id", turnId),
+  };
+  republish(main, T0 + 10, changedBody);
+  ingest(main, { now: early - 500 });
+  expect(version("model_calls", "call_id", "m1")).toEqual(stamped.call);
+  expect(version("tool_steps", "step_id", "toolu_1")).toEqual(stamped.step);
+  expect(version("turns", "turn_id", turnId)).toEqual(stamped.turn);
+
+  expect(store.deleteSyncedRows("model_calls", [["anthropic", "m1"]])).toBe(1);
+  const tombstone = getDb().prepare(
+    "SELECT deleted_at FROM sync_deletions WHERE machine_id = 'local' AND table_name = 'model_calls' AND row_key = ?",
+  ).pluck().get(JSON.stringify(["anthropic", "m1"])) as number;
+  const stepHeld = version("tool_steps", "step_id", "toolu_1");
+  const turnHeld = version("turns", "turn_id", turnId);
+  republish(main, T0 + 20, changedBody);
+  ingest(main, { now: early - 800 });
+  expect(version("model_calls", "call_id", "m1").updated_at).toBe(tombstone + 1);
+  expect(version("tool_steps", "step_id", "toolu_1")).toEqual(stepHeld);
+  expect(version("turns", "turn_id", turnId)).toEqual(turnHeld);
+});
+
+it("floors a changed hook step above its stored version when the clock moves backwards, and does not rewrite an unchanged step", () => {
+  const high = T0 + 500_000;
+  const early = T0 + 1_000;
+  const start = {
+    kind: "start" as const, stepId: "toolu_h", sessionId: SID, agentId: SID, toolName: "Bash",
+    at: T0, content: "echo hi", filesAffected: null, childAgentId: null, skill: null,
+  };
+  const end = { ...start, kind: "end" as const, at: T0 + 20, content: "ok", outcome: "ok" as const };
+
+  expect(recordHookStep(start, "local", high)).toBe(true);
+  const opened = version("tool_steps", "step_id", "toolu_h");
+  expect(opened.updated_at).toBe(high);
+  expect(recordHookStep(start, "local", early)).toBe(false);
+  expect(version("tool_steps", "step_id", "toolu_h")).toEqual(opened);
+
+  expect(recordHookStep(end, "local", early)).toBe(true);
+  const finished = version("tool_steps", "step_id", "toolu_h");
+  expect(finished.updated_at).toBe(high + 1);
+  expect(finished.updated_at).toBeGreaterThan(early);
+  expect(store.listSessionSteps(SID).find((s) => s.step_id === "toolu_h")).toMatchObject({ outcome: "ok", updated_at: high + 1 });
+  expect(recordHookStep(end, "local", early - 10)).toBe(false);
+  expect(version("tool_steps", "step_id", "toolu_h")).toEqual(finished);
+
+  expect(store.deleteSyncedRows("tool_steps", [["anthropic", "toolu_h"]])).toBe(1);
+  const tombstone = getDb().prepare(
+    "SELECT deleted_at FROM sync_deletions WHERE machine_id = 'local' AND table_name = 'tool_steps' AND row_key = ?",
+  ).pluck().get(JSON.stringify(["anthropic", "toolu_h"])) as number;
+  expect(recordHookStep(start, "local", early)).toBe(true);
+  expect(version("tool_steps", "step_id", "toolu_h").updated_at).toBe(tombstone + 1);
 });

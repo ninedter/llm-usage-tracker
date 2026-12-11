@@ -8,6 +8,7 @@ import {
   applyStepResult, mcpServerOf, newClaudeState, parseClaudeLines,
   type ClaudeFileCtx, type ClaudeFileState, type ParseOutput, type RawLine,
 } from "@/lib/telemetry/claude-calls";
+import { encodeDeletionKey } from "@/lib/telemetry/deletion-key";
 import { maskSecrets, toPreview } from "@/lib/telemetry/redact";
 import {
   deriveTokenUsage, getFileIngest, setAgentFields, setAgentLink, upsertFileIngest, upsertModelCall, upsertToolStep, upsertTurn,
@@ -350,6 +351,8 @@ interface Lookups {
   callOwner: Database.Statement;
   step: Database.Statement;
   turn: Database.Statement;
+  turnUpdated: Database.Statement;
+  deleted: Database.Statement;
   setParent: Database.Statement;
   widenSession: Database.Statement;
   widenAgent: Database.Statement;
@@ -363,10 +366,12 @@ function lookups(db: Database.Database): Lookups {
   let found = lookupStatements.get(db);
   if (!found) {
     found = {
-      call: db.prepare("SELECT turn_id, preview FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
+      call: db.prepare("SELECT turn_id, preview, updated_at FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
       callOwner: db.prepare("SELECT session_id FROM model_calls WHERE machine_id = ? AND provider = 'anthropic' AND call_id = ?"),
       step: db.prepare("SELECT * FROM tool_steps WHERE machine_id = ? AND provider = 'anthropic' AND step_id = ?"),
       turn: db.prepare("SELECT 1 FROM turns WHERE machine_id = ? AND provider = 'anthropic' AND turn_id = ? AND session_id = ?"),
+      turnUpdated: db.prepare("SELECT updated_at FROM turns WHERE machine_id = ? AND provider = 'anthropic' AND turn_id = ?"),
+      deleted: db.prepare("SELECT deleted_at FROM sync_deletions WHERE machine_id = ? AND table_name = ? AND row_key = ?"),
       setParent: db.prepare("UPDATE agents SET parent_agent_id = @parent WHERE machine_id = @machineId AND id = @id AND parent_agent_id IS NOT @parent"),
       widenSession: db.prepare(`
         UPDATE sessions SET
@@ -407,6 +412,17 @@ function ownsStep(stored: ToolStepRow | undefined, sessionId: string, agentId: s
   return stored !== undefined && stored.session_id === sessionId && stored.agent_id === agentId;
 }
 
+// A backwards clock (an NTP step) must not publish a version the hub already passed.
+// Codex uses the same floor: max(now, stored + 1, tombstone + 1).
+function tombstoneAt(look: Lookups, machineId: string, table: "model_calls" | "tool_steps" | "turns", id: string): number {
+  const row = look.deleted.get(machineId, table, encodeDeletionKey(table, ["anthropic", id])) as { deleted_at: number } | undefined;
+  return row?.deleted_at ?? -1;
+}
+
+function versionFloor(now: number, storedUpdatedAt: number | undefined, tombstoneDeletedAt: number): number {
+  return Math.max(now, (storedUpdatedAt ?? -1) + 1, tombstoneDeletedAt + 1);
+}
+
 /**
  * Hands one parse's rows to the store, returning the model of the last call written (or null).
  * A provisional row is written only while the sequential read has not stored that id (no row,
@@ -419,9 +435,7 @@ function writeParsed(
   let lastModel: string | null = null;
   for (const call of out.calls) {
     const continued = out.continued.includes(call.call_id);
-    const stored = provisional || continued
-      ? look.call.get(LOCAL_MACHINE_ID, call.call_id) as { turn_id: string | null; preview: string | null } | undefined
-      : undefined;
+    const stored = look.call.get(LOCAL_MACHINE_ID, call.call_id) as { turn_id: string | null; preview: string | null; updated_at: number } | undefined;
     if (provisional && stored && stored.turn_id !== null) continue;
     let row = call;
     if (continued) {
@@ -429,6 +443,7 @@ function writeParsed(
       const merged = [stored?.preview, call.preview].filter(Boolean).join("\n");
       row = { ...call, preview: merged ? toPreview(merged).preview : null };
     }
+    row = { ...row, updated_at: versionFloor(now, stored?.updated_at, tombstoneAt(look, LOCAL_MACHINE_ID, "model_calls", call.call_id)) };
     written.calls++;
     lastModel = row.model;
     if (upsertModelCall(row)) written.changed = true;
@@ -436,11 +451,13 @@ function writeParsed(
   const storedStep = (stepId: string) => look.step.get(LOCAL_MACHINE_ID, stepId) as ToolStepRow | undefined;
   for (const step of out.steps) {
     // Only an open or provisionally closed step can lose to what is stored.
-    const stored = provisional || step.outcome === "running" || step.outcome === "unknown" ? storedStep(step.step_id) : undefined;
+    const stored = storedStep(step.step_id);
     if (provisional && stored && stored.turn_id !== null) continue;
     written.steps++;
     if (step.child_agent_id) written.stepChildren.push({ agentId: step.agent_id, childAgentId: step.child_agent_id });
-    if (upsertToolStep(keepResult(stored, step))) written.changed = true;
+    const kept = keepResult(provisional || step.outcome === "running" || step.outcome === "unknown" ? stored : undefined, step);
+    const row = { ...kept, updated_at: versionFloor(now, stored?.updated_at, tombstoneAt(look, LOCAL_MACHINE_ID, "tool_steps", step.step_id)) };
+    if (upsertToolStep(row)) written.changed = true;
   }
   for (const late of out.late) {
     const stored = storedStep(late.step_id);
@@ -448,11 +465,15 @@ function writeParsed(
     if (provisional && stored.turn_id !== null) continue;
     written.steps++;
     if (stored.child_agent_id) written.stepChildren.push({ agentId: stored.agent_id, childAgentId: stored.child_agent_id });
-    if (upsertToolStep(keepResult(stored, applyStepResult(stored, late, now)))) written.changed = true;
+    const kept = keepResult(stored, applyStepResult(stored, late, now));
+    const row = { ...kept, updated_at: versionFloor(now, stored.updated_at, tombstoneAt(look, LOCAL_MACHINE_ID, "tool_steps", late.step_id)) };
+    if (upsertToolStep(row)) written.changed = true;
   }
   for (const turn of out.turns) {
     written.turns++;
-    if (upsertTurn(turn)) written.changed = true;
+    const stored = look.turnUpdated.get(LOCAL_MACHINE_ID, turn.turn_id) as { updated_at: number } | undefined;
+    const row = { ...turn, updated_at: versionFloor(now, stored?.updated_at, tombstoneAt(look, LOCAL_MACHINE_ID, "turns", turn.turn_id)) };
+    if (upsertTurn(row)) written.changed = true;
   }
   return lastModel;
 }
@@ -1033,11 +1054,13 @@ function hookPreview(content: string | null): { preview: string | null; bytes: n
 
 /**
  * Insert a running step, or finish one that is still running.
- * Returns false when nothing is written. `e.at` is the activity time; `updated_at` is the wall clock.
+ * Returns false when nothing is written. `e.at` is the activity time; `updated_at` is the wall clock,
+ * floored above the stored row and any tombstone so a backwards clock cannot look stale to the hub.
  */
 export function recordHookStep(e: HookStepEvent, machineId = LOCAL_MACHINE_ID, nowMs = Date.now()): boolean {
-  const stored = lookups(getDb()).step.get(machineId, e.stepId) as ToolStepRow | undefined;
-  const updated_at = nowMs;
+  const look = lookups(getDb());
+  const stored = look.step.get(machineId, e.stepId) as ToolStepRow | undefined;
+  const updated_at = versionFloor(nowMs, stored?.updated_at, tombstoneAt(look, machineId, "tool_steps", e.stepId));
   if (e.kind === "start") {
     if (stored) return false;
     const input = hookPreview(e.content);
