@@ -175,6 +175,13 @@ describe("repairLegacyCodexTokenUsage", () => {
       .toEqual([JSON.stringify([`codex:${id}`, "codex-auto-review"])]);
   });
 
+  it("does not bring back rows purged while the repair was running", async () => {
+    const { replaceLegacyCodexTokenUsage } = await import("@/lib/telemetry/store");
+    const total = { model: "m", input_tokens: 5, output_tokens: 1, cache_read_tokens: 0, cache_write_tokens: 0 };
+    expect(replaceLegacyCodexTokenUsage("codex:purged-meanwhile", [total], 1_000)).toBe(0);
+    expect(rows("codex:purged-meanwhile")).toEqual([]);
+  });
+
   it("leaves a purged-and-resumed session on its post-purge baseline", async () => {
     const id = "01a26884-0000-7000-8000-000000000002";
     tokenRow(`codex:${id}`, "m", 300, 30, 0);

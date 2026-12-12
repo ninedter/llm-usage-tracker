@@ -443,7 +443,12 @@ export function replaceLegacyCodexTokenUsage(sessionId: string, totals: Omit<Tok
   return db.transaction(() => {
     const hasCalls = prepare(db, `SELECT 1 FROM model_calls WHERE machine_id = ? AND provider = 'openai'
       AND session_id = ? LIMIT 1`).get(LOCAL_MACHINE_ID, sessionId);
-    if (hasCalls) return 0;
+    // The repair yields between sessions; a purge in between (Clear all, or
+    // age-based retention) must stay effective, so only rows that still exist
+    // are replaced.
+    const stillThere = prepare(db, `SELECT 1 FROM token_usage WHERE machine_id = ? AND provider = 'openai'
+      AND session_id = ? LIMIT 1`).get(LOCAL_MACHINE_ID, sessionId);
+    if (hasCalls || !stillThere) return 0;
     return writeTokenTotals(db, sessionId, "openai", LOCAL_MACHINE_ID,
       totals.map(t => ({ ...t, updated_at: nowMs })));
   }).immediate();
