@@ -55,6 +55,15 @@ function add(into: Map<string, Bucket>, model: string, b: Bucket) {
   into.set(model, acc);
 }
 
+function readCumulative(p: Record<string, unknown>) {
+  const info = obj(p.info);
+  const total = toBucket(info?.total_token_usage);
+  if (!info || !total) return null;
+  const totalTokens = int(obj(info.total_token_usage)?.total_tokens) ||
+    total.input_tokens + total.cache_read_tokens + total.output_tokens;
+  return { info, total, totalTokens };
+}
+
 /**
  * Per-model token totals for one Codex thread, from its rollout log text.
  *
@@ -94,7 +103,16 @@ export function legacyCodexTotals(text: string, threadId: string): CodexModelTot
       headerSeen = true;
       continue;
     }
-    if (!ownsCodexRecord(rec, threadId, startOrdinal)) continue;
+    if (!ownsCodexRecord(rec, threadId, startOrdinal)) {
+      // Copied parent history (this thread, before its own start) is not the
+      // thread's usage, but its cumulative total is the baseline that the
+      // thread's first own cumulative-only count must be measured from.
+      if (ownsCodexRecord(rec, threadId, null) && rec.type === "event_msg" && p.type === "token_count") {
+        const inherited = readCumulative(p);
+        if (inherited) { previousTotal = inherited.total; highWater = Math.max(highWater, inherited.totalTokens); }
+      }
+      continue;
+    }
 
     if (rec.type === "turn_context") {
       if (typeof p.model === "string" && p.model) model = p.model;
@@ -102,22 +120,20 @@ export function legacyCodexTotals(text: string, threadId: string): CodexModelTot
     }
 
     if (rec.type === "token_usage_record") {
-      exact = true;
       const id = typeof p.response_id === "string" ? p.response_id : null;
       if (id && responses.has(id)) continue;
       const usage = toBucket(p.usage);
-      if (!usage) continue;
+      if (!usage) continue; // a malformed record must not switch off the token_count fallback
+      exact = true;
       if (id) responses.add(id);
       add(perModel, (typeof p.model === "string" && p.model) || model || "codex", usage);
       continue;
     }
 
     if (exact || rec.type !== "event_msg" || p.type !== "token_count") continue;
-    const info = obj(p.info);
-    const total = toBucket(info?.total_token_usage);
-    if (!info || !total) continue;
-    const totalTokens = int(obj(info.total_token_usage)?.total_tokens) ||
-      total.input_tokens + total.cache_read_tokens + total.output_tokens;
+    const cumulative = readCumulative(p);
+    if (!cumulative) continue;
+    const { info, total, totalTokens } = cumulative;
     if (totalTokens <= highWater) continue;
     highWater = totalTokens;
     const last = toBucket(info.last_token_usage);

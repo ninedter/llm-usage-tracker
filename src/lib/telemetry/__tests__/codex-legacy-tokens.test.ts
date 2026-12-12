@@ -76,6 +76,34 @@ describe("legacyCodexTotals ownership", () => {
   });
 });
 
+describe("legacyCodexTotals edge cases", () => {
+  const at = (ordinal: number, type: string, payload: object) =>
+    JSON.stringify({ timestamp: "2026-12-01T00:00:00.000Z", ordinal, type, payload });
+
+  it("measures a subagent's first cumulative-only count from its copied parent total", () => {
+    const text = [
+      at(0, "session_meta", { id: "child", subagent_history_start_ordinal: 2 }),
+      at(1, "event_msg", { type: "token_count", info: { total_token_usage: usage(500, 0, 50) } }),
+      at(2, "turn_context", { model: "m" }),
+      at(3, "event_msg", { type: "token_count", info: { total_token_usage: usage(800, 0, 80) } }),
+    ].join("\n");
+    expect(legacyCodexTotals(text, "child")).toEqual([
+      { model: "m", input_tokens: 300, output_tokens: 30, cache_read_tokens: 0, cache_write_tokens: 0 },
+    ]);
+  });
+
+  it("keeps counting token_count events after a malformed usage record", () => {
+    const text = [
+      turn("m"),
+      line("token_usage_record", { response_id: "bad", model: "m" }), // no usage
+      count(usage(100, 40, 10), usage(100, 40, 10)),
+    ].join("\n");
+    expect(legacyCodexTotals(text, "t")).toEqual([
+      { model: "m", input_tokens: 60, output_tokens: 10, cache_read_tokens: 40, cache_write_tokens: 0 },
+    ]);
+  });
+});
+
 describe("repairLegacyCodexTokenUsage", () => {
   let d: Database.Database;
   let dir: string;
