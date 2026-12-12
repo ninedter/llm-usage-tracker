@@ -4,6 +4,7 @@ import { zstdDecompressSync } from "node:zlib";
 import { getDb, getSetting, setSetting } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { replaceLegacyCodexTokenUsage } from "@/lib/telemetry/store";
+import { ownsCodexRecord, readSessionInfo } from "@/lib/providers/codex-rollout";
 
 // One-time repair of Codex token rows written before per-call accounting.
 //
@@ -72,6 +73,11 @@ export function legacyCodexTotals(text: string, threadId: string): CodexModelTot
   let exact = false;
   let highWater = -1;
   let previousTotal: Bucket | null = null;
+  // A subagent's log can start with a copy of its parent's history. Records
+  // before the subagent's own history, or stamped with another thread, are
+  // not this thread's usage — the same ownership rule the ingest path applies.
+  let startOrdinal: number | null = null;
+  let headerSeen = false;
 
   for (const line of text.split("\n")) {
     if (!line.trim()) continue;
@@ -83,7 +89,12 @@ export function legacyCodexTotals(text: string, threadId: string): CodexModelTot
     }
     const p = obj(rec?.payload);
     if (!rec || !p) continue;
-    if (typeof p.thread_id === "string" && p.thread_id !== threadId) continue; // another thread's record
+    if (rec.type === "session_meta") {
+      if (!headerSeen) startOrdinal = readSessionInfo([rec])?.history_start_ordinal ?? null;
+      headerSeen = true;
+      continue;
+    }
+    if (!ownsCodexRecord(rec, threadId, startOrdinal)) continue;
 
     if (rec.type === "turn_context") {
       if (typeof p.model === "string" && p.model) model = p.model;
@@ -167,6 +178,7 @@ export interface LegacyRepairSummary {
   noLog: number;      // no rollout log on disk any more — left as they were
   noUsage: number;    // log has no token counts — left as they were
   live: number;       // log written to in the last few minutes — left to the watcher
+  purged: number;     // purged and resumed — keeps its post-purge baseline
   failed: number;     // unreadable log — left as they were
 }
 
@@ -188,14 +200,24 @@ export async function repairLegacyCodexTokenUsage(
       AND NOT EXISTS (SELECT 1 FROM model_calls c
         WHERE c.machine_id = t.machine_id AND c.provider = 'openai' AND c.session_id = t.session_id)
   `).pluck().all(LOCAL_MACHINE_ID) as string[];
+  // A session purged and then resumed keeps only the usage after its purge
+  // baseline (see sinceBaseline in codex-ingest). Recomputing its whole log
+  // would bring the purged tokens back, so those sessions are left alone.
+  const purged = new Set(getDb().prepare(`
+    SELECT 'codex:' || thread_id FROM codex_ingest
+    WHERE thread_id IS NOT NULL AND telemetry_state IS NOT NULL AND json_valid(telemetry_state)
+      AND (json_extract(telemetry_state, '$.purgedTotals') IS NOT NULL
+        OR json_extract(telemetry_state, '$.purgedAt') IS NOT NULL)
+  `).pluck().all() as string[]);
 
   const logs = indexRolloutLogs(root);
   const summary: LegacyRepairSummary = {
-    sessions: candidates.length, repaired: 0, unchanged: 0, noLog: 0, noUsage: 0, live: 0, failed: 0,
+    sessions: candidates.length, repaired: 0, unchanged: 0, noLog: 0, noUsage: 0, live: 0, purged: 0, failed: 0,
   };
 
   for (const sessionId of candidates) {
     if (opts?.signal?.aborted) return summary;
+    if (purged.has(sessionId)) { summary.purged++; continue; }
     const path = logs.get(sessionId.slice("codex:".length));
     if (!path) { summary.noLog++; continue; }
     try {

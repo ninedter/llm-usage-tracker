@@ -56,6 +56,26 @@ describe("legacyCodexTotals", () => {
   });
 });
 
+describe("legacyCodexTotals ownership", () => {
+  const at = (ordinal: number, type: string, payload: object, extra: object = {}) =>
+    JSON.stringify({ timestamp: "2026-12-01T00:00:00.000Z", ordinal, type, payload, ...extra });
+
+  it("skips a subagent's copied parent history and records stamped with another thread", () => {
+    const text = [
+      at(0, "session_meta", { id: "child", subagent_history_start_ordinal: 3,
+        source: { subagent: { thread_spawn: { parent_thread_id: "parent" } } } }),
+      at(1, "turn_context", { model: "m" }),
+      at(2, "event_msg", { type: "token_count", info: { total_token_usage: usage(500, 0, 50), last_token_usage: usage(500, 0, 50) } }),
+      at(3, "turn_context", { model: "m" }),
+      at(4, "event_msg", { type: "token_count", info: { total_token_usage: usage(800, 0, 80), last_token_usage: usage(300, 0, 30) } }),
+      at(5, "token_usage_record", { response_id: "r-parent", model: "m", usage: usage(999, 0, 9) }, { thread_id: "parent" }),
+    ].join("\n");
+    expect(legacyCodexTotals(text, "child")).toEqual([
+      { model: "m", input_tokens: 300, output_tokens: 30, cache_read_tokens: 0, cache_write_tokens: 0 },
+    ]);
+  });
+});
+
 describe("repairLegacyCodexTokenUsage", () => {
   let d: Database.Database;
   let dir: string;
@@ -134,6 +154,19 @@ describe("repairLegacyCodexTokenUsage", () => {
     expect(JSON.parse(d.prepare("SELECT value FROM app_settings WHERE key = ?").pluck().get(LEGACY_REPAIR_KEY) as string))
       .toMatchObject({ repaired: 1 });
     expect(await repairLegacyCodexTokenUsage(root)).toBeNull(); // once per database
+  });
+
+  it("leaves a purged-and-resumed session on its post-purge baseline", async () => {
+    const id = "01a26884-0000-7000-8000-000000000002";
+    tokenRow(`codex:${id}`, "m", 300, 30, 0);
+    const path = join(root, `sessions/2026/12/01/rollout-2026-12-01T00-00-00-${id}.jsonl`);
+    log(`sessions/2026/12/01/rollout-2026-12-01T00-00-00-${id}.jsonl`,
+      [turn("m"), count(usage(500, 0, 50), usage(500, 0, 50)), count(usage(800, 0, 80), usage(300, 0, 30))].join("\n"));
+    d.prepare(`INSERT INTO codex_ingest (file_path, byte_offset, thread_id, last_seen_at, status, telemetry_state)
+      VALUES (?, 0, ?, 1, 'done', ?)`).run(path, id, JSON.stringify({ version: 1, purgedTotals: { model: "m", input_tokens: 500 } }));
+    const { repairLegacyCodexTokenUsage } = await import("@/lib/providers/codex-legacy-tokens");
+    expect(await repairLegacyCodexTokenUsage(root, { nowMs: Date.now() + 3_600_000 })).toMatchObject({ purged: 1, repaired: 0 });
+    expect(rows(`codex:${id}`)).toEqual([{ model: "m", input_tokens: 300, output_tokens: 30, cache_read_tokens: 0 }]);
   });
 
   it("leaves a log that is still being written to the watcher", async () => {
