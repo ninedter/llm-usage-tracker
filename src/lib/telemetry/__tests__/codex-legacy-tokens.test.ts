@@ -210,6 +210,22 @@ describe("repairLegacyCodexTokenUsage", () => {
     expect(rows("codex:purged-meanwhile")).toEqual([]);
   });
 
+  it("leaves rows alone when a compressed log is truncated", async () => {
+    const id = "01a26884-0000-7000-8000-000000000003";
+    tokenRow(`codex:${id}`, "m", 7, 7, 7);
+    // Several Zstd blocks of real records, then the archive loses its last byte.
+    const body = [turn("m"), ...Array.from({ length: 4000 }, (_, i) =>
+      count(usage(1_000 * (i + 1), 0, i + 1), usage(1_000, 0, 1)))].join("\n");
+    const zst = zstdCompressSync(Buffer.from(body));
+    const rel = `sessions/2026/12/01/rollout-2026-12-01T00-00-00-${id}.jsonl.zst`;
+    mkdirSync(join(root, "sessions/2026/12/01"), { recursive: true });
+    writeFileSync(join(root, rel), zst.subarray(0, zst.length - 1));
+    vi.spyOn(console, "error").mockImplementation(() => {});
+    const { repairLegacyCodexTokenUsage } = await import("@/lib/providers/codex-legacy-tokens");
+    expect(await repairLegacyCodexTokenUsage(root, { nowMs: Date.now() + 3_600_000 })).toMatchObject({ failed: 1, repaired: 0 });
+    expect(rows(`codex:${id}`)).toEqual([{ model: "m", input_tokens: 7, output_tokens: 7, cache_read_tokens: 7 }]);
+  });
+
   it("leaves a purged-and-resumed session on its post-purge baseline", async () => {
     const id = "01a26884-0000-7000-8000-000000000002";
     tokenRow(`codex:${id}`, "m", 300, 30, 0);

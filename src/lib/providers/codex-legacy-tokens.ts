@@ -1,10 +1,11 @@
-import { readdirSync, readFileSync, statSync } from "fs";
+import { closeSync, fstatSync, openSync, readdirSync, readFileSync, statSync } from "fs";
 import { join } from "path";
 import { zstdDecompressSync } from "node:zlib";
 import { getDb, getSetting, setSetting } from "@/lib/db";
 import { LOCAL_MACHINE_ID } from "@/lib/machine";
 import { replaceLegacyCodexTokenUsage } from "@/lib/telemetry/store";
 import { ownsCodexRecord, readSessionInfo } from "@/lib/providers/codex-rollout";
+import { frameEnds } from "@/lib/providers/codex-ingest";
 
 // One-time repair of Codex token rows written before per-call accounting.
 //
@@ -182,9 +183,24 @@ export function indexRolloutLogs(root: string): Map<string, string> {
   return new Map(Array.from(found, ([id, v]) => [id, v.path]));
 }
 
-function readLog(path: string): string {
-  const raw = readFileSync(path);
-  return (path.endsWith(".zst") ? zstdDecompressSync(raw) : raw).toString("utf8");
+// A truncated .jsonl.zst can decode to just its prefix without an error, and
+// partial totals would then replace the stored ones. So a compressed log is
+// used only when its Zstd frames end exactly at the end of the file (the same
+// check the archive ingest path makes); otherwise this throws and the
+// session's rows stay as they are.
+export async function readLog(path: string): Promise<string> {
+  const fd = openSync(path, "r");
+  try {
+    const raw = readFileSync(fd);
+    if (!path.endsWith(".zst")) return raw.toString("utf8");
+    if (fstatSync(fd).size !== raw.length) throw new Error("Zstd archive changed while being read");
+    let end = 0;
+    for await (const frameEnd of frameEnds(fd, raw.length)) end = frameEnd;
+    if (end !== raw.length) throw new Error("Truncated Zstd archive");
+    return zstdDecompressSync(raw).toString("utf8");
+  } finally {
+    closeSync(fd);
+  }
 }
 
 export interface LegacyRepairSummary {
@@ -195,7 +211,7 @@ export interface LegacyRepairSummary {
   noUsage: number;    // log has no session header — left as they were
   live: number;       // log written to in the last few minutes — left to the watcher
   purged: number;     // purged and resumed — keeps its post-purge baseline
-  failed: number;     // unreadable log — left as they were
+  failed: number;     // unreadable or truncated log — left as they were
 }
 
 const LIVE_MS = 10 * 60_000;
@@ -238,7 +254,7 @@ export async function repairLegacyCodexTokenUsage(
     if (!path) { summary.noLog++; continue; }
     try {
       if (nowMs - statSync(path).mtimeMs < LIVE_MS) { summary.live++; continue; }
-      const text = readLog(path);
+      const text = await readLog(path);
       const totals = legacyCodexTotals(text, sessionId.slice("codex:".length));
       // A readable log with no usage of its own (say, a subagent whose only
       // token count is its parent's copied history) means the stored rows are
