@@ -4,10 +4,14 @@ import { join, basename } from "path";
 import { getSetting, setSetting } from "@/lib/db";
 import { snapshotRollout, ingestArchivedRollout, ingestRolloutFile, closeIdleCodexSessions } from "@/lib/providers/codex-ingest";
 import { broadcastEvent } from "@/lib/ws";
+import { repairLegacyCodexTokenUsage } from "@/lib/providers/codex-legacy-tokens";
 
 const DAY = 86400000;
 const DEFAULT_INTERVAL_MS = 4000;
 const FULL_SCAN_INTERVAL_MS = 60_000;
+// Start the one-time legacy token repair after the startup backfill is under
+// way, so it doesn't compete with it for the write lock.
+const LEGACY_REPAIR_DELAY_MS = 60_000;
 
 /**
  * Codex CLI's home (CODEX_HOME, else ~/.codex). Returns null when there are no
@@ -227,6 +231,15 @@ export function startCodexWatcher(opts?: { intervalMs?: number; backfillDays?: n
   discover(true, discoverRolloutFiles(sessionsDir, since));
   schedule();
   closeIdle(false);
+  const startedAt = Date.now();
+  let repairStarted = false;
+  function maybeRepair() {
+    if (repairStarted || Date.now() - startedAt < LEGACY_REPAIR_DELAY_MS) return;
+    repairStarted = true;
+    repairLegacyCodexTokenUsage(root, { signal: controller.signal })
+      .then(summary => { if (summary) console.log("[codex-repair] legacy token usage:", JSON.stringify(summary)); })
+      .catch(err => console.error("[codex-repair] failed:", err));
+  }
   const timer = setInterval(() => {
     try {
       const plan = scanDirsForTick(Date.now(), lastFullScan);
@@ -240,6 +253,7 @@ export function startCodexWatcher(opts?: { intervalMs?: number; backfillDays?: n
       advanceQueue();
       schedule();
       closeIdle(true);
+      maybeRepair();
     } catch (err) {
       console.error("[codex-watcher] poll failed:", err);
     }
