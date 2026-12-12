@@ -433,7 +433,8 @@ export function deriveTokenUsage(sessionId: string, provider: DbProvider, machin
 
 /**
  * Replace a local Codex session's token rows with totals recomputed from its
- * rollout log — only while the session still has no model_calls rows. A
+ * rollout log (no totals removes them) — only while the session still has no
+ * model_calls rows. A
  * session with per-call rows is owned by deriveTokenUsage and is never
  * touched here. Returns the number of rows written or deleted.
  */
@@ -442,7 +443,7 @@ export function replaceLegacyCodexTokenUsage(sessionId: string, totals: Omit<Tok
   return db.transaction(() => {
     const hasCalls = prepare(db, `SELECT 1 FROM model_calls WHERE machine_id = ? AND provider = 'openai'
       AND session_id = ? LIMIT 1`).get(LOCAL_MACHINE_ID, sessionId);
-    if (hasCalls || !totals.length) return 0;
+    if (hasCalls) return 0;
     return writeTokenTotals(db, sessionId, "openai", LOCAL_MACHINE_ID,
       totals.map(t => ({ ...t, updated_at: nowMs })));
   }).immediate();

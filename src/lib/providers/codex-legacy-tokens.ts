@@ -176,7 +176,7 @@ export interface LegacyRepairSummary {
   repaired: number;   // sessions whose rows changed
   unchanged: number;  // already equal to the log
   noLog: number;      // no rollout log on disk any more — left as they were
-  noUsage: number;    // log has no token counts — left as they were
+  noUsage: number;    // log has no session header — left as they were
   live: number;       // log written to in the last few minutes — left to the watcher
   purged: number;     // purged and resumed — keeps its post-purge baseline
   failed: number;     // unreadable log — left as they were
@@ -222,8 +222,13 @@ export async function repairLegacyCodexTokenUsage(
     if (!path) { summary.noLog++; continue; }
     try {
       if (nowMs - statSync(path).mtimeMs < LIVE_MS) { summary.live++; continue; }
-      const totals = legacyCodexTotals(readLog(path), sessionId.slice("codex:".length));
-      if (!totals.length) { summary.noUsage++; continue; }
+      const text = readLog(path);
+      const totals = legacyCodexTotals(text, sessionId.slice("codex:".length));
+      // A readable log with no usage of its own (say, a subagent whose only
+      // token count is its parent's copied history) means the stored rows are
+      // inherited tokens: they are removed. Without a header the log can't be
+      // trusted to say that, so the rows stay.
+      if (!totals.length && !/"type"\s*:\s*"session_meta"/.test(text.slice(0, 65_536))) { summary.noUsage++; continue; }
       if (replaceLegacyCodexTokenUsage(sessionId, totals, nowMs) > 0) summary.repaired++;
       else summary.unchanged++;
     } catch (err) {

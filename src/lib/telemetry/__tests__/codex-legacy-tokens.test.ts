@@ -156,6 +156,25 @@ describe("repairLegacyCodexTokenUsage", () => {
     expect(await repairLegacyCodexTokenUsage(root)).toBeNull(); // once per database
   });
 
+  it("removes rows a subagent only inherited, when its log has no usage of its own", async () => {
+    const id = "01a1fb73-6dc7-7880-83fd-519433352eab";
+    tokenRow(`codex:${id}`, "codex-auto-review", 57_144, 1_182, 297_600);
+    const at = (ordinal: number, type: string, payload: object) =>
+      JSON.stringify({ timestamp: "2026-11-21T00:00:00.000Z", ordinal, type, payload });
+    log(`sessions/2026/11/21/rollout-2026-11-21T08-13-28-${id}.jsonl.zst`, [
+      at(0, "session_meta", { id, subagent_history_start_ordinal: 5 }),
+      at(3, "turn_context", { model: "codex-auto-review" }),
+      at(4, "event_msg", { type: "token_count", info: { total_token_usage: usage(354_744, 297_600, 1_182), last_token_usage: usage(354_744, 297_600, 1_182) } }),
+      at(8, "turn_context", { model: "codex-auto-review" }),
+      at(11, "event_msg", { type: "turn_aborted" }),
+    ].join("\n"), true);
+    const { repairLegacyCodexTokenUsage } = await import("@/lib/providers/codex-legacy-tokens");
+    expect(await repairLegacyCodexTokenUsage(root, { nowMs: Date.now() + 3_600_000 })).toMatchObject({ repaired: 1 });
+    expect(rows(`codex:${id}`)).toEqual([]);
+    expect(d.prepare("SELECT row_key FROM sync_deletions WHERE table_name = 'token_usage'").pluck().all())
+      .toEqual([JSON.stringify([`codex:${id}`, "codex-auto-review"])]);
+  });
+
   it("leaves a purged-and-resumed session on its post-purge baseline", async () => {
     const id = "01a26884-0000-7000-8000-000000000002";
     tokenRow(`codex:${id}`, "m", 300, 30, 0);
