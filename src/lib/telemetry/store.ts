@@ -378,6 +378,44 @@ export function applyDeletionTombstone(
   }).immediate();
 }
 
+type TokenTotals = Pick<ModelCallRow,
+  "model" | "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens" | "updated_at">;
+
+// Make a session's token_usage rows equal `totals`, one row per model. A row
+// that already matches is left alone (no new sync version); a model no longer
+// present is deleted with a tombstone so the hub drops it too.
+function writeTokenTotals(
+  db: Database.Database, sessionId: string, provider: DbProvider, machineId: string,
+  totals: TokenTotals[], hookSessions?: Set<string>,
+): number {
+  let changed = 0;
+  // Within this machine and session the legacy primary key is the model alone.
+  const remaining = new Map(getSessionTokenUsage(sessionId, machineId).map(row => [row.model, row]));
+  for (const total of totals) {
+    const previous = remaining.get(total.model);
+    remaining.delete(total.model);
+    if (previous && previous.provider === provider && previous.cost === 0 &&
+        previous.input_tokens === total.input_tokens && previous.output_tokens === total.output_tokens &&
+        previous.cache_read_tokens === total.cache_read_tokens && previous.cache_write_tokens === total.cache_write_tokens) {
+      continue;
+    }
+
+    const key = encodeDeletionKey("token_usage", [sessionId, total.model]);
+    const tombstone = prepare(db, `SELECT deleted_at FROM sync_deletions
+      WHERE machine_id = ? AND table_name = 'token_usage' AND row_key = ?`).get(machineId, key) as
+      { deleted_at: number } | undefined;
+    let version = total.updated_at;
+    if (previous) version = Math.max(version, previous.updated_at + 1);
+    if (tombstone) version = Math.max(version, tombstone.deleted_at + 1);
+    upsertTokenUsage({ ...total, session_id: sessionId, cost: 0, updated_at: version }, provider, machineId);
+    changed++;
+  }
+  const staleKeys = Array.from(remaining.values())
+    .filter(row => row.provider === provider)
+    .map(row => [sessionId, row.model]);
+  return changed + deleteRowsWithRoster(db, "token_usage", staleKeys, machineId, hookSessions);
+}
+
 export function deriveTokenUsage(sessionId: string, provider: DbProvider, machineId = LOCAL_MACHINE_ID): void {
   const db = getDb();
   const hookSessions = machineId === LOCAL_MACHINE_ID && provider === "anthropic" ? new Set(grokHookSessionIds()) : undefined;
@@ -387,34 +425,26 @@ export function deriveTokenUsage(sessionId: string, provider: DbProvider, machin
         SUM(cache_read_tokens) AS cache_read_tokens, SUM(cache_write_tokens) AS cache_write_tokens,
         MAX(updated_at) AS updated_at
       FROM model_calls WHERE machine_id = ? AND session_id = ? AND provider = ? GROUP BY model
-    `).all(machineId, sessionId, provider) as Pick<ModelCallRow,
-      "model" | "input_tokens" | "output_tokens" | "cache_read_tokens" | "cache_write_tokens" | "updated_at">[];
+    `).all(machineId, sessionId, provider) as TokenTotals[];
     if (!totals.length) return;
+    writeTokenTotals(db, sessionId, provider, machineId, totals, hookSessions);
+  }).immediate();
+}
 
-    // Within this machine and session the legacy primary key is the model alone.
-    const remaining = new Map(getSessionTokenUsage(sessionId, machineId).map(row => [row.model, row]));
-    for (const total of totals) {
-      const previous = remaining.get(total.model);
-      remaining.delete(total.model);
-      if (previous && previous.provider === provider && previous.cost === 0 &&
-          previous.input_tokens === total.input_tokens && previous.output_tokens === total.output_tokens &&
-          previous.cache_read_tokens === total.cache_read_tokens && previous.cache_write_tokens === total.cache_write_tokens) {
-        continue;
-      }
-
-      const key = encodeDeletionKey("token_usage", [sessionId, total.model]);
-      const tombstone = prepare(db, `SELECT deleted_at FROM sync_deletions
-        WHERE machine_id = ? AND table_name = 'token_usage' AND row_key = ?`).get(machineId, key) as
-        { deleted_at: number } | undefined;
-      let version = total.updated_at;
-      if (previous) version = Math.max(version, previous.updated_at + 1);
-      if (tombstone) version = Math.max(version, tombstone.deleted_at + 1);
-      upsertTokenUsage({ ...total, session_id: sessionId, cost: 0, updated_at: version }, provider, machineId);
-    }
-    const staleKeys = Array.from(remaining.values())
-      .filter(row => row.provider === provider)
-      .map(row => [sessionId, row.model]);
-    deleteRowsWithRoster(db, "token_usage", staleKeys, machineId, hookSessions);
+/**
+ * Replace a local Codex session's token rows with totals recomputed from its
+ * rollout log — only while the session still has no model_calls rows. A
+ * session with per-call rows is owned by deriveTokenUsage and is never
+ * touched here. Returns the number of rows written or deleted.
+ */
+export function replaceLegacyCodexTokenUsage(sessionId: string, totals: Omit<TokenTotals, "updated_at">[], nowMs: number): number {
+  const db = getDb();
+  return db.transaction(() => {
+    const hasCalls = prepare(db, `SELECT 1 FROM model_calls WHERE machine_id = ? AND provider = 'openai'
+      AND session_id = ? LIMIT 1`).get(LOCAL_MACHINE_ID, sessionId);
+    if (hasCalls || !totals.length) return 0;
+    return writeTokenTotals(db, sessionId, "openai", LOCAL_MACHINE_ID,
+      totals.map(t => ({ ...t, updated_at: nowMs })));
   }).immediate();
 }
 
