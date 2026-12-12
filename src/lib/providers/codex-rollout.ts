@@ -32,14 +32,6 @@ export interface CodexSessionInfo {
   started_at: number;
 }
 
-export interface CodexTokenTotals {
-  model: string;
-  input_tokens: number;
-  output_tokens: number;
-  cache_read_tokens: number;
-  cache_write_tokens: number;
-}
-
 interface Rec {
   timestamp?: string;
   type?: string;
@@ -112,42 +104,6 @@ export function readSessionInfo(records: unknown[]): CodexSessionInfo | null {
     description,
     started_at: ms(metaRec),
   };
-}
-
-// token_count carries a *cumulative* total, so the last one in a chunk wins.
-// The model name lives on turn_context, not on token_count.
-//
-// Token semantics differ between the providers and must be reconciled here, or
-// cross-provider comparison is nonsense. Codex reports input_tokens INCLUSIVE
-// of the cached portion (total_tokens == input + output, cached ⊆ input),
-// whereas Anthropic — the convention this schema already follows — keeps
-// input_tokens and cache_read_tokens DISJOINT. So we subtract the cached part
-// back out and store only the fresh input.
-export function readTokenTotals(records: unknown[]): CodexTokenTotals | null {
-  let model = "codex";
-  let totals: Omit<CodexTokenTotals, "model" | "cache_write_tokens"> | null = null;
-
-  for (const raw of records) {
-    const r = asRec(raw);
-    const p = r.payload ?? {};
-    if (r.type === "turn_context" && typeof p.model === "string" && p.model) model = p.model;
-    if (p.type === "token_count") {
-      const info = (p.info as { total_token_usage?: Record<string, number> } | undefined)?.total_token_usage;
-      if (info) {
-        const cached = info.cached_input_tokens ?? 0;
-        const inputInclCached = info.input_tokens ?? 0;
-        totals = {
-          input_tokens: Math.max(0, inputInclCached - cached), // fresh input only
-          output_tokens: info.output_tokens ?? 0,
-          cache_read_tokens: cached,
-        };
-      }
-    }
-  }
-
-  if (!totals) return null;
-  // Codex never reports cache writes, so that column stays 0 for OpenAI rows.
-  return { model, ...totals, cache_write_tokens: 0 };
 }
 
 // Maps one rollout record to 0..2 monitor events. Self-contained per record —

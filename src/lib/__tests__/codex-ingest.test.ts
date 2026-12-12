@@ -235,3 +235,84 @@ describe("session lifecycle", () => {
     expect(claude.status).toBe("active"); // the sweep is scoped to provider='openai'
   });
 });
+
+// Codex's token_count is cumulative for the whole thread, and the model lives
+// on turn_context lines. The watcher reads a file in chunks, so a chunk often
+// has a token_count but no turn_context. These tests lock down that every
+// session's token rows add up to Codex's own final total: no row may repeat
+// tokens another row already holds.
+describe("token usage across chunks", () => {
+  const tokens = (input: number, cached: number, output: number) =>
+    line({ type: "token_count", info: { total_token_usage: { input_tokens: input, cached_input_tokens: cached, output_tokens: output } } });
+
+  const rows = (sessionId: string) =>
+    getDb().prepare(
+      "SELECT model, input_tokens, output_tokens, cache_read_tokens FROM token_usage WHERE session_id = ? ORDER BY model"
+    ).all(sessionId) as { model: string; input_tokens: number; output_tokens: number; cache_read_tokens: number }[];
+
+  const sum = (rs: ReturnType<typeof rows>) => rs.reduce(
+    (a, r) => ({ input: a.input + r.input_tokens, output: a.output + r.output_tokens, cached: a.cached + r.cache_read_tokens }),
+    { input: 0, output: 0, cached: 0 }
+  );
+
+  it("keeps a tail chunk without turn_context on the session's model, not a second 'codex' row", () => {
+    const fp = write("rollout-tail-tokens.jsonl", rootRollout("tail-tok")); // 100 in (40 cached), 9 out
+    ingestRolloutFile(fp);
+
+    appendFileSync(fp, tokens(250, 100, 30) + "\n"); // same thread, later cumulative total
+    ingestRolloutFile(fp);
+
+    expect(rows("codex:tail-tok")).toEqual([
+      { model: "gpt-5.6-sol", input_tokens: 150, output_tokens: 30, cache_read_tokens: 100 },
+    ]);
+  });
+
+  it("splits a mid-session model switch so the rows add up to Codex's final total", () => {
+    const fp = write("rollout-switch.jsonl", rootRollout("switch-1")); // gpt-5.6-sol: 100 in (40 cached), 9 out
+    ingestRolloutFile(fp);
+
+    appendFileSync(fp, [line({ model: "gpt-6.2-astra" }, "turn_context"), tokens(300, 200, 50)].join("\n") + "\n");
+    ingestRolloutFile(fp);
+    appendFileSync(fp, tokens(400, 260, 70) + "\n"); // a tail chunk, still on gpt-6.2-astra
+    ingestRolloutFile(fp);
+
+    const rs = rows("codex:switch-1");
+    expect(rs).toEqual([
+      { model: "gpt-5.6-sol", input_tokens: 60, output_tokens: 9, cache_read_tokens: 40 },
+      { model: "gpt-6.2-astra", input_tokens: 80, output_tokens: 61, cache_read_tokens: 220 },
+    ]);
+    expect(sum(rs)).toEqual({ input: 140, output: 70, cached: 260 }); // 400 in − 260 cached, 70 out
+  });
+
+  it("attributes each part of one chunk to the model active at that point", () => {
+    const fp = write(
+      "rollout-one-chunk.jsonl",
+      [
+        line({ session_id: "chunk-1", id: "chunk-1", cwd: "/Users/me/proj" }, "session_meta"),
+        line({ model: "gpt-6-sol" }, "turn_context"),
+        tokens(100, 50, 10),
+        line({ model: "gpt-6.2-astra" }, "turn_context"),
+        tokens(180, 90, 25),
+      ].join("\n") + "\n"
+    );
+    ingestRolloutFile(fp);
+
+    expect(rows("codex:chunk-1")).toEqual([
+      { model: "gpt-6-sol", input_tokens: 50, output_tokens: 10, cache_read_tokens: 50 },
+      { model: "gpt-6.2-astra", input_tokens: 40, output_tokens: 15, cache_read_tokens: 40 },
+    ]);
+  });
+
+  it("picks the model back up from the database when the cursor predates the model column", () => {
+    const fp = write("rollout-legacy-cursor.jsonl", rootRollout("legacy-1"));
+    ingestRolloutFile(fp);
+    getDb().prepare("UPDATE codex_ingest SET model = NULL WHERE file_path = ?").run(fp);
+
+    appendFileSync(fp, tokens(160, 60, 20) + "\n");
+    ingestRolloutFile(fp);
+
+    expect(rows("codex:legacy-1")).toEqual([
+      { model: "gpt-5.6-sol", input_tokens: 100, output_tokens: 20, cache_read_tokens: 60 },
+    ]);
+  });
+});

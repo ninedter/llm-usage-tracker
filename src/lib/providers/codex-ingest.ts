@@ -14,10 +14,10 @@ import {
 import {
   parseRolloutLines,
   readSessionInfo,
-  readTokenTotals,
   readLastTimestamp,
   mapEventRecord,
 } from "@/lib/providers/codex-rollout";
+import { readTokenDeltas, UNKNOWN_CODEX_MODEL, type TokenBucket } from "@/lib/providers/codex-tokens";
 
 export interface IngestResult {
   inserted: number;
@@ -101,6 +101,62 @@ export function closeIdleCodexSessions(now: number = Date.now()): number {
 }
 
 /**
+ * Add this chunk's token growth to the session's per-model rows.
+ *
+ * token_count is cumulative for the whole thread, so the session's rows must
+ * add up to Codex's latest total, never repeat it: what is already stored is
+ * subtracted, and the rest goes to the model active when it was spent. The
+ * model comes from turn_context; a chunk without one continues on the model
+ * remembered on the cursor. Returns the model active at the end of the chunk.
+ */
+function recordTokenUsage(sessionId: string, records: unknown[], cursorModel: string | null): string | null {
+  const d = getDb();
+  const stored = d.prepare(`
+    SELECT COALESCE(SUM(input_tokens), 0) AS input_tokens,
+           COALESCE(SUM(output_tokens), 0) AS output_tokens,
+           COALESCE(SUM(cache_read_tokens), 0) AS cache_read_tokens
+    FROM token_usage WHERE machine_id = ? AND session_id = ?
+  `).get(LOCAL_MACHINE_ID, sessionId) as TokenBucket;
+
+  // A cursor written before the model was kept on it: fall back to the model
+  // this session's tokens were last recorded under.
+  const startModel = cursorModel ?? (d.prepare(`
+    SELECT model FROM token_usage
+    WHERE machine_id = ? AND session_id = ? AND model != ?
+      AND input_tokens + output_tokens + cache_read_tokens > 0
+    ORDER BY updated_at DESC, rowid DESC LIMIT 1
+  `).get(LOCAL_MACHINE_ID, sessionId, UNKNOWN_CODEX_MODEL) as { model: string } | undefined)?.model ?? null;
+
+  const { perModel, model } = readTokenDeltas(records, startModel, stored);
+  if (perModel.size === 0) return model;
+
+  const existing = d.prepare(
+    "SELECT input_tokens, output_tokens, cache_read_tokens FROM token_usage WHERE machine_id = ? AND session_id = ? AND model = ?"
+  );
+  d.transaction(() => {
+    for (const [m, delta] of perModel) {
+      const row = (existing.get(LOCAL_MACHINE_ID, sessionId, m) as TokenBucket | undefined) ?? {
+        input_tokens: 0, output_tokens: 0, cache_read_tokens: 0,
+      };
+      upsertTokenUsage(
+        {
+          session_id: sessionId,
+          model: m,
+          input_tokens: row.input_tokens + delta.input_tokens,
+          output_tokens: row.output_tokens + delta.output_tokens,
+          cache_read_tokens: row.cache_read_tokens + delta.cache_read_tokens,
+          cache_write_tokens: 0, // cache writes are not tracked for Codex
+          cost: 0, // Codex runs on a flat subscription — a dollar figure would be fiction
+          updated_at: Date.now(),
+        },
+        "openai"
+      );
+    }
+  })();
+  return model;
+}
+
+/**
  * Ingest a single Codex rollout file from its stored cursor to EOF.
  *
  * Idempotent: every event carries a deterministic source_id, and the
@@ -174,6 +230,7 @@ export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) =>
       thread_id: "",
       last_seen_at: Date.now(),
       status: "active",
+      model: cursor?.model ?? null,
     });
     return { inserted: 0, newByteOffset: consumed, threadId: null };
   }
@@ -221,22 +278,7 @@ export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) =>
     }
   }
 
-  const totals = readTokenTotals(records);
-  if (totals) {
-    upsertTokenUsage(
-      {
-        session_id: sessionId,
-        model: totals.model,
-        input_tokens: totals.input_tokens,
-        output_tokens: totals.output_tokens,
-        cache_read_tokens: totals.cache_read_tokens,
-        cache_write_tokens: totals.cache_write_tokens,
-        cost: 0, // Codex runs on a flat subscription — a dollar figure would be fiction
-        updated_at: Date.now(),
-      },
-      "openai"
-    );
-  }
+  const model = recordTokenUsage(sessionId, records, cursor?.model ?? null);
 
   // Drive session/agent state from the LOG's clock, never Date.now(): a rollout
   // file last written 60 days ago is finished history, and stamping it as
@@ -263,6 +305,7 @@ export function ingestRolloutFile(filePath: string, onEvent?: (e: AgentEvent) =>
     thread_id: threadId,
     last_seen_at: Date.now(),
     status: isLive ? "active" : "done",
+    model,
   });
 
   return { inserted, newByteOffset: consumed, threadId };

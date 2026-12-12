@@ -347,6 +347,8 @@ export interface CodexIngestRow {
   thread_id: string | null;
   last_seen_at: number;
   status: "active" | "done";
+  /** Model of the thread's latest turn_context, carried to later chunks. */
+  model?: string | null;
 }
 
 export interface AgentSession {

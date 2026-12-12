@@ -2,7 +2,6 @@ import { describe, it, expect } from "vitest";
 import {
   parseRolloutLines,
   readSessionInfo,
-  readTokenTotals,
   mapEventRecord,
 } from "@/lib/providers/codex-rollout";
 
@@ -141,45 +140,5 @@ describe("mapEventRecord", () => {
     for (const t of ["agent_reasoning", "agent_message", "user_message", "sub_agent_activity", "thread_settings_applied"]) {
       expect(mapEventRecord(rec({ type: t }), "t1"), t).toEqual([]);
     }
-  });
-});
-
-describe("readTokenTotals", () => {
-  it("takes the last cumulative total plus the model from turn_context", () => {
-    const totals = readTokenTotals([
-      rec({ model: "gpt-5.6-sol", cwd: "/p" }, "turn_context"),
-      rec({ type: "token_count", info: { total_token_usage: { input_tokens: 10, cached_input_tokens: 4, output_tokens: 2 } } }),
-      rec({ type: "token_count", info: { total_token_usage: { input_tokens: 30, cached_input_tokens: 12, output_tokens: 7 } } }),
-    ])!;
-    expect(totals).toEqual({
-      model: "gpt-5.6-sol",
-      input_tokens: 18, // 30 total input − 12 cached
-      output_tokens: 7,
-      cache_read_tokens: 12,
-      cache_write_tokens: 0,
-    });
-  });
-
-  // Codex counts cached tokens INSIDE input_tokens; Anthropic keeps them apart.
-  // Storing Codex's raw number would double-count the cache and wreck any
-  // Claude-vs-OpenAI token comparison, so the cached part is subtracted out.
-  it("stores input and cache_read as disjoint buckets, matching Anthropic's convention", () => {
-    const totals = readTokenTotals([
-      rec({ type: "token_count", info: { total_token_usage: { input_tokens: 1_000, cached_input_tokens: 950, output_tokens: 10 } } }),
-    ])!;
-    expect(totals.input_tokens).toBe(50);
-    expect(totals.cache_read_tokens).toBe(950);
-    expect(totals.input_tokens + totals.cache_read_tokens).toBe(1_000); // reconstructs Codex's total input
-  });
-
-  it("never goes negative if cached somehow exceeds input", () => {
-    const totals = readTokenTotals([
-      rec({ type: "token_count", info: { total_token_usage: { input_tokens: 5, cached_input_tokens: 9, output_tokens: 1 } } }),
-    ])!;
-    expect(totals.input_tokens).toBe(0);
-  });
-
-  it("returns null when the chunk has no token_count", () => {
-    expect(readTokenTotals([rec({ model: "m" }, "turn_context")])).toBeNull();
   });
 });

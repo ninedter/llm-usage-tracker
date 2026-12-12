@@ -6,6 +6,7 @@ import { existsSync, mkdirSync, statSync } from "fs";
 import type { AgentRecord, AgentEvent, AgentSession, SessionRecord, TokenUsage, MonitorStats, DbProvider, CodexIngestRow, SyncStream, SyncCursor, SnapshotKind, StoredSnapshot } from "@/types";
 import { extractExecCommand, classifyCommand } from "@/lib/exec-classify";
 import { LOCAL_MACHINE_ID, LOCAL_MACHINE, type MachineCtx } from "@/lib/machine";
+import { splitCumulativeSnapshots } from "@/lib/providers/codex-tokens";
 
 let db: Database.Database | null = null;
 
@@ -223,6 +224,56 @@ function migrateSyncStorage(d: Database.Database): void {
   })();
 }
 
+const CODEX_TOKEN_REPAIR_KEY = "migration:codex_token_deltas_v1";
+
+/**
+ * One-time repair of Codex token rows written before the watcher tracked
+ * per-model increments (see splitCumulativeSnapshots). Before, every chunk's
+ * cumulative total was upserted under that chunk's model, or "codex" when the
+ * chunk had no turn_context, so a session with more than one row counted the
+ * same tokens several times. Rows are updated in place, never deleted: sync to
+ * the hub is upsert-only, so an update is what carries the fix there.
+ */
+export function repairCodexTokenSnapshots(d: Database.Database): number {
+  const done = d.prepare("SELECT 1 FROM app_settings WHERE key = ?").get(CODEX_TOKEN_REPAIR_KEY);
+  if (done) return 0;
+
+  type Row = { rowid: number; machine_id: string; session_id: string; model: string;
+    input_tokens: number; output_tokens: number; cache_read_tokens: number; updated_at: number };
+  let changed = 0;
+  d.transaction(() => {
+    const rows = d.prepare(`
+      SELECT rowid, machine_id, session_id, model, input_tokens, output_tokens, cache_read_tokens, updated_at
+      FROM token_usage t
+      WHERE provider = 'openai' AND (
+        SELECT COUNT(*) FROM token_usage u
+        WHERE u.machine_id = t.machine_id AND u.session_id = t.session_id AND u.provider = 'openai'
+      ) > 1
+      ORDER BY machine_id, session_id, rowid
+    `).all() as Row[];
+
+    const groups = new Map<string, Row[]>();
+    for (const r of rows) {
+      const key = `${r.machine_id}\u0000${r.session_id}`;
+      const g = groups.get(key);
+      if (g) g.push(r); else groups.set(key, [r]);
+    }
+
+    const update = d.prepare(
+      "UPDATE token_usage SET input_tokens = ?, output_tokens = ?, cache_read_tokens = ? WHERE rowid = ?"
+    );
+    for (const group of groups.values()) {
+      for (const r of splitCumulativeSnapshots(group)) {
+        update.run(r.input_tokens, r.output_tokens, r.cache_read_tokens, r.rowid);
+        changed++;
+      }
+    }
+    d.prepare("INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)")
+      .run(CODEX_TOKEN_REPAIR_KEY, JSON.stringify({ rows: changed, sessions: groups.size }), Date.now());
+  })();
+  return changed;
+}
+
 export function getDb(): Database.Database {
   if (db) return db;
 
@@ -294,12 +345,17 @@ export function getDb(): Database.Database {
   const tokenColNames = new Set(tokenCols.map(c => c.name));
   if (!tokenColNames.has("provider")) db.exec("ALTER TABLE token_usage ADD COLUMN provider TEXT NOT NULL DEFAULT 'anthropic'");
 
+  if (!hasColumn(db, "codex_ingest", "model")) db.exec("ALTER TABLE codex_ingest ADD COLUMN model TEXT");
+
   // Runs after the provider/source_id ALTERs above so the rebuild copies a
   // column set that's guaranteed to exist, and before the index block below so
   // the indexes land on the rebuilt tables rather than being dropped with the
   // old ones.
   migrateMachineColumns(db);
   migrateSyncStorage(db);
+  // After the sync triggers exist, so every repaired row gets a new sync_seq
+  // and a collector re-sends it to the hub.
+  repairCodexTokenSnapshots(db);
 
   // Indexes run last: every column they reference is guaranteed to exist by
   // now, on fresh and migrated databases alike.
@@ -755,14 +811,15 @@ export function getCodexIngest(filePath: string): CodexIngestRow | null {
 
 export function upsertCodexIngest(row: CodexIngestRow): void {
   prep(`
-    INSERT INTO codex_ingest (file_path, byte_offset, thread_id, last_seen_at, status)
-    VALUES (?, ?, ?, ?, ?)
+    INSERT INTO codex_ingest (file_path, byte_offset, thread_id, last_seen_at, status, model)
+    VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(file_path) DO UPDATE SET
       byte_offset = excluded.byte_offset,
       thread_id = excluded.thread_id,
       last_seen_at = excluded.last_seen_at,
-      status = excluded.status
-  `).run(row.file_path, row.byte_offset, row.thread_id, row.last_seen_at, row.status);
+      status = excluded.status,
+      model = excluded.model
+  `).run(row.file_path, row.byte_offset, row.thread_id, row.last_seen_at, row.status, row.model ?? null);
 }
 
 // --- Sessions with aggregated data ---

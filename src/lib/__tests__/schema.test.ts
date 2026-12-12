@@ -131,12 +131,13 @@ describe("schema: provider column, source_id dedup, codex_ingest", () => {
       thread_id: "thread-abc",
       last_seen_at: Date.now(),
       status: "active",
+      model: "gpt-6.2-astra",
     };
     upsertCodexIngest(row);
     expect(getCodexIngest(row.file_path)).toEqual(row);
 
     // Re-upsert with a new offset/status updates the existing row in place.
-    const updated: CodexIngestRow = { ...row, byte_offset: 4096, status: "done", last_seen_at: row.last_seen_at + 1000 };
+    const updated: CodexIngestRow = { ...row, byte_offset: 4096, status: "done", last_seen_at: row.last_seen_at + 1000, model: "gpt-6-sol" };
     upsertCodexIngest(updated);
     expect(getCodexIngest(row.file_path)).toEqual(updated);
 
